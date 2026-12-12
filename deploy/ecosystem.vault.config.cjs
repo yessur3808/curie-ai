@@ -6,8 +6,12 @@ const original = require(path.join(root, "ecosystem.config.js"));
 const voice = require(path.join(__dirname, "ecosystem.trained-voice.config.cjs"));
 const secretNames = [
   "CURIE_CREDENTIAL_KEY", "CURIE_SETUP_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN",
+  "DISCORD_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN",
   "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_REDIRECT_URI",
-  "GOVEE_API_KEY", "X_OAUTH_CLIENT_ID", "X_OAUTH_CLIENT_SECRET", "X_OAUTH_REDIRECT_URI",
+  "SCHWAB_CLIENT_ID", "SCHWAB_CLIENT_SECRET", "SCHWAB_REDIRECT_URI",
+  "GOVEE_API_KEY", "SMARTTHINGS_TOKEN", "LG_THINQ_PAT", "TAPO_PASSWORD", "PETLIBRO_HA_TOKEN",
+  "X_OAUTH_CLIENT_ID", "X_OAUTH_CLIENT_SECRET", "X_OAUTH_REDIRECT_URI",
+  "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GITHUB_TOKEN",
 ];
 const wanted = new Set([
   "curie-main", "curie-dashboard-api", "curie-dashboard-api-recovery",

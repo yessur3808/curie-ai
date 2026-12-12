@@ -38,6 +38,7 @@ def test_api_connector_uses_configured_port(monkeypatch):
         host="127.0.0.1",
         port=8010,
         log_level="info",
+        access_log=False,
     )
 
 

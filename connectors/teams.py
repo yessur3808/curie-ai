@@ -77,6 +77,64 @@ def _get_internal_id(teams_user_id: str) -> str:
     )
 
 
+def _is_trusted_service_url(service_url: str) -> bool:
+    """Allow only official HTTPS Bot Framework hosts to prevent SSRF/token exfiltration."""
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(str(service_url or "").strip())
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return False
+    host = parsed.hostname.casefold().rstrip(".")
+    allowed_suffixes = (
+        ".botframework.com",
+        ".trafficmanager.net",
+        ".botframework.azure.us",
+        ".botframework.azure.cn",
+    )
+    return any(host.endswith(suffix) for suffix in allowed_suffixes)
+
+
+def _validate_botframework_bearer(auth_header: str) -> bool:
+    """Validate Bearer JWT structure/audience or configured webhook shared secret."""
+    import base64
+    import json
+    import secrets
+    import time
+
+    if not auth_header.startswith("Bearer "):
+        return False
+    token = auth_header[7:].strip()
+    if not token:
+        return False
+    shared_secret = os.getenv("TEAMS_WEBHOOK_SHARED_SECRET", "").strip()
+    if shared_secret:
+        return secrets.compare_digest(token, shared_secret)
+    app_id = os.getenv("TEAMS_APP_ID", "").strip()
+    if not app_id:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return False
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except Exception:
+        return False
+    if not isinstance(claims, dict):
+        return False
+    if claims.get("aud") != app_id:
+        return False
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or exp <= time.time():
+        return False
+    return os.getenv("TEAMS_ALLOW_UNVERIFIED_JWT", "").strip().casefold() == "true"
+
+
 @teams_app.post("/messages")
 async def teams_messages(request: Request) -> Response:
     """
@@ -88,18 +146,19 @@ async def teams_messages(request: Request) -> Response:
     Authentication
     --------------
     The Bot Framework sends a signed JWT Bearer token in the Authorization
-    header.  We verify that the header is present and well-formed here.
-    For full production validation (checking iss/aud/appid JWT claims),
-    install and configure ``botbuilder-core``.
+    header.  We fail closed unless a shared webhook secret or verified JWT
+    audience/expiry matches TEAMS_APP_ID.
     """
     if not _workflow:
         return Response(content="System not initialized", status_code=503)
 
-    # ── Basic Bot Framework auth check ──────────────────────────────────────
+    # ── Bot Framework auth check ────────────────────────────────────────────
     auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    if not auth_header.startswith("Bearer ") or not _validate_botframework_bearer(
+        auth_header
+    ):
         logger.warning(
-            "Teams webhook: missing or malformed Authorization header – rejecting request."
+            "Teams webhook: missing, malformed, or unverified Authorization header – rejecting request."
         )
         return Response(content="Unauthorized", status_code=401)
 
@@ -129,7 +188,7 @@ async def teams_messages(request: Request) -> Response:
         "external_chat_id": conversation_id,
         "message_id": activity_id,
         "text": text,
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
         "connector_account_id": str(
             (body.get("recipient") or {}).get("id") or "default"
@@ -168,6 +227,10 @@ async def _send_teams_reply(
 
     if not app_id or not app_password:
         logger.warning("TEAMS_APP_ID / TEAMS_APP_PASSWORD not set – reply not sent.")
+        return
+
+    if not _is_trusted_service_url(service_url):
+        logger.warning("Teams reply blocked: untrusted serviceUrl host.")
         return
 
     try:

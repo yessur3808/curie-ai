@@ -187,7 +187,7 @@ async def line_webhook(
             "external_chat_id": line_user_id,
             "message_id": event_id,
             "text": text,
-            "timestamp": datetime.datetime.utcnow(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc),
             "internal_id": internal_id,
         }
 

@@ -13,6 +13,12 @@ from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 _LOCK = threading.RLock()
+_REMOTE_STORE_CACHE: dict[tuple[str, int, int], Any] = {}
+
+
+def reset_remote_store_cache() -> None:
+    with _LOCK:
+        _REMOTE_STORE_CACHE.clear()
 
 
 def _remote_store():
@@ -26,7 +32,20 @@ def _remote_store():
     path = os.getenv("CURIE_VAULT_CREDENTIAL_CONFIG")
     if not path:
         raise RuntimeError("Vault credential configuration is required")
-    return InfisicalStore.from_file(path)
+    try:
+        resolved = str(Path(path).expanduser().resolve())
+        stat_info = os.stat(resolved)
+    except OSError:
+        return InfisicalStore.from_file(path)
+    cache_key = (resolved, stat_info.st_mtime_ns, stat_info.st_size)
+    with _LOCK:
+        cached = _REMOTE_STORE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        store = InfisicalStore.from_file(path)
+        _REMOTE_STORE_CACHE.clear()
+        _REMOTE_STORE_CACHE[cache_key] = store
+        return store
 
 
 def _path() -> Path:
@@ -133,5 +152,5 @@ def delete_credential(owner_id: str, provider: str) -> bool:
 def credential_configured(owner_id: str, provider: str) -> bool:
     try:
         return get_credential(owner_id, provider) is not None
-    except (RuntimeError, PermissionError):
+    except (RuntimeError, PermissionError, OSError):
         return False

@@ -25,10 +25,11 @@ def _configured_file(name: str) -> dict:
 
 
 def _database_health() -> dict:
+    from contextlib import closing
     from memory import local_store
 
     try:
-        with sqlite3.connect(local_store._PATH, timeout=3) as connection:
+        with closing(sqlite3.connect(local_store._PATH, timeout=3)) as connection:
             result = connection.execute("PRAGMA quick_check").fetchone()[0]
         return {"ready": result == "ok", "backend": "sqlite", "integrity": result}
     except Exception as exc:

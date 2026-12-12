@@ -210,7 +210,7 @@ class DiagnosticMonitor:
         owner_scope_hash = _owner_hash(owner_id)
         now = datetime.now(timezone.utc)
         horizon = max(1, min(int(hours), 168)) * 3600
-        bucket_seconds = max(300, min(int(bucket_minutes), 360)) * 60
+        bucket_seconds = max(5, min(int(bucket_minutes), 360)) * 60
         buckets: dict[int, list[dict[str, Any]]] = {}
         with self._lock:
             source = list(self._records)
@@ -221,6 +221,8 @@ class DiagnosticMonitor:
                 stamp = datetime.fromisoformat(
                     str(item.get("recorded_at") or "").replace("Z", "+00:00")
                 )
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
             age = (now - stamp).total_seconds()

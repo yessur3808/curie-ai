@@ -22,6 +22,7 @@ from services import credential_vault
 @pytest.fixture()
 def integration_env(tmp_path, monkeypatch):
     monkeypatch.setattr(local_store, "_PATH", tmp_path / "memory.sqlite3")
+    monkeypatch.setenv("MASTER_USER_ID", "owner")
     monkeypatch.setenv("CURIE_CREDENTIAL_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("CURIE_CREDENTIAL_STORE", str(tmp_path / "credentials.enc"))
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "google-client")

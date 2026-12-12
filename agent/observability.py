@@ -133,13 +133,19 @@ class OperationalMetrics:
         fallback: bool = False,
         queue_depth: int = 0,
         inference: dict | None = None,
+        model_success: bool | None = None,
     ) -> None:
         now = time.time()
         if "context" in timings:
             slo_metrics.observe("context_build", timings["context"])
         if "model_response" in timings:
+            succeeded = (
+                bool(model_success)
+                if model_success is not None
+                else (not fallback and not str(response).startswith("[Error"))
+            )
             slo_metrics.observe(
-                "model_generation", timings["model_response"], success=True
+                "model_generation", timings["model_response"], success=succeeded
             )
         with self._lock:
             self._request_times.append(now)
@@ -180,9 +186,13 @@ class OperationalMetrics:
                 # Monitoring must never break the response path.
                 pass
 
-    def record_error(self) -> None:
+    def record_error(
+        self, *, stage: str | None = None, duration_ms: float = 0.0
+    ) -> None:
         with self._lock:
             self._errors += 1
+        if stage:
+            slo_metrics.observe(stage, duration_ms, success=False)
 
     def reset(self, *, path: Path | None = None) -> None:
         """Reset counters and optionally redirect the snapshot destination."""
@@ -196,8 +206,9 @@ class OperationalMetrics:
 
 
 def reset_telemetry(*, path: Path | None = None) -> None:
-    """Reset both shared telemetry collectors at a lifecycle boundary."""
+    """Reset shared telemetry and SLO collectors at a lifecycle boundary."""
     latency_metrics.reset()
+    slo_metrics.reset()
     operational_metrics.reset(path=path)
 
 

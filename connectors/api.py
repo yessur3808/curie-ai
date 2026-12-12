@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     HTTPException,
+    Request,
     WebSocket,
     WebSocketDisconnect,
     UploadFile,
@@ -19,7 +20,7 @@ from fastapi import (
     Form,
     Header,
 )
-from fastapi.responses import StreamingResponse, HTMLResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from pydantic import BaseModel, Field
 from agent.chat_workflow import ChatWorkflow
 from memory import UserManager
@@ -46,6 +47,59 @@ _IDEMPOTENCY_KEY_RE = re.compile(
 )
 
 app = FastAPI(title="Curie AI API")
+
+_PUBLIC_API_PATHS = frozenset(
+    {
+        "/",
+        "/health",
+        "/oauth/google/callback",
+        "/oauth/schwab/callback",
+        "/oauth/x/callback",
+    }
+)
+
+
+def _api_auth_token() -> str:
+    return os.getenv("CURIE_API_AUTH_TOKEN", "").strip()
+
+
+def _extract_request_token(headers) -> str:
+    auth = str(headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return str(headers.get("x-curie-api-token") or "").strip()
+
+
+def _is_allowed_ws_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(origin.strip())
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme in {"http", "https"} and host in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
+        return True
+    extra = {
+        item.strip().rstrip("/").casefold()
+        for item in os.getenv("CURIE_ALLOWED_ORIGINS", "").split(",")
+        if item.strip()
+    }
+    return origin.strip().rstrip("/").casefold() in extra
+
+
+@app.middleware("http")
+async def _enforce_api_token_middleware(request: Request, call_next):
+    configured = _api_auth_token()
+    if configured and request.url.path not in _PUBLIC_API_PATHS:
+        provided = _extract_request_token(request.headers)
+        if not provided or not secrets.compare_digest(configured, provided):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
 
 # Shared workflow instance (set by main.py)
 _workflow = None
@@ -189,7 +243,12 @@ async def chat_api(req: MessageRequest):
         raise HTTPException(
             status_code=400, detail="idempotency_key must be a valid UUID format"
         )
-    admission = begin_request(message_id, req.user_id, "chat")
+    try:
+        admission = begin_request(message_id, req.user_id, "chat")
+    except PermissionError:
+        raise HTTPException(
+            status_code=403, detail="Idempotency key belongs to another user"
+        ) from None
     lease_token = None
     if admission is not None:
         outcome = admission["outcome"]
@@ -219,7 +278,7 @@ async def chat_api(req: MessageRequest):
         "external_chat_id": req.user_id,  # For API, use user_id as chat_id
         "message_id": message_id,
         "text": req.message,
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
         "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
         "attachments": [],
@@ -243,9 +302,8 @@ async def chat_api(req: MessageRequest):
                         sessions.register_artifact(
                             voice_filename, now_ms(), VOICE_FILE_TTL * 1000
                         )
-                    else:
-                        with _voice_files_lock:
-                            _voice_files[voice_filename] = time.time()
+                    with _voice_files_lock:
+                        _voice_files[voice_filename] = time.time()
                     logger.info("Generated voice response: %s", voice_url)
             except Exception as exc:
                 logger.error("Failed to generate voice response: %s", exc)
@@ -314,6 +372,39 @@ async def google_oauth_start(
     }
 
 
+@app.get("/oauth/schwab/start")
+async def schwab_oauth_start(
+    owner_id: str, x_curie_setup_token: str | None = Header(None)
+):
+    _require_setup_token(x_curie_setup_token)
+    _require_master_owner(owner_id)
+    from connectors.schwab import authorization_url
+
+    try:
+        return {"authorization_url": authorization_url(owner_id)}
+    except RuntimeError:
+        raise HTTPException(
+            status_code=503,
+            detail="Schwab app credentials and HTTPS callback must be configured",
+        ) from None
+
+
+@app.get("/oauth/schwab/callback")
+async def schwab_oauth_callback(state: str, code: str):
+    from connectors.schwab import exchange_authorization_code
+
+    try:
+        await exchange_authorization_code(state, code)
+    except Exception:
+        # Do not log callback codes, tokens, response bodies or exception URLs.
+        return HTMLResponse(
+            "Schwab connection failed. Restart setup in Curie.", status_code=400
+        )
+    return HTMLResponse(
+        "Schwab connected for portfolio reading. You can close this window."
+    )
+
+
 @app.get("/oauth/google/callback")
 async def google_oauth_callback(state: str, code: str):
     from connectors.google_oauth import exchange_authorization_code
@@ -368,6 +459,7 @@ async def oauth_status(
         "gmail": credential_configured(owner_id, "google:gmail"),
         "calendar": credential_configured(owner_id, "google:calendar"),
         "x": credential_configured(owner_id, "x"),
+        "schwab": credential_configured(owner_id, "schwab"),
     }
 
 
@@ -421,7 +513,7 @@ async def list_reminders_api(user_id: str):
         "external_chat_id": user_id,
         "message_id": message_id,
         "text": "list my reminders",
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _workflow.process_message(normalized_input)
@@ -448,7 +540,7 @@ async def delete_reminders_api(user_id: str, index: Optional[int] = None):
         "external_chat_id": user_id,
         "message_id": message_id,
         "text": text,
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _workflow.process_message(normalized_input)
@@ -463,6 +555,18 @@ async def websocket_chat(websocket: WebSocket):
     Client sends: {"user_id": "user123", "message": "Hello"}
     Server responds: {"text": "Response", "timestamp": "...", "model_used": "..."}
     """
+    if not _is_allowed_ws_origin(websocket.headers.get("origin")):
+        await websocket.close(code=1008)
+        return
+    configured = _api_auth_token()
+    if configured:
+        provided = (
+            _extract_request_token(websocket.headers)
+            or str(websocket.query_params.get("token") or "").strip()
+        )
+        if not provided or not secrets.compare_digest(configured, provided):
+            await websocket.close(code=1008)
+            return
     await websocket.accept()
     sessions = voice_session_manager()
     session_id = None
@@ -495,11 +599,24 @@ async def websocket_chat(websocket: WebSocket):
             session_owner = user_id
             session_token = None
             if sessions is not None:
-                session = json.loads(
-                    sessions.open(
-                        user_id, "api-websocket", now_ms(), 3_600_000, session_id, True
+                try:
+                    session = json.loads(
+                        sessions.open(
+                            user_id,
+                            "api-websocket",
+                            now_ms(),
+                            3_600_000,
+                            session_id,
+                            True,
+                        )
                     )
-                )
+                except KeyError:
+                    session_id = None
+                    session = json.loads(
+                        sessions.open(
+                            user_id, "api-websocket", now_ms(), 3_600_000, None, True
+                        )
+                    )
                 session_id = session["session_id"]
                 operation = json.loads(
                     sessions.start_operation(session_id, "chat", now_ms(), 3_600_000)
@@ -518,7 +635,7 @@ async def websocket_chat(websocket: WebSocket):
                 "external_chat_id": user_id,
                 "message_id": message_id,
                 "text": message,
-                "timestamp": datetime.datetime.utcnow(),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc),
                 "internal_id": internal_id,
             }
 
@@ -543,30 +660,22 @@ async def websocket_chat(websocket: WebSocket):
             )
 
     except WebSocketDisconnect:
+        logger.info("WebSocket client disconnected")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}", exc_info=True)
+        try:
+            await websocket.send_json({"error": "Internal server error"})
+            await websocket.close()
+        except Exception:
+            logger.debug(
+                "Failed to send error message or close WebSocket", exc_info=True
+            )
+    finally:
         if sessions is not None and session_id is not None:
             sessions.close(session_id)
         with active_connections_lock:
             if websocket in active_connections:
                 active_connections.remove(websocket)
-        logger.info("WebSocket client disconnected")
-    except Exception as e:
-        logger.error(f"WebSocket error: {e}", exc_info=True)
-        try:
-            # Attempt to notify client about the internal error
-            await websocket.send_json({"error": "Internal server error"})
-            # Ensure the WebSocket is properly closed
-            await websocket.close()
-        except Exception:
-            # If sending the error or closing fails, just log and continue cleanup
-            logger.debug(
-                "Failed to send error message or close WebSocket", exc_info=True
-            )
-        finally:
-            if sessions is not None and session_id is not None:
-                sessions.close(session_id)
-            with active_connections_lock:
-                if websocket in active_connections:
-                    active_connections.remove(websocket)
 
 
 @app.post("/transcribe")
@@ -593,7 +702,7 @@ async def transcribe_audio_api(
 
     # Validate file extension
     ALLOWED_EXTENSIONS = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".opus"}
-    file_ext = os.path.splitext(file.filename)[1].lower()
+    file_ext = os.path.splitext(file.filename or "")[1].lower()
 
     if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
@@ -637,8 +746,8 @@ async def transcribe_audio_api(
         # Re-raise HTTP exceptions as-is
         raise
     except Exception as e:
-        logger.error(f"Transcription error: {e}")
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+        logger.error(f"Transcription error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Transcription failed")
     finally:
         # Clean up temporary file regardless of success or failure
         if temp_path and os.path.exists(temp_path):
@@ -688,7 +797,7 @@ async def analyze_attachment_api(
                 "external_chat_id": user_id,
                 "message_id": str(uuid.uuid4()),
                 "text": text,
-                "timestamp": datetime.datetime.utcnow(),
+                "timestamp": datetime.datetime.now(datetime.timezone.utc),
                 "internal_id": internal_id,
                 "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
                 "attachments": [
@@ -736,10 +845,16 @@ async def get_audio_file(filename: str):
             native.validate_audio_artifact_name(filename)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid filename") from exc
-    # Sanitize filename to prevent path traversal
-    # Only allow alphanumeric, dash, underscore, and dot
-    if not re.match(r"^[a-zA-Z0-9_\-]+\.(mp3|wav|ogg)$", filename):
+    # Sanitize filename to prevent path traversal and require registered generated artifact
+    if not re.match(
+        r"^(?:voice_|curie_reply_)[a-zA-Z0-9_\-]+\.(mp3|wav|ogg)$", filename
+    ):
         raise HTTPException(status_code=400, detail="Invalid filename")
+
+    with _voice_files_lock:
+        registered = filename in _voice_files
+    if not registered:
+        raise HTTPException(status_code=404, detail="Audio file not found")
 
     file_path = os.path.join("/tmp", filename)
 
@@ -775,7 +890,23 @@ class ClearMemoryRequest(BaseModel):
 
 
 @app.post("/clear_memory")
-async def clear_memory_api(req: ClearMemoryRequest):
+async def clear_memory_api(
+    req: ClearMemoryRequest,
+    x_curie_setup_token: str | None = Header(None),
+    authorization: str | None = Header(None),
+    x_curie_api_token: str | None = Header(None),
+):
+    api_token = _api_auth_token()
+    provided_api = _extract_request_token(
+        {
+            "authorization": authorization or "",
+            "x-curie-api-token": x_curie_api_token or "",
+        }
+    )
+    if not (
+        api_token and provided_api and secrets.compare_digest(api_token, provided_api)
+    ):
+        _require_setup_token(x_curie_setup_token)
     user_id = req.user_id
     username = req.username
     internal_id = get_internal_id(user_id, username)

@@ -321,12 +321,15 @@ class XAutopostService:
         if blockers and blockers != ["dry_run_only"]:
             return {"status": "blocked", "reasons": blockers}
 
-        state = self._ensure_today(_load_state(self.config.owner_id), now)
+        loaded_state = _load_state(self.config.owner_id)
+        state = self._ensure_today(loaded_state, now)
+        day_changed = state.get("local_day") != loaded_state.get("local_day")
         if (
             state.get("halted_for_day")
             or int(state.get("posted_count", 0)) >= self.config.daily_max
         ):
-            _save_state(self.config.owner_id, state)
+            if day_changed:
+                _save_state(self.config.owner_id, state)
             return {
                 "status": "daily_complete",
                 "reason": state.get("halt_reason", "daily_limit_reached"),
@@ -339,7 +342,8 @@ class XAutopostService:
             and datetime.fromisoformat(str(slot["due_at"])) <= now
         ]
         if not pending:
-            _save_state(self.config.owner_id, state)
+            if day_changed:
+                _save_state(self.config.owner_id, state)
             return {"status": "not_due"}
 
         # Mark all but the newest overdue slot as missed. A restart must never
@@ -389,41 +393,19 @@ class XAutopostService:
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             detail = _http_error_detail(exc)
-            state["schedule"][slot_index] = {
-                **slot,
-                "status": "failed",
-                "processed_at": now.isoformat(),
-                "http_status": code,
-                "error": detail,
-            }
-            # Billing, permission, and rate-limit failures are not transient on
-            # the scheduler's one-minute timescale. Stop for the local day so
-            # Curie does not repeatedly generate drafts that X cannot accept.
-            if code in {402, 403, 429}:
-                state["halted_for_day"] = True
-                state["halt_reason"] = {
-                    402: "x_api_credit_required",
-                    403: "x_write_forbidden",
-                    429: "x_rate_limited",
-                }[code]
-            _save_state(self.config.owner_id, state)
-            logger.warning(
-                "X autopost failed with HTTP %d: %s%s",
-                code,
-                detail,
-                (
-                    "; scheduler halted for the local day"
-                    if state.get("halted_for_day")
-                    else ""
-                ),
-            )
-            return {
-                "status": "failed",
-                "http_status": code,
-                "reason": state.get("halt_reason", "x_api_error"),
-                "detail": detail,
-            }
+            return self._record_http_failure(state, slot_index, slot, now, code, detail)
         except Exception as exc:
+            from agent.tooling.errors import ProviderAccessError
+
+            if isinstance(exc, ProviderAccessError) and exc.http_status is not None:
+                return self._record_http_failure(
+                    state,
+                    slot_index,
+                    slot,
+                    now,
+                    exc.http_status,
+                    exc.error_code or str(exc),
+                )
             state["schedule"][slot_index] = {
                 **slot,
                 "status": "rejected",
@@ -433,6 +415,50 @@ class XAutopostService:
             _save_state(self.config.owner_id, state)
             logger.warning("X autopost slot rejected: %s", exc)
             return {"status": "rejected", "reason": type(exc).__name__}
+
+    def _record_http_failure(
+        self,
+        state: dict[str, Any],
+        slot_index: int,
+        slot: dict[str, Any],
+        now: datetime,
+        code: int,
+        detail: str,
+    ) -> dict[str, Any]:
+        state["schedule"][slot_index] = {
+            **slot,
+            "status": "failed",
+            "processed_at": now.isoformat(),
+            "http_status": code,
+            "error": detail,
+        }
+        # Billing, permission, and rate-limit failures are not transient on
+        # the scheduler's one-minute timescale. Stop for the local day so
+        # Curie does not repeatedly generate drafts that X cannot accept.
+        if code in {402, 403, 429}:
+            state["halted_for_day"] = True
+            state["halt_reason"] = {
+                402: "x_api_credit_required",
+                403: "x_write_forbidden",
+                429: "x_rate_limited",
+            }[code]
+        _save_state(self.config.owner_id, state)
+        logger.warning(
+            "X autopost failed with HTTP %d: %s%s",
+            code,
+            detail,
+            (
+                "; scheduler halted for the local day"
+                if state.get("halted_for_day")
+                else ""
+            ),
+        )
+        return {
+            "status": "failed",
+            "http_status": code,
+            "reason": state.get("halt_reason", "x_api_error"),
+            "detail": detail,
+        }
 
 
 def status_snapshot(config: XAutopostConfig | None = None) -> dict[str, Any]:

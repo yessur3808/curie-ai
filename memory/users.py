@@ -2,7 +2,7 @@
 
 import uuid
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from .database import get_pg_conn, mongo_db
 
 # Allowlist of valid channel/platform names.
@@ -173,7 +173,7 @@ class UserManager:
                     str(external_id),
                     str(external_id),
                     str(external_id),
-                    datetime.utcnow(),
+                    datetime.now(timezone.utc),
                     str(internal_id),
                 ),
             )
@@ -190,7 +190,7 @@ class UserManager:
             cur = conn.cursor()
             cur.execute(
                 "UPDATE users SET display_name = %s, updated_at = %s WHERE internal_id = %s",
-                (str(display_name), datetime.utcnow(), str(internal_id)),
+                (str(display_name), datetime.now(timezone.utc), str(internal_id)),
             )
             conn.commit()
 
@@ -217,7 +217,7 @@ class UserManager:
                     str(email),
                     str(email),
                     str(email),
-                    datetime.utcnow(),
+                    datetime.now(timezone.utc),
                     str(internal_id),
                 ),
             )
@@ -308,7 +308,8 @@ class UserManager:
         cc = profile.get("contact_channels", {})
         return {
             "platform_priority": cc.get(
-                "platform_priority", ["telegram", "discord", "whatsapp", "api"]
+                "platform_priority",
+                ["telegram", "discord", "whatsapp", "slack", "signal", "api"],
             ),
             "blocked_platforms": list(cc.get("blocked_platforms", [])),
             "account_priority": dict(cc.get("account_priority", {})),
@@ -364,7 +365,7 @@ class UserManager:
             cur = conn.cursor()
             cur.execute(
                 "UPDATE users SET roles = %s, updated_at = %s, updated_by = %s WHERE internal_id = %s",
-                (roles, datetime.utcnow(), updated_by, str(internal_id)),
+                (roles, datetime.now(timezone.utc), updated_by, str(internal_id)),
             )
             conn.commit()
 
@@ -374,7 +375,7 @@ class UserManager:
             cur = conn.cursor()
             cur.execute(
                 "UPDATE users SET is_master = %s, updated_at = %s, updated_by = %s WHERE internal_id = %s",
-                (is_master, datetime.utcnow(), updated_by, str(internal_id)),
+                (is_master, datetime.now(timezone.utc), updated_by, str(internal_id)),
             )
             conn.commit()
 

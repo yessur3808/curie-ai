@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -73,9 +74,36 @@ async def lifespan(app):
         from .warm_speech_worker import close_speech_workers
 
         await close_speech_workers()
+        shutil.rmtree(audio_dir, ignore_errors=True)
 
 
 app = FastAPI(title="Curie Dashboard Conversation Bridge", lifespan=lifespan)
+
+
+def _voice_api_token() -> str:
+    return (
+        os.getenv("CURIE_VOICE_API_TOKEN") or os.getenv("CURIE_API_AUTH_TOKEN") or ""
+    ).strip()
+
+
+@app.middleware("http")
+async def _enforce_voice_api_auth(request: Request, call_next):
+    configured = _voice_api_token()
+    if configured and request.url.path != "/health":
+        import secrets as _secrets
+        from fastapi.responses import JSONResponse
+
+        auth = str(request.headers.get("authorization") or "").strip()
+        provided = (
+            auth[7:].strip()
+            if auth.lower().startswith("bearer ")
+            else str(request.headers.get("x-curie-api-token") or "").strip()
+        )
+        if not provided or not _secrets.compare_digest(configured, provided):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
+
 persona = load_persona()
 model = ModelConversationService(manager)
 social = SocialConversationService()
@@ -83,11 +111,13 @@ persona_file = os.getenv("PERSONA_FILE", "curie.json")
 if not persona_file.endswith(".json"):
     persona_file += ".json"
 persona_path = ROOT / "assets/personality" / persona_file
-persona_mtime = persona_path.stat().st_mtime_ns
+persona_mtime = persona_path.stat().st_mtime_ns if persona_path.exists() else 0
 
 
 def refresh_persona():
     global persona, persona_mtime
+    if not persona_path.exists():
+        return persona
     mtime = persona_path.stat().st_mtime_ns
     if mtime != persona_mtime:
         persona = load_persona()

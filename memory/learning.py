@@ -137,7 +137,8 @@ def _extract_facts_via_llm(user_message: str) -> dict:
     Use the LLM to extract structured facts from the user message.
     Returns a dict (may be empty).
     """
-    prompt = _EXTRACTION_PROMPT.format(message=user_message[:500])
+    sanitized = str(user_message or "")[:500].replace('"""', "'''")
+    prompt = _EXTRACTION_PROMPT.format(message=sanitized)
 
     raw: Optional[str] = None
     try:
@@ -161,13 +162,13 @@ def _extract_facts_via_llm(user_message: str) -> dict:
     if not raw:
         return {}
 
-    # Extract the first JSON object from the response
-    json_match = re.search(r"\{.*?\}", raw, re.DOTALL)
-    if not json_match:
+    # Extract the first balanced JSON object from the response (supports nested structures)
+    start = raw.find("{")
+    if start < 0:
         return {}
 
     try:
-        facts = json.loads(json_match.group(0))
+        facts, _ = json.JSONDecoder().raw_decode(raw[start:])
         if not isinstance(facts, dict):
             return {}
         # Sanitise: ensure all keys/values are reasonable types
@@ -176,7 +177,11 @@ def _extract_facts_via_llm(user_message: str) -> dict:
         for k, v in facts.items():
             if not isinstance(k, str) or not k.strip():
                 continue
-            key = re.sub(r"[^a-z0-9_]", "_", k.strip().lower())[:50]
+            if "." in k or k.strip().startswith("$"):
+                continue
+            key = re.sub(r"[^a-z0-9_]", "_", k.strip().lower())[:50].strip("_")
+            if not key or key in _PROTECTED_KEYS:
+                continue
             if isinstance(v, _PRIMITIVE_TYPES):
                 clean[key] = v
             elif isinstance(v, list):
@@ -195,12 +200,36 @@ def _extract_facts_via_llm(user_message: str) -> dict:
 
 _PROTECTED_KEYS = frozenset(
     [
-        # These require explicit user action to set
+        # These require explicit user action / control commands to set
         "internal_id",
-        "proactive_messaging_enabled",
-        "proactive_interval_hours",
+        "secret_username",
+        "permissions",
         "roles",
         "is_master",
+        "memory_enabled",
+        "memory_paused_channels",
+        "contact_channels",
+        "proactive_messaging_enabled",
+        "proactive_interval_hours",
+        "proactive_daily_max",
+        "proactive_quiet_hours",
+        "proactive_avoid_topics",
+        "proactive_opportunity_only",
+        "last_proactive_at",
+        "last_proactive_generation_at",
+        "proactive_count_date",
+        "proactive_count_today",
+        "last_user_interaction_at",
+        "x_research_enabled",
+        "ai_scout_enabled",
+        "autonomous_learning_enabled",
+        "bounded_autonomy_enabled",
+        "open_source_contributions_enabled",
+        "hourly_awareness_enabled",
+        "morning_weather_enabled",
+        "portfolio_briefs_enabled",
+        "custom_voice_reference",
+        "active_project",
     ]
 )
 

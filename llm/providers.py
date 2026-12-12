@@ -210,6 +210,24 @@ def _call_openai(
         return None
 
 
+def _merge_consecutive_roles(messages: list[dict]) -> list[dict]:
+    """Merge adjacent non-system turns of the same role for Anthropic/Gemini APIs."""
+    merged: list[dict] = []
+    for item in messages:
+        if item.get("role") == "system":
+            continue
+        role = item.get("role", "user")
+        content = str(item.get("content", ""))
+        if merged and merged[-1]["role"] == role:
+            merged[-1] = {
+                "role": role,
+                "content": merged[-1]["content"] + "\n\n" + content,
+            }
+        else:
+            merged.append({"role": role, "content": content})
+    return merged or [{"role": "user", "content": ""}]
+
+
 def _call_anthropic(
     prompt: str, temperature: float, max_tokens: Optional[int]
 ) -> Optional[str]:
@@ -236,7 +254,7 @@ def _call_anthropic(
             ),
             temperature=temperature,
             system="\n".join(m["content"] for m in messages if m["role"] == "system"),
-            messages=[m for m in messages if m["role"] != "system"],
+            messages=_merge_consecutive_roles(messages),
         )
         text = message.content[0].text if message.content else ""
         logger.debug("Anthropic response received (model=%s)", model)
@@ -279,8 +297,7 @@ def _call_gemini(
                     "role": "model" if m["role"] == "assistant" else "user",
                     "parts": [m["content"]],
                 }
-                for m in messages
-                if m["role"] != "system"
+                for m in _merge_consecutive_roles(messages)
             ],
             generation_config=gen_config,
         )

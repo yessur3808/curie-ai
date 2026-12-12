@@ -119,8 +119,16 @@ class NativeCursor:
 class NativeConnection:
     """Small DB-API compatibility surface used by ``memory.local_store``."""
 
-    def __init__(self, store):
+    def __init__(self, store, path_key: str = "default"):
         self._store = store
+        self._path_key = path_key
+
+    def _depths(self) -> dict[str, int]:
+        depths = getattr(_TRANSACTION_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _TRANSACTION_STATE.depths = depths
+        return depths
 
     def execute(self, sql: str, parameters=()):
         raw = self._store.execute(
@@ -130,20 +138,24 @@ class NativeConnection:
         return NativeCursor(json.loads(raw))
 
     def __enter__(self):
-        depth = int(getattr(_TRANSACTION_STATE, "depth", 0))
+        depths = self._depths()
+        depth = int(depths.get(self._path_key, 0))
         if depth == 0:
             self._store.begin()
-        _TRANSACTION_STATE.depth = depth + 1
+        depths[self._path_key] = depth + 1
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        depth = max(0, int(getattr(_TRANSACTION_STATE, "depth", 1)) - 1)
-        _TRANSACTION_STATE.depth = depth
+        depths = self._depths()
+        depth = max(0, int(depths.get(self._path_key, 1)) - 1)
         if depth == 0:
+            depths.pop(self._path_key, None)
             if exc_type is None:
                 self._store.commit()
             else:
                 self._store.rollback()
+        else:
+            depths[self._path_key] = depth
         return False
 
     def close(self):
@@ -153,11 +165,11 @@ class NativeConnection:
     def commit(self):
         # local_store has a small number of DB-API-compatible helper calls
         # inside an outer managed transaction. Do not prematurely commit it.
-        if int(getattr(_TRANSACTION_STATE, "depth", 0)) == 0:
+        if int(self._depths().get(self._path_key, 0)) == 0:
             self._store.commit()
 
     def rollback(self):
-        if int(getattr(_TRANSACTION_STATE, "depth", 0)) == 0:
+        if int(self._depths().get(self._path_key, 0)) == 0:
             self._store.rollback()
 
 
@@ -172,7 +184,8 @@ def persistence_store(path: str | os.PathLike):
 
 
 def persistence_connection(path: str | os.PathLike) -> NativeConnection:
-    return NativeConnection(persistence_store(path))
+    resolved = str(Path(path).resolve())
+    return NativeConnection(persistence_store(resolved), resolved)
 
 
 def reset_persistence(path: str | os.PathLike) -> None:

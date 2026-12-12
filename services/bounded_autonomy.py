@@ -67,11 +67,24 @@ _FORBIDDEN_FILES = frozenset(
 )
 _GOVERNANCE_PATHS = frozenset(
     {
+        "main.py",
         "agent/action_router.py",
         "agent/tooling/policies.py",
+        "agent/tooling/registry.py",
+        "agent/tooling/smart_home_tools.py",
         "services/action_previews.py",
+        "services/audit.py",
         "services/bounded_autonomy.py",
+        "services/contribution_sandbox.py",
+        "services/credential_vault.py",
+        "services/github_auth.py",
+        "services/infisical_store.py",
+        "services/oauth_state.py",
+        "services/proactive_policy.py",
+        "services/resource_governor.py",
         "services/security.py",
+        "services/vault_runtime.py",
+        "scripts/vault_exec.py",
     }
 )
 
@@ -119,20 +132,25 @@ def _background_capacity_available() -> bool:
 
 
 def _safe_relative_path(value: str) -> str:
-    normalized = str(value or "").strip().replace("\\", "/")
-    path = Path(normalized)
+    from pathlib import PurePosixPath
+
+    raw = str(value or "").strip().replace("\\", "/")
+    path = PurePosixPath(raw)
+    canonical = path.as_posix()
     lowered = tuple(part.casefold() for part in path.parts)
     if (
-        not normalized
-        or normalized.startswith(".")
+        not raw
+        or canonical in {"", "."}
+        or raw.startswith(".")
+        or canonical.startswith(".")
         or path.is_absolute()
         or ".." in path.parts
         or any(part in _FORBIDDEN_PARTS for part in lowered)
         or path.name.casefold() in _FORBIDDEN_FILES
-        or normalized.casefold() in _GOVERNANCE_PATHS
+        or canonical.casefold() in _GOVERNANCE_PATHS
     ):
-        raise PermissionError(f"Autonomous maintenance cannot change {normalized!r}")
-    return normalized
+        raise PermissionError(f"Autonomous maintenance cannot change {raw!r}")
+    return canonical
 
 
 def _test_targets_from_env(repo_root: Path) -> tuple[str, ...]:

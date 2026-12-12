@@ -113,6 +113,7 @@ class ManagedInferenceService:
         priority: str = "active",
         request_id: str | None = None,
         supersede_owner: bool = False,
+        _token_queue: asyncio.Queue[str | None] | None = None,
     ) -> InferenceResult:
         self._ensure_workers()
         if priority not in self.PRIORITIES:
@@ -128,7 +129,7 @@ class ManagedInferenceService:
             future=loop.create_future(),
             created=time.perf_counter(),
             cancelled=asyncio.Event(),
-            token_queue=asyncio.Queue(),
+            token_queue=(_token_queue if _token_queue is not None else asyncio.Queue()),
         )
         if job.request_id in self._jobs:
             raise ValueError("Inference request_id is already active")
@@ -165,17 +166,22 @@ class ManagedInferenceService:
         """Yield emitted tokens while the same managed request is executing."""
         operation = args[0]
         kwargs = dict(kwargs)
-        request_id = kwargs.setdefault("request_id", uuid.uuid4().hex)
-        submit_task = asyncio.create_task(self.submit(operation, **kwargs))
-        while request_id not in self._jobs and not submit_task.done():
-            await asyncio.sleep(0)
-        job = self._jobs.get(request_id)
-        if job:
-            while True:
-                token = await job.token_queue.get()
-                if token is None:
-                    break
-                yield token
+        kwargs.setdefault("request_id", uuid.uuid4().hex)
+        token_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        kwargs["_token_queue"] = token_queue
+
+        async def _run_submit():
+            try:
+                return await self.submit(operation, **kwargs)
+            finally:
+                token_queue.put_nowait(None)
+
+        submit_task = asyncio.create_task(_run_submit())
+        while True:
+            token = await token_queue.get()
+            if token is None:
+                break
+            yield token
         await submit_task
 
     def cancel(self, request_id: str) -> bool:
@@ -190,6 +196,11 @@ class ManagedInferenceService:
                     job.future.cancel()
                 job.token_queue.put_nowait(None)
                 self._jobs.pop(request_id, None)
+        elif request_id not in self._running:
+            if not job.future.done():
+                job.future.cancel()
+            job.token_queue.put_nowait(None)
+            self._jobs.pop(request_id, None)
         return True
 
     def cancel_owner(self, owner_id: str) -> int:
@@ -198,7 +209,7 @@ class ManagedInferenceService:
             self._native.cancel_owner(str(owner_id))
         for job in jobs:
             job.cancelled.set()
-            if self._native is not None and job.request_id not in self._running:
+            if job.request_id not in self._running:
                 if not job.future.done():
                     job.future.cancel()
                 job.token_queue.put_nowait(None)

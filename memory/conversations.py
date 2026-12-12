@@ -1,6 +1,6 @@
 # memory/conversations.py
 
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from .database import get_pg_conn
 
@@ -17,7 +17,7 @@ class ConversationManager:
             cur = conn.cursor()
             cur.execute(
                 "INSERT INTO conversation_memory (user_internal_id, timestamp, role, message) VALUES (%s, %s, %s, %s)",
-                (str(user_internal_id), datetime.utcnow(), role, message),
+                (str(user_internal_id), datetime.now(timezone.utc), role, message),
             )
             conn.commit()
 
@@ -42,9 +42,9 @@ class ConversationManager:
     @staticmethod
     def clear_conversation(user_internal_id=None):
         if not os.getenv("POSTGRES_HOST"):
-            from .local_store import _connect, _LOCK
+            from .local_store import _managed_connection, _LOCK
 
-            with _LOCK, _connect() as conn:
+            with _LOCK, _managed_connection() as conn:
                 if user_internal_id:
                     conn.execute(
                         "DELETE FROM messages WHERE platform='legacy' AND internal_id=?",

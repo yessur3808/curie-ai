@@ -180,13 +180,14 @@ async def transcribe_with_whisper(
     # Models: tiny, base, small, medium, large
     model_name = os.getenv("WHISPER_MODEL", "base")
 
+    loop = asyncio.get_running_loop()
+
     # Check cache first to avoid reloading
     if model_name in _whisper_model_cache:
         logger.info(f"Using cached Whisper model: {model_name}")
         model = _whisper_model_cache[model_name]
     else:
         logger.info(f"Loading Whisper model: {model_name}")
-        loop = asyncio.get_running_loop()
         model = await loop.run_in_executor(None, whisper.load_model, model_name)
         _whisper_model_cache[model_name] = model
         logger.info(f"Cached Whisper model: {model_name}")
@@ -355,9 +356,14 @@ async def text_to_speech(
                 stderr=asyncio.subprocess.PIPE,
             )
             backend = "piper"
-            _, stderr = await asyncio.wait_for(
-                process.communicate(text.encode("utf-8")), timeout=120
-            )
+            try:
+                _, stderr = await asyncio.wait_for(
+                    process.communicate(text.encode("utf-8")), timeout=120
+                )
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
         else:
             allow_espeak = os.getenv("LOCAL_TTS_ALLOW_ESPEAK", "true").lower() in {
                 "1",
@@ -399,12 +405,18 @@ async def text_to_speech(
                 pitch,
                 "-w",
                 wav_path,
+                "--",
                 text,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
             backend = "espeak"
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+            try:
+                _, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
         if process.returncode or not Path(wav_path).is_file():
             logger.error(
                 "Local TTS (%s) failed: %s", backend, stderr.decode(errors="replace")
@@ -420,6 +432,7 @@ async def text_to_speech(
                     "ffmpeg is required to encode %s voice replies", output.suffix
                 )
                 return False
+            codec = "libmp3lame" if output.suffix.casefold() == ".mp3" else "libopus"
             encoder = await asyncio.create_subprocess_exec(
                 ffmpeg,
                 "-y",
@@ -428,12 +441,19 @@ async def text_to_speech(
                 "-i",
                 wav_path,
                 "-c:a",
-                "libopus",
+                codec,
                 str(output),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, encode_error = await asyncio.wait_for(encoder.communicate(), timeout=120)
+            try:
+                _, encode_error = await asyncio.wait_for(
+                    encoder.communicate(), timeout=120
+                )
+            except asyncio.TimeoutError:
+                encoder.kill()
+                await encoder.wait()
+                raise
             if encoder.returncode:
                 logger.error(
                     "Voice encoding failed: %s", encode_error.decode(errors="replace")

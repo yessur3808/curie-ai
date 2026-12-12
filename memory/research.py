@@ -1,13 +1,17 @@
 # memory/research.py
 
-from datetime import datetime
+from datetime import datetime, timezone
 from .database import mongo_db
 
 
 class ResearchManager:
     @staticmethod
     def save_research(topic, content, user_internal_id=None):
-        doc = {"topic": topic, "content": content, "timestamp": datetime.utcnow()}
+        doc = {
+            "topic": topic,
+            "content": content,
+            "timestamp": datetime.now(timezone.utc),
+        }
         if user_internal_id is not None:
             doc["user_id"] = str(user_internal_id)
         mongo_db.research_memory.insert_one(doc)
@@ -22,4 +26,4 @@ class ResearchManager:
 
     @staticmethod
     def search_global_research(topic):
-        return search_research(topic, user_internal_id=None)
+        return ResearchManager.search_research(topic, user_internal_id=None)

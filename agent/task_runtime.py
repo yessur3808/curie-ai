@@ -210,6 +210,10 @@ class DurableTaskRuntime:
             permissions=permissions,
             approved=approved,
         )
+        redacted_params = {
+            key: ("[REDACTED]" if key in definition.audit_redactions else val)
+            for key, val in params.items()
+        }
         started = _now()
         try:
             result = await get_runtime_registry().execute(capability, params, context)
@@ -222,7 +226,7 @@ class DurableTaskRuntime:
                 {
                     "connector": "task_runtime",
                     "validated_action": capability,
-                    "parameters": params,
+                    "parameters": redacted_params,
                     "policy_decision": "allowed",
                     "approval": {
                         "required": definition.risk == "mutating",
@@ -252,7 +256,7 @@ class DurableTaskRuntime:
                 {
                     "connector": "task_runtime",
                     "validated_action": capability,
-                    "parameters": params,
+                    "parameters": redacted_params,
                     "policy_decision": "execution_failed",
                     "approval": {
                         "required": definition.risk == "mutating",
@@ -773,6 +777,11 @@ class DurableTaskRuntime:
                 "approval_token"
             ):
                 raise PermissionError("Task is not waiting for this approval token")
+            if task.get("cancel_requested"):
+                raise PermissionError("Task has been cancelled")
+            deadline = _parse_time(task.get("deadline"))
+            if deadline is not None and deadline <= _now():
+                raise PermissionError("Task deadline has passed")
             from memory.repositories import get_repositories
 
             approval = get_repositories().approvals.consume(owner_id, token, True)
@@ -805,6 +814,11 @@ class DurableTaskRuntime:
             ) from exc
         if task["status"] != "waiting_approval" or token != task.get("approval_token"):
             raise PermissionError("Task is not waiting for this approval token")
+        if task.get("cancel_requested"):
+            raise PermissionError("Task has been cancelled")
+        deadline = _parse_time(task.get("deadline"))
+        if deadline is not None and deadline <= _now():
+            raise PermissionError("Task deadline has passed")
         from memory.repositories import get_repositories
 
         approval = get_repositories().approvals.consume(owner_id, token, True)

@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from llm import manager
 from memory.scraper_patterns import ScraperPatternManager
 from urllib.parse import urlparse, urljoin
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import logging
 import ipaddress
@@ -316,10 +316,10 @@ def save_scraper_pattern(
         domain=domain,
         query_type=query_type,
         content_pattern=content_pattern,
-        last_success=datetime.utcnow() if success else None,
+        last_success=datetime.now(timezone.utc) if success else None,
         last_error=error_msg if not success else None,
         reliability_score=0.9 if success else 0.2,
-        updated_at=datetime.utcnow(),
+        updated_at=datetime.now(timezone.utc),
     )
 
 

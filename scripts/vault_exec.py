@@ -43,5 +43,16 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print("Vault startup failed (" + type(error).__name__ + ").", file=sys.stderr)
+        from services.infisical_store import VaultUnavailable
+
+        if isinstance(error, VaultUnavailable):
+            print(
+                f"Vault startup failed ({type(error).__name__}: {error}).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "Vault startup failed (" + type(error).__name__ + ").",
+                file=sys.stderr,
+            )
         raise SystemExit(1)

@@ -30,7 +30,7 @@ def _lan_host(raw: str) -> str:
                 "Local device hostnames must be single-label or end in .local"
             )
     else:
-        if not (address.is_private or address.is_link_local or address.is_loopback):
+        if not address.is_private or address.is_loopback or address.is_link_local:
             raise ValueError("Local device host must resolve to a private LAN address")
     return host
 
@@ -124,8 +124,15 @@ class NanoleafProvider:
         self, client: httpx.AsyncClient, config: Mapping[str, Any]
     ) -> DeviceSnapshot:
         _device_id, host, token = self._identity(config)
-        response = await client.get(f"http://{host}:16021/api/v1/{token}")
-        response.raise_for_status()
+        try:
+            response = await client.get(f"http://{host}:16021/api/v1/{token}")
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"Nanoleaf device at {host} returned HTTP {exc.response.status_code}"
+            ) from None
+        except httpx.HTTPError:
+            raise RuntimeError(f"Could not reach Nanoleaf device at {host}") from None
         return self._snapshot(config, response.json())
 
     async def list_devices(self, owner_id: str) -> list[DeviceSnapshot]:
@@ -166,11 +173,20 @@ class NanoleafProvider:
         config = matches[0]
         _identity, host, token = self._identity(config)
         async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
-            response = await client.put(
-                f"http://{host}:16021/api/v1/{token}/state/on",
-                json={"on": {"value": state == "on"}},
-            )
-            response.raise_for_status()
+            try:
+                response = await client.put(
+                    f"http://{host}:16021/api/v1/{token}/state/on",
+                    json={"on": {"value": state == "on"}},
+                )
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError(
+                    f"Nanoleaf device at {host} returned HTTP {exc.response.status_code}"
+                ) from None
+            except httpx.HTTPError:
+                raise RuntimeError(
+                    f"Could not reach Nanoleaf device at {host}"
+                ) from None
             snapshot = await self._get(client, config)
         return ControlReceipt(
             self.name, device_id, snapshot.name, state, snapshot.power, snapshot
@@ -394,10 +410,16 @@ class MiHomeProvider:
                 snapshots.append(result)
         return snapshots
 
+    _ALLOWED_POWER_METHODS = frozenset(
+        {"set_power", "on", "off", "power", "set_mode", "set_properties"}
+    )
+
     @staticmethod
     def _set_sync(config: Mapping[str, Any], state: str) -> DeviceSnapshot:
         device = MiHomeProvider._client(config)
-        method = str(config.get("set_power_method") or "set_power")
+        method = str(config.get("set_power_method") or "set_power").strip()
+        if method not in MiHomeProvider._ALLOWED_POWER_METHODS:
+            raise ValueError(f"Disallowed Mi Home power method: {method!r}")
         params = config.get("on_params" if state == "on" else "off_params", [state])
         params = params if isinstance(params, list) else [params]
         callable_method = getattr(device, method, None)

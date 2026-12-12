@@ -94,9 +94,9 @@ def isolated_runtime(monkeypatch, tmp_path):
     except ImportError:
         pass
     try:
-        from llm.inference_service import reset_inference_service
+        from services.credential_vault import reset_remote_store_cache
 
-        reset_inference_service()
+        reset_remote_store_cache()
     except ImportError:
         pass
     yield

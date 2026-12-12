@@ -2,17 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
 import hashlib
 import os
 import secrets
+import threading
 from urllib.parse import quote, urlencode
+import weakref
 
 import httpx
 
 from services.credential_vault import delete_credential, get_credential, put_credential
 from services.oauth_state import consume_oauth_state, save_oauth_state
+
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _refresh_lock(owner_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _REFRESH_LOCKS_GUARD:
+        per_loop = _REFRESH_LOCKS.setdefault(loop, {})
+        lock = per_loop.get(owner_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            per_loop[owner_id] = lock
+        return lock
+
 
 _AUTH_URL = "https://x.com/i/oauth2/authorize"
 _TOKEN_URL = "https://api.x.com/2/oauth2/token"
@@ -164,27 +184,35 @@ async def _access_token(owner_id: str) -> str:
         raise PermissionError("X is not connected for this owner")
     if float(token.get("expires_at", 0)) > datetime.now(timezone.utc).timestamp():
         return str(token["access_token"])
-    if not token.get("refresh_token"):
-        raise PermissionError("X authorization expired; reconnect the account")
-    headers, client_fields = _client_auth()
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
-            _TOKEN_URL,
-            headers=headers,
-            data={
-                **client_fields,
-                "grant_type": "refresh_token",
-                "refresh_token": token["refresh_token"],
-            },
+    async with _refresh_lock(owner_id):
+        token = get_credential(owner_id, "x")
+        if not token:
+            raise PermissionError("X is not connected for this owner")
+        if float(token.get("expires_at", 0)) > datetime.now(timezone.utc).timestamp():
+            return str(token["access_token"])
+        if not token.get("refresh_token"):
+            raise PermissionError("X authorization expired; reconnect the account")
+        headers, client_fields = _client_auth()
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                _TOKEN_URL,
+                headers=headers,
+                data={
+                    **client_fields,
+                    "grant_type": "refresh_token",
+                    "refresh_token": token["refresh_token"],
+                },
+            )
+            _check_response(response)
+            refreshed = response.json()
+        token.update(refreshed)
+        token["expires_at"] = (
+            datetime.now(timezone.utc).timestamp()
+            + int(token.get("expires_in", 7200))
+            - 60
         )
-        _check_response(response)
-        refreshed = response.json()
-    token.update(refreshed)
-    token["expires_at"] = (
-        datetime.now(timezone.utc).timestamp() + int(token.get("expires_in", 7200)) - 60
-    )
-    put_credential(owner_id, "x", token)
-    return str(token["access_token"])
+        put_credential(owner_id, "x", token)
+        return str(token["access_token"])
 
 
 async def _request(owner_id: str, method: str, path: str, **kwargs) -> dict:

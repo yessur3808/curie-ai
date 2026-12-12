@@ -135,6 +135,37 @@ def is_master(internal_id: str) -> bool:
     return bool(configured) and configured == str(internal_id)
 
 
+_SANDBOX_USER_PERMISSIONS = frozenset(
+    {"write_project", "schedule_reminder", "browser_interact"}
+)
+_OWNER_PERMISSIONS = frozenset(
+    {
+        "gmail_send",
+        "calendar_write",
+        "x_write",
+        "x_dm_write",
+        "github_write",
+        "home_control",
+    }
+)
+
+
+def resolve_permissions(
+    internal_id: str, profile: dict | None = None
+) -> frozenset[str]:
+    """Return explicit capability permissions for an authenticated caller."""
+    granted = set(_SANDBOX_USER_PERMISSIONS)
+    if is_master(internal_id):
+        granted.update(_OWNER_PERMISSIONS)
+        if os.getenv("CURIE_ENABLE_SECURITY_SKILLS", "").strip().casefold() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            granted.add("security_ops")
+    return frozenset(granted)
+
+
 def user_project_root(internal_id: str) -> Path:
     root = (PROJECTS_ROOT / re.sub(r"[^A-Za-z0-9_-]", "_", str(internal_id))).resolve()
     if not within(root, PROJECTS_ROOT):

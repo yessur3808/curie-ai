@@ -30,6 +30,10 @@ class AssistantBackgroundService:
         return bool(connector and await self.send(connector, target, text))
 
     def start(self):
+        if any(thread.is_alive() for thread in self.threads):
+            return
+        self.stop_event.clear()
+        self.threads = []
         set_delivery_channels(self.connectors)
         for callback, name in (
             (self._awareness_tick, "awareness"),
@@ -38,7 +42,10 @@ class AssistantBackgroundService:
             (self.personal_briefs.run_once, "personal-briefs"),
         ):
             thread = threading.Thread(
-                target=self._loop, args=(callback,), name=f"curie-{name}", daemon=True
+                target=self._loop,
+                args=(callback, name),
+                name=f"curie-{name}",
+                daemon=True,
             )
             self.threads.append(thread)
             thread.start()
@@ -48,14 +55,19 @@ class AssistantBackgroundService:
         set_delivery_channels(())
         for thread in self.threads:
             thread.join(timeout=2)
+        self.threads = []
 
-    def _loop(self, callback):
+    def _loop(self, callback, name="unknown"):
         while not self.stop_event.is_set():
             try:
                 asyncio.run(callback())
             except Exception as exc:
                 logger.warning(
-                    "Assistant background cycle failed: %s", type(exc).__name__
+                    "Assistant background cycle (%s) failed: %s: %s",
+                    name,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
                 )
             self.stop_event.wait(30)
 

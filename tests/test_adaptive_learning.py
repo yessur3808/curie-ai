@@ -64,7 +64,7 @@ def test_explicit_memories_have_provenance_and_no_expiry(monkeypatch):
     assert update["$set"]["source"] == "explicit_user_statement"
     assert update["$set"]["confidence"] == 1.0
     assert update["$set"]["expires_at"] is None
-    assert update["$inc"]["confirmation_count"] == 1
+    assert update["$set"]["confirmation_count"] == 1
 
 
 def test_local_sqlite_fallback_persists_profile_history_and_skill(

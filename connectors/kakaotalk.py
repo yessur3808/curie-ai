@@ -122,7 +122,7 @@ async def kakao_webhook(request: Request) -> JSONResponse:
         "external_chat_id": kakao_user_id,
         "message_id": block_id,
         "text": utterance,
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
 

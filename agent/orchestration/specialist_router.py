@@ -42,8 +42,16 @@ class SpecialistRouter:
                 result = await result
             return ResponseCandidate(str(result), route) if result else None
         try:
+            from agent.tooling import policies
+
             result = await self.registry.execute(
-                route, {"text": text}, ToolContext(str(internal_id), platform=platform)
+                route,
+                {"text": text},
+                ToolContext(
+                    str(internal_id),
+                    platform=platform,
+                    permissions=policies.resolve_permissions(str(internal_id)),
+                ),
             )
         except Exception as exc:
             return ResponseCandidate(user_facing_tool_error(exc, route), route)

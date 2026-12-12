@@ -57,7 +57,7 @@ def get_internal_id(
     return UserManager.get_or_create_user_internal_id(
         channel=platform,
         external_id=wa_user_id,
-        secret_username=wa_username,
+        secret_username=f"{platform}_{wa_user_id}",
         updated_by="whatsapp_bot",
     )
 
@@ -237,20 +237,9 @@ async def handle_message(message):
             return
 
         if user_message.startswith("/identify"):
-            parts = user_message.split(maxsplit=1)
-            if len(parts) < 2:
-                await message.reply("Usage: /identify <your_secret_username>")
-                return
-
-            secret_username = parts[1]
-            internal_id_found = UserManager.get_internal_id_by_secret_username(
-                secret_username
+            await message.reply(
+                "❌ Direct /identify account linking is disabled for security."
             )
-            if internal_id_found:
-                user_session_map[wa_user_id] = internal_id_found
-                await message.reply("✅ Identity linked successfully.")
-            else:
-                await message.reply("❌ No user found with that secret_username.")
             return
 
         if user_message.startswith("/reminders"):
@@ -263,7 +252,7 @@ async def handle_message(message):
             "external_chat_id": chat_id,
             "message_id": message_id,
             "text": user_message,
-            "timestamp": datetime.datetime.utcnow(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc),
             "internal_id": internal_id,
             "connector_account_id": os.getenv("WHATSAPP_PHONE_NUMBER_ID", "default"),
             "attachments": attachment_descriptors,

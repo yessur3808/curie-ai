@@ -105,12 +105,23 @@ def _validate_literal(value: Any) -> None:
         parsed = urlsplit(value)
         if parsed.scheme and parsed.scheme not in {"http", "https"}:
             raise ValueError("Only HTTP(S) URLs are allowed in workflow parameters")
-        if parsed.hostname and parsed.hostname.casefold() in {
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        }:
-            raise ValueError("Private or loopback URLs are not allowed")
+        if parsed.hostname:
+            import ipaddress
+
+            host = parsed.hostname.casefold().rstrip(".")
+            if host in {"localhost", "metadata.google.internal"} or host.endswith(
+                (".local", ".internal", ".localhost")
+            ):
+                raise ValueError("Private or loopback URLs are not allowed")
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                addr = None
+            if addr is not None:
+                mapped = getattr(addr, "ipv4_mapped", None)
+                check = mapped if mapped is not None else addr
+                if not check.is_global:
+                    raise ValueError("Private or loopback URLs are not allowed")
         path = PurePath(value)
         if (path.is_absolute() or ".." in path.parts) and not parsed.scheme:
             raise ValueError(
@@ -246,6 +257,8 @@ def draft_skill(
             ) == (workflow_steps or []):
                 return item
             raise ValueError("An active skill already owns an identical trigger")
+    if not trigger_examples:
+        raise ValueError("At least one trigger example is required")
     version = max((int(item.get("version", 1)) for item in existing), default=0) + 1
     skill_id = f"{owner_id}:{name}:v{version}"
     document = {
@@ -436,18 +449,23 @@ def handle_skill_command(owner_id: str, text: str) -> str | None:
         return f"Archived learned skill `{name}` after your confirmation."
     if action == "rollback":
         active = [item for item in skills if item.get("status") == "active"]
-        previous = sorted(
-            skills, key=lambda item: int(item.get("version", 1)), reverse=True
-        )[1:2]
-        if not previous:
-            return f"No earlier version of `{name}` is available."
+        eligible_previous = [
+            item
+            for item in sorted(
+                skills, key=lambda item: int(item.get("version", 1)), reverse=True
+            )
+            if item.get("status")
+            not in {"active", "rejected", "evaluation_failed", "pending"}
+        ]
+        if not eligible_previous:
+            return f"No earlier approved version of `{name}` is available."
         for item in active:
             _update(
                 owner_id,
                 str(item.get("id") or item.get("_id")),
                 {"status": "rolled_back"},
             )
-        target = previous[0]
+        target = eligible_previous[0]
         _update(
             owner_id, str(target.get("id") or target.get("_id")), {"status": "active"}
         )

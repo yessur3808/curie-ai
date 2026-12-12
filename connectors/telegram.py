@@ -340,7 +340,7 @@ def get_internal_id(
     tg_user_id: int, telegram_username: str, platform: str = "telegram"
 ) -> str:
     """
-    Get internal user ID, respecting /identify command if used.
+    Get internal user ID for this Telegram user.
     """
     if tg_user_id in user_session_map:
         return user_session_map[tg_user_id]
@@ -348,7 +348,7 @@ def get_internal_id(
     return UserManager.get_or_create_user_internal_id(
         channel=platform,
         external_id=tg_user_id,
-        secret_username=telegram_username,
+        secret_username=f"{platform}_{tg_user_id}",
         updated_by="telegram_bot",
     )
 
@@ -633,6 +633,8 @@ async def _typing_heartbeat(message) -> None:
 
 
 async def handle_busy(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.from_user:
+        return
     tg_user_id = update.message.from_user.id
     set_busy_temporarily(tg_user_id)
     await update.message.reply_text(
@@ -641,6 +643,8 @@ async def handle_busy(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.from_user:
+        return
     tg_user_id = update.message.from_user.id
     clear_user_busy(tg_user_id)
     await update.message.reply_text(presentation_message("resumed"))
@@ -793,6 +797,8 @@ async def handle_remember(update: Update, context: ContextTypes.DEFAULT_TYPE):
     Explicit remember command: /remember <key> <value>
     Example: /remember favorite_food pizza
     """
+    if not update.message or not update.message.from_user:
+        return
     tg_user_id = update.message.from_user.id
     args = context.args if hasattr(context, "args") else []
 
@@ -802,7 +808,17 @@ async def handle_remember(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    key = args[0]
+    key = args[0].strip()
+    from memory.learning import _PROTECTED_KEYS
+
+    if (
+        not key
+        or "." in key
+        or key.startswith("$")
+        or key.casefold() in _PROTECTED_KEYS
+    ):
+        await update.message.reply_text("❌ That profile key cannot be modified here.")
+        return
     value = " ".join(args[1:])
 
     telegram_username = update.message.from_user.username or f"telegram_{tg_user_id}"
@@ -813,21 +829,11 @@ async def handle_remember(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_identify(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_user_id = update.message.from_user.id
-    args = context.args if hasattr(context, "args") else []
-    if not args:
-        await update.message.reply_text("Usage: /identify <your_secret_username>")
+    if not update.message:
         return
-
-    secret_username = args[0]
-    internal_id = UserManager.get_internal_id_by_secret_username(secret_username)
-    if internal_id:
-        user_session_map[tg_user_id] = internal_id
-        await update.message.reply_text(
-            f"✅ Identity linked to secret_username `{secret_username}`."
-        )
-    else:
-        await update.message.reply_text("❌ No user found with that secret_username.")
+    await update.message.reply_text(
+        "❌ Direct /identify account linking is disabled for security."
+    )
 
 
 async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -836,6 +842,8 @@ async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     Routes through process_message so the logic is in one place and works
     identically across all connectors (Discord, API, etc.).
     """
+    if not update.message or not update.message.from_user:
+        return
     if not _runtime.workflow:
         await update.message.reply_text(presentation_message("unavailable"))
         return
@@ -853,7 +861,7 @@ async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "external_chat_id": update.message.chat_id,
         "message_id": str(update.message.message_id),
         "text": "/reset",
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _runtime.workflow.process_message(normalized_input)
@@ -864,6 +872,8 @@ async def handle_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /history — show how many messages are stored for this user.
     """
+    if not update.message or not update.message.from_user:
+        return
     if not _runtime.workflow:
         await update.message.reply_text(presentation_message("unavailable"))
         return
@@ -878,7 +888,7 @@ async def handle_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "external_chat_id": update.message.chat_id,
         "message_id": str(update.message.message_id),
         "text": "/history",
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _runtime.workflow.process_message(normalized_input)
@@ -886,6 +896,8 @@ async def handle_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_clear_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.from_user:
+        return
     tg_user_id = update.message.from_user.id
     telegram_username = update.message.from_user.username or f"telegram_{tg_user_id}"
     internal_id = get_internal_id(tg_user_id, telegram_username)
@@ -920,7 +932,7 @@ async def handle_workflow_command(update: Update, context: ContextTypes.DEFAULT_
         "external_chat_id": update.message.chat_id,
         "message_id": str(update.message.message_id),
         "text": update.message.text or "",
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _runtime.workflow.process_message(normalized_input)
@@ -993,7 +1005,7 @@ async def _process_and_reply(
         "external_chat_id": update.message.chat_id,
         "message_id": update.message.message_id,
         "text": user_message,
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
         "connector_account_id": os.getenv("TELEGRAM_BOT_USERNAME", "default"),
         "attachments": attachments or [],
@@ -1146,6 +1158,8 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Main message handler - normalize and process through ChatWorkflow."""
+    if not update.message or not update.message.from_user:
+        return
     if not _runtime.workflow:
         await update.message.reply_text(presentation_message("unavailable"))
         return
@@ -1311,7 +1325,7 @@ async def handle_reminders(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "external_chat_id": update.message.chat_id,
         "message_id": str(update.message.message_id),
         "text": "list my reminders",
-        "timestamp": datetime.datetime.utcnow(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
     }
     result = await _runtime.workflow.process_message(normalized_input)
@@ -1376,7 +1390,12 @@ def start_telegram_bot(workflow: ChatWorkflow):
         app.add_handler(CommandHandler(name, callback))
     app.add_handler(MessageHandler(filters.COMMAND, handle_unknown_command))
     app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & ~filters.UpdateType.EDITED_MESSAGE,
+            handle_message,
+        )
+    )
     app.add_handler(MessageHandler(filters.VOICE, handle_message))
     app.add_handler(
         MessageHandler(filters.PHOTO | filters.Document.ALL, handle_media_message)

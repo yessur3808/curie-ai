@@ -579,6 +579,8 @@ async def execute_request(
                         "That mutation may already have been submitted. I won't send "
                         "a duplicate until its prior receipt or state can be checked."
                     )
+        from agent.tooling import policies as _tooling_policies
+
         tool_result = await registry.execute(
             req.action,
             execution_params,
@@ -586,6 +588,9 @@ async def execute_request(
                 internal_id=str(internal_id),
                 profile=profile,
                 platform=str(profile.get("_connector", "unknown")),
+                permissions=_tooling_policies.resolve_permissions(
+                    str(internal_id), profile
+                ),
                 approved=approved,
             ),
         )

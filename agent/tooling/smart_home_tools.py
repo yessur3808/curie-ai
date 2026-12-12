@@ -12,7 +12,7 @@ from agent.tooling.errors import ToolExecutionError
 
 def _require_home_owner(context: ToolContext) -> None:
     configured = os.getenv("MASTER_USER_ID", "").strip()
-    if configured and configured != str(context.internal_id):
+    if not configured or configured != str(context.internal_id):
         raise PermissionError(
             "Smart-home data and controls are available only to Curie's configured owner"
         )

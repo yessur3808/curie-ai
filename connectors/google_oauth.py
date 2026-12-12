@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import hashlib
 import os
 import secrets
+import threading
 from urllib.parse import urlencode
+import weakref
 
 import httpx
 
 from services.credential_vault import delete_credential, get_credential, put_credential
 from services.oauth_state import consume_oauth_state, save_oauth_state
+
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def _refresh_lock(key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _REFRESH_LOCKS_GUARD:
+        per_loop = _REFRESH_LOCKS.setdefault(loop, {})
+        lock = per_loop.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            per_loop[key] = lock
+        return lock
+
 
 CALENDAR_READ_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 CALENDAR_WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.events"
@@ -48,6 +68,7 @@ def authorization_url(owner_id: str, *, product: str, write: bool = False) -> st
     redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI")
     if not client_id or not redirect_uri:
         raise RuntimeError("Google OAuth client ID and redirect URI are not configured")
+    scopes = _scopes(product, write)
     verifier, challenge = _pkce()
     state = secrets.token_urlsafe(32)
     save_oauth_state(
@@ -71,7 +92,7 @@ def authorization_url(owner_id: str, *, product: str, write: bool = False) -> st
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
-                "scope": " ".join(_scopes(product, write)),
+                "scope": " ".join(scopes),
                 "access_type": "offline",
                 "prompt": "consent",
                 "include_granted_scopes": "true",
@@ -115,27 +136,35 @@ async def _access_token(owner_id: str, product: str = "gmail") -> str:
         raise PermissionError(f"Google {product} is not connected for this owner")
     if float(token.get("expires_at", 0)) > datetime.now(timezone.utc).timestamp():
         return str(token["access_token"])
-    refresh_token = token.get("refresh_token")
-    if not refresh_token:
-        raise PermissionError("Google authorization expired; reconnect the account")
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
-            _TOKEN_URL,
-            data={
-                "client_id": os.environ["GOOGLE_OAUTH_CLIENT_ID"],
-                "client_secret": os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", ""),
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
+    async with _refresh_lock(f"{owner_id}:{product}"):
+        token = get_credential(owner_id, f"google:{product}")
+        if not token:
+            raise PermissionError(f"Google {product} is not connected for this owner")
+        if float(token.get("expires_at", 0)) > datetime.now(timezone.utc).timestamp():
+            return str(token["access_token"])
+        refresh_token = token.get("refresh_token")
+        if not refresh_token:
+            raise PermissionError("Google authorization expired; reconnect the account")
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                _TOKEN_URL,
+                data={
+                    "client_id": os.environ["GOOGLE_OAUTH_CLIENT_ID"],
+                    "client_secret": os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", ""),
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            )
+            response.raise_for_status()
+            token.update(response.json())
+        token["refresh_token"] = refresh_token
+        token["expires_at"] = (
+            datetime.now(timezone.utc).timestamp()
+            + int(token.get("expires_in", 3600))
+            - 60
         )
-        response.raise_for_status()
-        token.update(response.json())
-    token["refresh_token"] = refresh_token
-    token["expires_at"] = (
-        datetime.now(timezone.utc).timestamp() + int(token.get("expires_in", 3600)) - 60
-    )
-    put_credential(owner_id, f"google:{product}", token)
-    return str(token["access_token"])
+        put_credential(owner_id, f"google:{product}", token)
+        return str(token["access_token"])
 
 
 async def gmail_search(owner_id: str, query: str, limit: int = 10) -> list[dict]:

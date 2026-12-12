@@ -75,7 +75,7 @@ def decompose_request(
     """
     original = str(text or "").strip()
     if not original:
-        return CompoundRequest(original, ())
+        return CompoundRequest(original, (), False)
     meaningful = independently_meaningful or (lambda value: bool(value.strip()))
     sequential = _parts(_SEQUENCE, original)
     relation = ClauseRelation.REQUESTED_ORDER
