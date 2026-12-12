@@ -10,9 +10,7 @@ variables and writes them to the project's .env file.  Ends with a
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
-from typing import Optional
 
 try:
     from rich.console import Console
@@ -96,6 +94,10 @@ def _write_env_file(path: Path, values: dict[str, str]) -> None:
             new_lines.append(f"{key}={val}")
 
     path.write_text("\n".join(new_lines) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def run_onboard(verbose: bool = False) -> int:
@@ -123,32 +125,42 @@ def run_onboard(verbose: bool = False) -> int:
     existing = _load_env_file(env_path)
     updates: dict[str, str] = {}
 
-    # ── Database ──────────────────────────────────────────────────────────
-    _print("\n[bold]1. Database[/bold]")
-    _print("  Curie needs PostgreSQL for user data and MongoDB for memory/sessions.")
-
-    pg_dsn = _prompt(
-        "  [cyan]POSTGRES_DSN[/cyan]",
-        default=existing.get(
-            "POSTGRES_DSN", "postgresql://user:pass@localhost:5432/curie"
-        ),
+    # ── Storage ───────────────────────────────────────────────────────────
+    _print("\n[bold]1. Storage[/bold]")
+    _print(
+        "  Curie uses local SQLite by default (zero external database services required)."
     )
-    if pg_dsn:
-        updates["POSTGRES_DSN"] = pg_dsn
-
-    mongo_uri = _prompt(
-        "  [cyan]MONGODB_URI[/cyan]",
-        default=existing.get("MONGODB_URI", "mongodb://localhost:27017"),
+    sqlite_path = _prompt(
+        "  [cyan]CURIE_LOCAL_MEMORY_DB[/cyan]  (leave blank for default SQLite path)",
+        default=existing.get("CURIE_LOCAL_MEMORY_DB", ""),
     )
-    if mongo_uri:
-        updates["MONGODB_URI"] = mongo_uri
+    if sqlite_path:
+        updates["CURIE_LOCAL_MEMORY_DB"] = sqlite_path
 
-    mongo_db_name = _prompt(
-        "  [cyan]MONGODB_DB[/cyan]  (database name)",
-        default=existing.get("MONGODB_DB", "curie"),
-    )
-    if mongo_db_name:
-        updates["MONGODB_DB"] = mongo_db_name
+    if _confirm(
+        "  Configure optional external PostgreSQL/MongoDB backends instead?",
+        default=bool(existing.get("POSTGRES_DSN") or existing.get("MONGODB_URI")),
+    ):
+        pg_dsn = _prompt(
+            "  [cyan]POSTGRES_DSN[/cyan]  (optional)",
+            default=existing.get("POSTGRES_DSN", ""),
+        )
+        if pg_dsn:
+            updates["POSTGRES_DSN"] = pg_dsn
+
+        mongo_uri = _prompt(
+            "  [cyan]MONGODB_URI[/cyan]  (optional)",
+            default=existing.get("MONGODB_URI", ""),
+        )
+        if mongo_uri:
+            updates["MONGODB_URI"] = mongo_uri
+
+        mongo_db_name = _prompt(
+            "  [cyan]MONGODB_DB[/cyan]  (database name)",
+            default=existing.get("MONGODB_DB", "curie"),
+        )
+        if mongo_db_name:
+            updates["MONGODB_DB"] = mongo_db_name
 
     # ── LLM Provider ──────────────────────────────────────────────────────
     _print("\n[bold]2. LLM Provider[/bold]")
@@ -321,14 +333,22 @@ def run_onboard(verbose: bool = False) -> int:
             "  [cyan]PERSONA_FILE[/cyan]",
             default=_existing_persona,
         )
-    if persona_file and persona_file != _existing_persona:
-        _print("Create a separate assistant with: curie personality add NAME --persona assets/personality/FILE.json")
+    if (
+        persona_file
+        and "PERSONA_FILE" in existing
+        and persona_file != _existing_persona
+    ):
+        _print(
+            "Create a separate assistant with: curie personality add NAME --persona assets/personality/FILE.json"
+        )
         _print("This installation keeps its existing personality and memory.")
-    updates["PERSONA_FILE"] = _existing_persona
+        updates["PERSONA_FILE"] = _existing_persona
+    elif persona_file:
+        updates["PERSONA_FILE"] = persona_file
 
     assistant_name = _prompt(
-        "  [cyan]ASSISTANT_NAME[/cyan]  (display name, e.g. jarvis / friday)",
-        default=existing.get("ASSISTANT_NAME", "jarvis"),
+        "  [cyan]ASSISTANT_NAME[/cyan]  (display name, e.g. Curie)",
+        default=existing.get("ASSISTANT_NAME", "Curie"),
     )
     if assistant_name:
         updates["ASSISTANT_NAME"] = assistant_name

@@ -23,22 +23,15 @@ The canvas is self-contained (no CDN dependencies) and uses:
 
 from __future__ import annotations
 
-from utils.instance_paths import assistant_state_dir
-
 import json
 import socket
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# tasks.json location (mirrors cli/tasks.py)
-# ---------------------------------------------------------------------------
-_CURIE_DIR = assistant_state_dir()
-_TASKS_FILE = _CURIE_DIR / "tasks.json"
+from cli.tasks import TASKS_FILE as _TASKS_FILE
 
 _SHUTDOWN_EVENT = threading.Event()
 
@@ -431,6 +424,15 @@ cvs.addEventListener('mousedown', e => {
   }
 });
 
+function escHtml(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 cvs.addEventListener('mousemove', e => {
   const p = canvasPoint(e);
   const hit = hitTest(p.x, p.y);
@@ -440,19 +442,20 @@ cvs.addEventListener('mousemove', e => {
   const tip = document.getElementById('tooltip');
   if (hit) {
     const lines = [];
+    const color = (COLOR[hit.status] || COLOR.default).stroke;
     if (hit.isRoot) {
-      lines.push(`<b>${hit.task.description || hit.task.id}</b>`);
-      lines.push(`Status: <span style="color:${(COLOR[hit.status]||COLOR.default).stroke}">${hit.status}</span>`);
-      if (hit.channel) lines.push(`Channel: ${hit.channel}`);
+      lines.push(`<b>${escHtml(hit.task.description || hit.task.id)}</b>`);
+      lines.push(`Status: <span style="color:${escHtml(color)}">${escHtml(hit.status)}</span>`);
+      if (hit.channel) lines.push(`Channel: ${escHtml(hit.channel)}`);
       const agents = Object.values(hit.task.sub_agents||{});
       if (agents.length) lines.push(`Sub-agents: ${agents.length}`);
     } else {
       const agent = (hit.task.sub_agents||{})[hit.subId]||{};
-      lines.push(`<b>${agent.role || hit.subId}</b>`);
-      lines.push(`Status: <span style="color:${(COLOR[hit.status]||COLOR.default).stroke}">${hit.status}</span>`);
-      if (agent.model) lines.push(`Model: ${agent.model}`);
-      if (agent.description) lines.push(`Activity: ${agent.description}`);
-      if (agent.result_summary) lines.push(`Result: ${agent.result_summary}`);
+      lines.push(`<b>${escHtml(agent.role || hit.subId)}</b>`);
+      lines.push(`Status: <span style="color:${escHtml(color)}">${escHtml(hit.status)}</span>`);
+      if (agent.model) lines.push(`Model: ${escHtml(agent.model)}`);
+      if (agent.description) lines.push(`Activity: ${escHtml(agent.description)}`);
+      if (agent.result_summary) lines.push(`Result: ${escHtml(agent.result_summary)}`);
     }
     tip.innerHTML = lines.join('<br>');
     tip.style.display = 'block';
@@ -586,11 +589,14 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # suppress access logs
 
     def do_GET(self) -> None:
-        if self.path == "/":
+        from urllib.parse import urlsplit
+
+        route = urlsplit(self.path).path
+        if route == "/":
             self._serve_html()
-        elif self.path == "/events":
+        elif route == "/events":
             self._serve_sse()
-        elif self.path == "/data":
+        elif route == "/data":
             self._serve_data()
         else:
             self.send_error(404)
@@ -599,6 +605,10 @@ class _Handler(BaseHTTPRequestHandler):
         data = _HTML.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+        )
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -617,7 +627,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         try:
             while not _SHUTDOWN_EVENT.is_set():

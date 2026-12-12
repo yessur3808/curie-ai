@@ -9,7 +9,6 @@ from __future__ import annotations
 import sys
 import os
 import importlib
-import subprocess
 from pathlib import Path
 
 try:
@@ -56,8 +55,7 @@ def _check_core_deps() -> list[tuple[str, str, str]]:
     core = [
         "fastapi",
         "uvicorn",
-        "psycopg2",
-        "pymongo",
+        "sqlite3",
         "dotenv",
         "requests",
         "httpx",
@@ -67,7 +65,7 @@ def _check_core_deps() -> list[tuple[str, str, str]]:
     for mod in core:
         try:
             m = importlib.import_module(mod)
-            ver = getattr(m, "__version__", "?")
+            ver = getattr(m, "__version__", getattr(m, "sqlite_version", "?"))
             rows.append(_check(mod, True, ver))
         except ImportError:
             rows.append(_check(mod, False, "not installed"))
@@ -79,7 +77,10 @@ def _check_optional_deps() -> list[tuple[str, str, str]]:
         ("psutil", "System metrics (curie metrics)"),
         ("telegram", "Telegram connector"),
         ("discord", "Discord connector"),
+        ("slack_bolt", "Slack connector"),
         ("llama_cpp", "Local LLM (llama-cpp-python)"),
+        ("psycopg2", "PostgreSQL backend (optional)"),
+        ("pymongo", "MongoDB backend (optional)"),
         ("pynvml", "NVIDIA GPU monitoring"),
     ]
     rows = []
@@ -103,25 +104,82 @@ def _check_env_vars() -> list[tuple[str, str, str]]:
         except ImportError:
             pass
 
-    required = [
-        "POSTGRES_DSN",
-        "MONGODB_URI",
-    ]
     optional_env = [
+        "CURIE_LOCAL_MEMORY_DB",
         "TELEGRAM_BOT_TOKEN",
         "DISCORD_BOT_TOKEN",
+        "SLACK_BOT_TOKEN",
         "MASTER_USER_ID",
         "LLM_PROVIDER_PRIORITY",
         "RUN_API",
         "RUN_TELEGRAM",
+        "POSTGRES_DSN",
+        "MONGODB_URI",
     ]
     rows = []
-    for k in required:
-        val = os.getenv(k)
-        rows.append(_check(k, bool(val), "set" if val else "not set (required)"))
     for k in optional_env:
         val = os.getenv(k)
         rows.append(_check(k, True, "set" if val else "not set", warn_only=True))
+    return rows
+
+
+def _check_storage_and_native() -> list[tuple[str, str, str]]:
+    rows = []
+    try:
+        import sqlite3
+        from memory import local_store
+
+        db_path = Path(local_store._PATH)
+        if db_path.exists():
+            with sqlite3.connect(db_path, timeout=5) as conn:
+                check = conn.execute("PRAGMA quick_check").fetchone()
+            ok = bool(check and check[0] == "ok")
+            wal_path = Path(f"{db_path}-wal")
+            wal_mb = (
+                wal_path.stat().st_size / (1024 * 1024) if wal_path.exists() else 0.0
+            )
+            detail = f"{db_path.name} ({check[0] if check else 'unknown'}, WAL {wal_mb:.1f} MB)"
+            rows.append(_check("SQLite memory store", ok, detail))
+        else:
+            rows.append(
+                _check(
+                    "SQLite memory store",
+                    True,
+                    f"will initialize at {db_path}",
+                    warn_only=True,
+                )
+            )
+    except Exception as exc:
+        rows.append(_check("SQLite memory store", False, str(exc)))
+
+    native_modules = [
+        ("_curie_runtime_kernel", "Runtime kernel"),
+        ("_curie_task_engine", "Durable task engine"),
+        ("_curie_connector_gateway", "Connector delivery gateway"),
+        ("_curie_device_resolver", "Device & entity resolver"),
+        ("_curie_media_transport", "Media & audio transport"),
+        ("_curie_memory_kernel", "Memory retrieval kernel"),
+        ("_curie_api_voice_runtime", "API & voice runtime"),
+    ]
+    available = []
+    missing = []
+    for mod, _label in native_modules:
+        try:
+            importlib.import_module(mod)
+            available.append(mod)
+        except Exception:
+            missing.append(mod)
+    rows.append(
+        _check(
+            "Native Rust extensions",
+            not missing,
+            (
+                f"{len(available)}/{len(native_modules)} loaded"
+                + (f" (missing: {', '.join(missing)})" if missing else "")
+            ),
+            warn_only=True,
+        )
+    )
     return rows
 
 
@@ -190,11 +248,11 @@ def _check_network() -> list[tuple[str, str, str]]:
     try:
         import socket
 
-        socket.setdefaulttimeout(3)
-        socket.gethostbyname("api.telegram.org")
-        rows.append(_check("DNS resolution (api.telegram.org)", True))
+        with socket.create_connection(("api.telegram.org", 443), timeout=3):
+            pass
+        rows.append(_check("DNS & TLS connectivity (api.telegram.org)", True))
     except Exception as e:
-        rows.append(_check("DNS resolution", False, str(e), warn_only=True))
+        rows.append(_check("DNS & TLS connectivity", False, str(e), warn_only=True))
 
     try:
         import requests
@@ -235,6 +293,7 @@ def run_doctor(verbose: bool = False) -> int:
         ("Core Dependencies", _check_core_deps()),
         ("Optional Dependencies", _check_optional_deps()),
         ("Environment Variables", _check_env_vars()),
+        ("Storage & Native Runtime", _check_storage_and_native()),
         ("Files & Daemon", _check_services()),
         ("Inference Accelerators", _check_accelerators()),
         ("Network", network_rows),

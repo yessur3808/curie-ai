@@ -84,43 +84,63 @@ def _default_state() -> dict[str, Any]:
     }
 
 
+_ROLLOUT_CACHE_LOCK = __import__("threading").Lock()
+_ROLLOUT_CACHE: dict[str, tuple[tuple[bool, int, int], dict[str, Any]]] = {}
+
+
 def read_rollout_state(path: str | Path | None = None) -> dict[str, Any]:
     target = Path(path) if path is not None else rollout_state_path()
-    if not target.exists():
-        return _default_state()
+    cache_key = str(target)
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping) or raw.get("schema_version") != 1:
-            raise ValueError("unsupported rollout state")
-        rollback = raw.get("rollback")
-        if not isinstance(rollback, Mapping):
-            raise ValueError("missing rollback state")
-        trigger = rollback.get("trigger")
-        if trigger is not None:
-            RollbackTrigger(str(trigger))
-        override = raw.get("stage_override")
-        if override is not None:
-            RolloutStage(str(override))
-        return {
-            "schema_version": 1,
-            "stage_override": override,
-            "rollback": {
-                "active": bool(rollback.get("active")),
-                "trigger": trigger,
-                "tripped_at": rollback.get("tripped_at"),
-                "evidence": redact_secrets(dict(rollback.get("evidence") or {})),
-            },
-        }
-    except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        return {
-            "schema_version": 1,
-            "stage_override": RolloutStage.OFFLINE.value,
-            "rollback": {
-                "active": True,
-                "trigger": "invalid_runtime_state",
-                "evidence": {},
-            },
-        }
+        st = target.stat()
+        sig = (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (False, 0, 0)
+    with _ROLLOUT_CACHE_LOCK:
+        cached = _ROLLOUT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return json.loads(json.dumps(cached[1]))
+    if not sig[0]:
+        result = _default_state()
+    else:
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping) or raw.get("schema_version") != 1:
+                raise ValueError("unsupported rollout state")
+            rollback = raw.get("rollback")
+            if not isinstance(rollback, Mapping):
+                raise ValueError("missing rollback state")
+            trigger = rollback.get("trigger")
+            if trigger is not None:
+                RollbackTrigger(str(trigger))
+            override = raw.get("stage_override")
+            if override is not None:
+                RolloutStage(str(override))
+            result = {
+                "schema_version": 1,
+                "stage_override": override,
+                "rollback": {
+                    "active": bool(rollback.get("active")),
+                    "trigger": trigger,
+                    "tripped_at": rollback.get("tripped_at"),
+                    "evidence": redact_secrets(dict(rollback.get("evidence") or {})),
+                },
+            }
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            result = {
+                "schema_version": 1,
+                "stage_override": RolloutStage.OFFLINE.value,
+                "rollback": {
+                    "active": True,
+                    "trigger": "invalid_runtime_state",
+                    "evidence": {},
+                },
+            }
+    with _ROLLOUT_CACHE_LOCK:
+        if len(_ROLLOUT_CACHE) > 32:
+            _ROLLOUT_CACHE.clear()
+        _ROLLOUT_CACHE[cache_key] = (sig, json.loads(json.dumps(result)))
+    return result
 
 
 def _write_rollout_state(state: Mapping[str, Any], path: Path) -> None:

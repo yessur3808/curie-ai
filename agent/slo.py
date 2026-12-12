@@ -74,6 +74,7 @@ class SLOMetrics:
             "acknowledgement": ("resolve_identity",),
             "context_build": ("build_context",),
             "routing": ("understand", "route"),
+            "model_generation": ("generate",),
             "tool_execution": ("execute",),
             "verification": ("verify",),
             "connector_delivery": ("deliver",),

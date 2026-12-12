@@ -40,14 +40,29 @@ def observatory_analytics_available() -> tuple[bool, str | None]:
     return True, None
 
 
+_OBJECT_CACHE_LOCK = __import__("threading").Lock()
+_OBJECT_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
 def _read_object(path: Path, limit: int) -> dict[str, Any]:
-    size = path.stat().st_size
+    st = path.stat()
+    size = st.st_size
     if size > limit:
         raise ValueError(f"{path.name} exceeds the bounded analytics read limit")
+    cache_key = str(path.resolve())
+    sig = (st.st_mtime_ns, size)
+    with _OBJECT_CACHE_LOCK:
+        cached = _OBJECT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     with path.open("r", encoding="utf-8") as handle:
         value = json.load(handle)
     if not isinstance(value, dict):
         raise ValueError(f"{path.name} does not contain a JSON object")
+    with _OBJECT_CACHE_LOCK:
+        if len(_OBJECT_CACHE) > 16:
+            _OBJECT_CACHE.clear()
+        _OBJECT_CACHE[cache_key] = (sig, value)
     return value
 
 

@@ -84,6 +84,24 @@ def _is_process_running(pid: int) -> bool:
         return False
 
 
+def _is_curie_process(pid: int) -> bool:
+    """Best-effort check that *pid* still belongs to Curie (guards PID reuse)."""
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.exists():
+        # Non-Linux OS or inaccessible procfs: allow stop_daemon to proceed.
+        return True
+    try:
+        raw = (
+            cmdline_path.read_bytes()
+            .replace(b"\x00", b" ")
+            .decode("utf-8", errors="replace")
+        )
+    except OSError:
+        return True
+    lowered = raw.casefold()
+    return "main.py" in lowered or "curie" in lowered or "launch.py" in lowered
+
+
 def _write_state(state: dict, instance: str | None = None) -> None:
     _ensure_curie_dir()
     _instance_paths(instance)[2].write_text(json.dumps(state, indent=2))
@@ -111,7 +129,13 @@ def get_status(instance: str | None = None) -> dict:
     _, log_file, _ = _instance_paths(name)
     pid = _read_pid(name)
     if pid is None:
-        return {"running": False, "pid": None, "uptime_seconds": None, "log_file": str(log_file), "instance": name}
+        return {
+            "running": False,
+            "pid": None,
+            "uptime_seconds": None,
+            "log_file": str(log_file),
+            "instance": name,
+        }
 
     if _is_process_running(pid):
         state = read_daemon_state(name)
@@ -129,10 +153,20 @@ def get_status(instance: str | None = None) -> dict:
     else:
         # Stale PID file
         _remove_pid(name)
-        return {"running": False, "pid": None, "uptime_seconds": None, "log_file": str(log_file), "instance": name}
+        return {
+            "running": False,
+            "pid": None,
+            "uptime_seconds": None,
+            "log_file": str(log_file),
+            "instance": name,
+        }
 
 
-def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] | None = None, instance: str | None = None) -> dict:
+def start_daemon(
+    extra_args: list[str] | None = None,
+    connector_args: list[str] | None = None,
+    instance: str | None = None,
+) -> dict:
     """
     Start Curie as a background daemon.
 
@@ -141,11 +175,18 @@ def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] 
     name = _instance_name(instance)
     root = Path(__file__).resolve().parents[1]
     if name not in {"default", root.name.removesuffix("-ai")}:
-        return {"success": False, "pid": None, "message":
-                "Personalities require their own installation. Use curie personality add NAME --persona FILE, then start from that directory."}
+        return {
+            "success": False,
+            "pid": None,
+            "message": "Personalities require their own installation. Use curie personality add NAME --persona FILE, then start from that directory.",
+        }
     status = get_status(name)
     if status["running"]:
-        return {"success": False, "pid": status["pid"], "message": f"Curie is already running (PID {status['pid']})"}
+        return {
+            "success": False,
+            "pid": status["pid"],
+            "message": f"Curie is already running (PID {status['pid']})",
+        }
 
     _ensure_curie_dir()
 
@@ -153,7 +194,11 @@ def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] 
     repo_root = Path(__file__).resolve().parent.parent
     main_script = repo_root / "main.py"
     if not main_script.exists():
-        return {"success": False, "pid": None, "message": f"main.py not found at {main_script}"}
+        return {
+            "success": False,
+            "pid": None,
+            "message": f"main.py not found at {main_script}",
+        }
 
     # Build command: use the same Python interpreter that's running now
     python = sys.executable
@@ -171,14 +216,22 @@ def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] 
         overlay = repo_root / "instances" / f"{name}.env"
         if name != "default":
             if not overlay.is_file():
-                return {"success": False, "pid": None, "message": f"Instance environment not found: {overlay}"}
+                return {
+                    "success": False,
+                    "pid": None,
+                    "message": f"Instance environment not found: {overlay}",
+                }
             for key, value in dotenv_values(overlay).items():
                 if value is not None:
                     child_env[key] = value
         child_env["CURIE_INSTANCE"] = name
         child_env["CURIE_STARTUP_VARIANT"] = str(startup_variant)
     except Exception as exc:
-        return {"success": False, "pid": None, "message": f"Could not load instance environment: {exc}"}
+        return {
+            "success": False,
+            "pid": None,
+            "message": f"Could not load instance environment: {exc}",
+        }
 
     # Add connector flags; default to --api if none provided
     if connector_args:
@@ -189,9 +242,15 @@ def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] 
         cmd.append("--api")
 
     _, log_file, _ = _instance_paths(name)
-    with open(log_file, "a") as log_fd:
+    log_raw_fd = os.open(str(log_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(log_file, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(log_raw_fd, "a") as log_fd:
         proc = subprocess.Popen(
             cmd,
+            cwd=str(repo_root),
             stdout=log_fd,
             stderr=log_fd,
             stdin=subprocess.DEVNULL,
@@ -202,15 +261,29 @@ def start_daemon(extra_args: list[str] | None = None, connector_args: list[str] 
     # Give the process a moment to fail fast
     time.sleep(0.5)
     if proc.poll() is not None:
-        return {"success": False, "pid": None, "message": f"Process exited immediately. Check {log_file}"}
+        return {
+            "success": False,
+            "pid": None,
+            "message": f"Process exited immediately. Check {log_file}",
+        }
 
     _write_pid(proc.pid, name)
-    _write_state({
-        "started_at": time.time(), "pid": proc.pid, "cmd": cmd,
-        "instance": name, "startup_variant": startup_variant,
-    }, name)
+    _write_state(
+        {
+            "started_at": time.time(),
+            "pid": proc.pid,
+            "cmd": cmd,
+            "instance": name,
+            "startup_variant": startup_variant,
+        },
+        name,
+    )
 
-    return {"success": True, "pid": proc.pid, "message": f"Instance {name} started in background (PID {proc.pid})"}
+    return {
+        "success": True,
+        "pid": proc.pid,
+        "message": f"Instance {name} started in background (PID {proc.pid})",
+    }
 
 
 def stop_daemon(timeout: int = 10, instance: str | None = None) -> dict:
@@ -221,14 +294,31 @@ def stop_daemon(timeout: int = 10, instance: str | None = None) -> dict:
         return {"success": False, "message": "Curie is not running"}
 
     pid = status["pid"]
+    if not _is_curie_process(pid):
+        _remove_pid(name)
+        return {
+            "success": False,
+            "message": f"Refused to signal PID {pid}: process does not appear to be Curie (removed stale PID file)",
+        }
+
+    def _signal_daemon(sig: int) -> None:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, sig)
+                return
+        except (OSError, AttributeError):
+            pass
+        os.kill(pid, sig)
+
     try:
-        os.kill(pid, signal.SIGTERM)
+        _signal_daemon(signal.SIGTERM)
         for _ in range(timeout * 10):
             if not _is_process_running(pid):
                 break
             time.sleep(0.1)
         else:
-            os.kill(pid, signal.SIGKILL)
+            _signal_daemon(signal.SIGKILL)
     except ProcessLookupError:
         pass
 
@@ -236,11 +326,17 @@ def stop_daemon(timeout: int = 10, instance: str | None = None) -> dict:
     return {"success": True, "message": f"Instance {name} stopped (PID {pid})"}
 
 
-def restart_daemon(extra_args: list[str] | None = None, connector_args: list[str] | None = None, instance: str | None = None) -> dict:
+def restart_daemon(
+    extra_args: list[str] | None = None,
+    connector_args: list[str] | None = None,
+    instance: str | None = None,
+) -> dict:
     """Stop then start the daemon."""
     stop_result = stop_daemon(instance=instance)
     time.sleep(1)
-    start_result = start_daemon(extra_args=extra_args, connector_args=connector_args, instance=instance)
+    start_result = start_daemon(
+        extra_args=extra_args, connector_args=connector_args, instance=instance
+    )
     return {
         "stop": stop_result,
         "start": start_result,

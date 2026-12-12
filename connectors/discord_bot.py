@@ -5,11 +5,11 @@ Receives Discord events, normalizes to standard format, calls ChatWorkflow.
 Supports text messages, voice channels, and DMs.
 """
 
+import asyncio
 import datetime
 import os
 import logging
 import tempfile
-from typing import Optional
 from dotenv import load_dotenv
 
 try:
@@ -40,20 +40,46 @@ def set_workflow(workflow: ChatWorkflow):
     _workflow = workflow
 
 
+_DISCORD_MAX_CHARS = 2000
+
+
+def _split_discord_chunks(message: str, limit: int = _DISCORD_MAX_CHARS) -> list[str]:
+    if not message:
+        return [""]
+    return [message[i : i + limit] for i in range(0, len(message), limit)]
+
+
 async def send_message(external_user_id: str, message: str) -> bool:
     """
     Send a proactive DM to a Discord user by their Discord user ID.
 
-    Used by ProactiveMessagingService to deliver due reminders and check-ins.
-    Returns True if sent successfully, False otherwise.
+    Dispatches onto the bot's own event loop when called from another loop
+    (e.g. ProactiveMessagingService's background thread) so discord.py / aiohttp
+    sessions are never touched cross-loop.
     """
-    if _discord_bot_instance is None:
+    bot = _discord_bot_instance
+    if bot is None:
         logger.warning("Discord bot not initialized; cannot send proactive message")
         return False
-    try:
-        user = await _discord_bot_instance.fetch_user(int(external_user_id))
-        await user.send(message)
+
+    async def _deliver() -> bool:
+        user = await bot.fetch_user(int(external_user_id))
+        for chunk in _split_discord_chunks(message):
+            await user.send(chunk)
         return True
+
+    try:
+        bot_loop = getattr(bot, "loop", None)
+        current_loop = asyncio.get_running_loop()
+        if (
+            isinstance(bot_loop, asyncio.AbstractEventLoop)
+            and not bot_loop.is_closed()
+            and bot_loop is not current_loop
+            and bot_loop.is_running()
+        ):
+            future = asyncio.run_coroutine_threadsafe(_deliver(), bot_loop)
+            return bool(await asyncio.wrap_future(future))
+        return await _deliver()
     except Exception as exc:
         logger.error(
             "Failed to send Discord proactive message to %s: %s", external_user_id, exc
@@ -83,51 +109,9 @@ def get_internal_id(
     return UserManager.get_or_create_user_internal_id(
         channel=platform,
         external_id=str(discord_user_id),
-        secret_username=discord_username,
+        secret_username=f"{platform}_{discord_user_id}",
         updated_by="discord_bot",
     )
-
-
-async def handle_voice_attachment(attachment, persona) -> Optional[str]:
-    """
-    Handle voice/audio attachment from Discord.
-    Downloads the audio and converts it to text using speech recognition with persona-aware accent configuration.
-
-    Args:
-        attachment: Discord attachment object
-        persona: Persona object containing voice configuration
-
-    Returns:
-        Transcribed text or None if transcription fails
-    """
-    # Prepare temporary audio file path
-    _, ext = os.path.splitext(attachment.filename)
-    audio_path = f"/tmp/discord_audio_{attachment.id}{ext}"
-    try:
-        # Import voice utilities
-        from utils.voice import transcribe_audio, get_voice_config_from_persona
-
-        # Download audio file
-        await attachment.save(audio_path)
-
-        # Get voice config from persona
-        voice_config = get_voice_config_from_persona(persona)
-        accent = voice_config.get("accent")
-        language = voice_config.get("language", "en")
-
-        # Transcribe audio to text with accent awareness
-        transcribed_text = await transcribe_audio(
-            audio_path, language=language, accent=accent, auto_detect=True
-        )
-
-        return transcribed_text
-    except Exception as e:
-        logger.error(f"Error processing voice attachment: {e}")
-        return None
-    finally:
-        # Clean up temporary file regardless of success or failure
-        if os.path.exists(audio_path):
-            os.remove(audio_path)
 
 
 # Only define DiscordBot class if discord.py is available
@@ -190,10 +174,19 @@ if commands is not None:
                 user_message = message.content
                 attachment_descriptors = []
                 if message.attachments:
+                    max_bytes = int(
+                        os.getenv("DISCORD_MAX_ATTACHMENT_BYTES", str(20 * 1024 * 1024))
+                    )
                     await message.channel.send(
                         "I’m checking the attachment now, mon ami."
                     )
-                    for attachment in message.attachments:
+                    for attachment in message.attachments[:5]:
+                        declared_size = int(getattr(attachment, "size", 0) or 0)
+                        if declared_size > max_bytes:
+                            await message.channel.send(
+                                "That attachment is too large. The current limit is 20 MB."
+                            )
+                            return
                         content_type = attachment.content_type or ""
                         kind = (
                             "image"
@@ -208,7 +201,7 @@ if commands is not None:
                                 "kind": kind,
                                 "filename": attachment.filename,
                                 "content_type": content_type,
-                                "file_size": int(getattr(attachment, "size", 0) or 0),
+                                "file_size": declared_size,
                                 "source": "discord",
                             }
                         )
@@ -219,6 +212,11 @@ if commands is not None:
                         os.close(fd)
                         try:
                             await attachment.save(media_path)
+                            if os.path.getsize(media_path) > max_bytes:
+                                await message.channel.send(
+                                    "That attachment is too large. The current limit is 20 MB."
+                                )
+                                return
                             from services.media_ingestion import (
                                 prepare_attachment_message,
                             )
@@ -244,7 +242,7 @@ if commands is not None:
                     "external_chat_id": str(channel_id),
                     "message_id": str(message_id),
                     "text": user_message,
-                    "timestamp": datetime.datetime.utcnow(),
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc),
                     "internal_id": internal_id,
                     "connector_account_id": str(getattr(self.user, "id", "default")),
                     "attachments": attachment_descriptors,
@@ -341,22 +339,10 @@ if commands is not None:
 
         @bot.command(name="identify")
         async def identify_command(ctx, secret_username: str = None):
-            """Link Discord account to internal user ID."""
-            if not secret_username:
-                await ctx.send("Usage: !identify <your_secret_username>")
-                return
-
-            discord_user_id = ctx.author.id
-            internal_id = UserManager.get_internal_id_by_secret_username(
-                secret_username
+            """Disabled for security: unauthenticated account linking is not permitted."""
+            await ctx.send(
+                "❌ Direct !identify account linking is disabled for security."
             )
-            if internal_id:
-                user_session_map[discord_user_id] = internal_id
-                await ctx.send(
-                    f"✅ Identity linked to secret_username `{secret_username}`."
-                )
-            else:
-                await ctx.send("❌ No user found with that secret_username.")
 
         @bot.command(name="help")
         async def help_command(ctx):
@@ -366,7 +352,6 @@ if commands is not None:
     • `!start` - Start conversation with the bot
     • `!busy` - Mark yourself as busy
     • `!resume` - Resume conversation after being busy
-    • `!identify <username>` - Link your Discord account
     • `!help` - Show this help message
     
     You can also just chat with me directly without commands!

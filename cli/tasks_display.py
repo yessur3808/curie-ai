@@ -21,6 +21,7 @@ try:
     from rich.text import Text
     from rich.tree import Tree
     from rich import box
+
     RICH_AVAILABLE = True
     console = Console()
 except ImportError:
@@ -76,7 +77,9 @@ def _status_icon(status: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _build_task_table(tasks: list[dict[str, Any]], show_finished: bool = False) -> "Table":
+def _build_task_table(
+    tasks: list[dict[str, Any]], show_finished: bool = False
+) -> "Table":
     table = Table(
         title="🤖 Curie AI – Task & Sub-Agent Breakdown",
         box=box.ROUNDED,
@@ -100,7 +103,9 @@ def _build_task_table(tasks: list[dict[str, Any]], show_finished: bool = False) 
 
     for i, task in enumerate(visible, 1):
         sub_agents = task.get("sub_agents", {})
-        running_agents = sum(1 for a in sub_agents.values() if a.get("status") == "running")
+        running_agents = sum(
+            1 for a in sub_agents.values() if a.get("status") == "running"
+        )
         total_agents = len(sub_agents)
         status = task.get("status", "?")
         table.add_row(
@@ -160,12 +165,12 @@ def _build_sub_agent_table(task: dict[str, Any]) -> "Table":
 
 # Role → friendly label mapping
 _ROLE_LABELS: dict[str, str] = {
-    "llm_inference":    "🧠 LLM Inference",
+    "llm_inference": "🧠 LLM Inference",
     "coding_assistant": "💻 Coding Assistant",
-    "navigation":       "🗺️  Navigation",
-    "scheduler":        "⏰ Scheduler",
-    "trip_planner":     "✈️  Trip Planner",
-    "system_commands":  "⚙️  System Commands",
+    "navigation": "🗺️  Navigation",
+    "scheduler": "⏰ Scheduler",
+    "trip_planner": "✈️  Trip Planner",
+    "system_commands": "⚙️  System Commands",
 }
 
 
@@ -271,7 +276,12 @@ def _summary_panel(summary: dict[str, int]) -> "Panel":
 # ---------------------------------------------------------------------------
 
 
-def show_tasks(show_finished: bool = False, live: bool = False, tree: bool = False, visual: bool = False) -> None:
+def show_tasks(
+    show_finished: bool = False,
+    live: bool = False,
+    tree: bool = False,
+    visual: bool = False,
+) -> None:
     """
     Display task/sub-agent breakdown.
 
@@ -290,6 +300,7 @@ def show_tasks(show_finished: bool = False, live: bool = False, tree: bool = Fal
 
     if visual:
         from cli.agent_visual import show_visual
+
         show_visual(show_finished=show_finished, live=live)
         return
 
@@ -309,10 +320,12 @@ def show_tasks(show_finished: bool = False, live: bool = False, tree: bool = Fal
                         f"[bold]Sub-agents:[/bold] {summary['running_sub_agents']} running / "
                         f"{summary['total_sub_agents']} total"
                     )
-                    lv.update(Group(
-                        Panel(header, box=box.MINIMAL),
-                        _build_task_table(tasks, show_finished),
-                    ))
+                    lv.update(
+                        Group(
+                            Panel(header, box=box.MINIMAL),
+                            _build_task_table(tasks, show_finished),
+                        )
+                    )
                     time.sleep(1)
             except KeyboardInterrupt:
                 pass

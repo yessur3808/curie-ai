@@ -21,6 +21,7 @@ try:
     from rich.console import Console
     from rich.table import Table
     from rich import box
+
     _RICH = True
     _console = Console()
 except ImportError:
@@ -29,12 +30,18 @@ except ImportError:
 
 try:
     from rich.prompt import Prompt as _Prompt
+
     def _prompt(label: str, password: bool = False) -> str:
         return _Prompt.ask(label, password=password)
+
 except ImportError:
+
     def _prompt(label: str, password: bool = False) -> str:  # type: ignore[misc]
         import getpass
-        return getpass.getpass(f"{label}: ") if password else input(f"{label}: ").strip()
+
+        return (
+            getpass.getpass(f"{label}: ") if password else input(f"{label}: ").strip()
+        )
 
 
 def _p(msg: str) -> None:
@@ -53,6 +60,7 @@ def _load_dotenv() -> None:
     if env_path.exists():
         try:
             from dotenv import load_dotenv  # noqa: PLC0415
+
             load_dotenv(env_path, override=False)
         except ImportError:
             pass
@@ -67,7 +75,11 @@ def _update_env_key(key: str, value: str) -> bool:
     if env_path.exists():
         for line in env_path.read_text().splitlines():
             stripped = line.strip()
-            if stripped and not stripped.startswith("#") and stripped.startswith(key + "="):
+            if (
+                stripped
+                and not stripped.startswith("#")
+                and stripped.startswith(key + "=")
+            ):
                 lines.append(f"{key}={value}")
                 found = True
             else:
@@ -78,6 +90,10 @@ def _update_env_key(key: str, value: str) -> bool:
 
     try:
         env_path.write_text("\n".join(lines) + "\n")
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError:
+            pass
         return True
     except OSError as e:
         _p(f"[red]❌ Could not write to {env_path}: {e}[/red]")
@@ -135,8 +151,12 @@ def cmd_auth_login(provider: str, api_key: Optional[str] = None) -> int:
         return 1
 
     if pdef["key_env"] is None:
-        _p(f"[yellow]{pdef['label']} is a local provider — no API key required.[/yellow]")
-        _p(f"   Set [bold]{pdef['model_env']}[/bold] in your .env to point to the model file.")
+        _p(
+            f"[yellow]{pdef['label']} is a local provider — no API key required.[/yellow]"
+        )
+        _p(
+            f"   Set [bold]{pdef['model_env']}[/bold] in your .env to point to the model file."
+        )
         return 0
 
     if not api_key:
@@ -154,7 +174,9 @@ def cmd_auth_login(provider: str, api_key: Optional[str] = None) -> int:
         # Suggest adding to priority if not already present
         current_priority = os.getenv(_PRIORITY_ENV, "llama.cpp")
         if provider not in current_priority.lower():
-            _p(f"  Tip: run [bold]curie auth use --provider {provider}[/bold] to activate this provider.")
+            _p(
+                f"  Tip: run [bold]curie auth use --provider {provider}[/bold] to activate this provider."
+            )
         return 0
     return 1
 
@@ -182,17 +204,25 @@ def cmd_auth_status() -> int:
             if pdef["key_env"]:
                 key_val = os.getenv(pdef["key_env"])
                 configured = bool(key_val)
-                status = "[green]key set[/green]" if configured else "[yellow]no key[/yellow]"
+                status = (
+                    "[green]key set[/green]"
+                    if configured
+                    else "[yellow]no key[/yellow]"
+                )
             else:
                 configured = True
                 status = "[green]local[/green]"
 
-            priority_idx = next((str(i + 1) for i, p in enumerate(priority_list) if p == name), "—")
+            priority_idx = next(
+                (str(i + 1) for i, p in enumerate(priority_list) if p == name), "—"
+            )
             model_env = pdef["model_env"] or "—"
             table.add_row(pdef["label"], status, priority_idx, model_env)
 
         _console.print(table)
-        _p(f"\nActive priority: [bold]{current_priority}[/bold]  (env: {_PRIORITY_ENV})")
+        _p(
+            f"\nActive priority: [bold]{current_priority}[/bold]  (env: {_PRIORITY_ENV})"
+        )
     else:
         print(f"Active priority: {current_priority}")
         print()
@@ -219,7 +249,11 @@ def cmd_auth_use(provider: str, prepend: bool = True) -> int:
         return 1
 
     current_priority = os.getenv(_PRIORITY_ENV, "llama.cpp")
-    parts = [p.strip() for p in current_priority.split(",") if p.strip() and p.strip() != provider]
+    parts = [
+        p.strip()
+        for p in current_priority.split(",")
+        if p.strip() and p.strip() != provider
+    ]
 
     if prepend:
         new_priority = ",".join([provider] + parts)

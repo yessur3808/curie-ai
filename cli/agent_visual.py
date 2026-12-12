@@ -30,13 +30,11 @@ from typing import Any
 try:
     from rich.console import Console, Group
     from rich.panel import Panel
-    from rich.layout import Layout
     from rich.text import Text
     from rich.live import Live
     from rich.align import Align
     from rich.columns import Columns
     from rich.rule import Rule
-    from rich.padding import Padding
     from rich import box
 
     RICH_AVAILABLE = True
@@ -70,89 +68,98 @@ _SHIRT = [
 
 _CURIE_STATES: dict[str, list[tuple[str, str]]] = {
     # ── Idle / default ──────────────────────────────────────────────────
-    "idle": _HAIR + [
+    "idle": _HAIR
+    + [
         (" │  ━━    ━━  │ ", "bold white"),
         (" │  ◉    ◉   │ ", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │ ", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─────   │ ", "bold red"),
-    ] + _SHIRT,
-
+    ]
+    + _SHIRT,
     # ── Thinking (question mark floats to the right) ─────────────────────
-    "think_1": _HAIR + [
+    "think_1": _HAIR
+    + [
         (" │  ━━    ━━  │?", "bold white"),
         (" │  ◔    ◔   │ ", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │ ", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─ · ─   │ ", "bold white"),
-    ] + _SHIRT,
-
-    "think_2": _HAIR + [
+    ]
+    + _SHIRT,
+    "think_2": _HAIR
+    + [
         (" │  ━━    ━━  │ ", "bold white"),
         (" │  ◔    ◔   │?", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │ ", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─ · ─   │ ", "bold white"),
-    ] + _SHIRT,
-
-    "think_3": _HAIR + [
+    ]
+    + _SHIRT,
+    "think_3": _HAIR
+    + [
         (" │  ━━    ━━  │ ", "bold white"),
         (" │  ◔    ◔   │ ", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │?", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─ · ─   │ ", "bold white"),
-    ] + _SHIRT,
-
+    ]
+    + _SHIRT,
     # ── Working (sparkles animate) ────────────────────────────────────────
     "work_1": [
         ("✦   )≋≋≋≋≋(   ✦", "bold bright_blue"),
         ("  )≋≋≋≋≋≋≋≋≋(  ", "bold bright_blue"),
         (" (≋≋≋≋≋≋≋≋≋≋≋) ", "bold bright_blue"),
-    ] + [
+    ]
+    + [
         (" │  ━━    ━━  │ ", "bold white"),
         (" │  ◕    ◕   │ ", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │ ", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─────   │ ", "bold red"),
-    ] + _SHIRT,
-
+    ]
+    + _SHIRT,
     "work_2": [
         ("    )≋≋≋≋≋(    ", "bold bright_blue"),
         ("✦ )≋≋≋≋≋≋≋≋≋( ✦", "bold bright_blue"),
         (" (≋≋≋≋≋≋≋≋≋≋≋) ", "bold bright_blue"),
-    ] + [
+    ]
+    + [
         (" │  ━━    ━━  │ ", "bold white"),
         (" │  ◕    ◕   │ ", "bold bright_cyan"),
         (" │   ˘  ·  ˘  │✦", "white"),
         (" │     ▿      │ ", "white"),
         (" │   ─────   │ ", "bold red"),
-    ] + _SHIRT,
-
+    ]
+    + _SHIRT,
     # ── Done / happy ──────────────────────────────────────────────────────
-    "done": _HAIR + [
+    "done": _HAIR
+    + [
         (" │  ─────────  │ ", "bold white"),
         (" │  ◠    ◠   │ ", "bold bright_cyan"),
-        (" │   ◡  ·  ◡  │ ", "bold red dim"),   # blush + happy
+        (" │   ◡  ·  ◡  │ ", "bold red dim"),  # blush + happy
         (" │     ▿      │ ", "white"),
-        (" │  ─◡◡◡◡◡─  │ ", "bold red"),        # big smile
-    ] + _SHIRT,
-
+        (" │  ─◡◡◡◡◡─  │ ", "bold red"),  # big smile
+    ]
+    + _SHIRT,
     # ── Failed / sad ──────────────────────────────────────────────────────
-    "failed": _HAIR + [
+    "failed": _HAIR
+    + [
         (" │  ─────────  │ ", "bold white"),
         (" │  ╌    ╌   │ ", "bold white dim"),
         (" │   ˘  ·  ˘  │ ", "white"),
         (" │     ▿      │ ", "white"),
-        (" │   ─ ‸ ─   │ ", "bold white dim"),   # sad mouth
-    ] + _SHIRT,
+        (" │   ─ ‸ ─   │ ", "bold white dim"),  # sad mouth
+    ]
+    + _SHIRT,
 }
 
 # Animation sequences per task status
 _CURIE_ANIM: dict[str, list[str]] = {
     "running": ["think_1", "think_2", "think_3", "idle"],
     "working": ["work_1", "work_2", "work_1", "idle"],
-    "done":    ["done"],
-    "failed":  ["failed"],
+    "done": ["done"],
+    "failed": ["failed"],
 }
 
 
@@ -177,6 +184,7 @@ def _render_curie(status: str, tick: int) -> "Text":
 # Each entry: list of (line_text, idle_style, active_style, done_style)
 # ---------------------------------------------------------------------------
 
+
 def _sub_lines(
     hair_style: str,
     eye_l: str,
@@ -192,29 +200,34 @@ def _sub_lines(
         (" (≋≋≋≋≋) ", hair_style),
     ]
     return {
-        "idle": _h + [
+        "idle": _h
+        + [
             (f" │{eye_l}   {eye_r}│ ", "bold bright_white"),
             (f" │{mouth_idle}│ ", "white"),
             (f" ╰──{badge}──╯ ", "bold"),
         ],
-        "running": _h + [
+        "running": _h
+        + [
             (f" │{eye_l}   {eye_r}│ ", "bold green"),
             (f" │{mouth_active}│ ", "green"),
             (f" ╰──{badge}──╯ ", "bold green"),
         ],
-        "done": _h + [
+        "done": _h
+        + [
             (f" │{eye_l}   {eye_r}│ ", "bold cyan"),
             (f" │{mouth_done}│ ", "cyan"),
             (f" ╰──{badge}──╯ ", "bold cyan"),
         ],
-        "skipped": _h + [
-            (f" │╌   ╌│ ", "dim"),
-            (f" │ ─ │ ", "dim"),
+        "skipped": _h
+        + [
+            (" │╌   ╌│ ", "dim"),
+            (" │ ─ │ ", "dim"),
             (f" ╰──{badge}──╯ ", "dim"),
         ],
-        "failed": _h + [
+        "failed": _h
+        + [
             (f" │{eye_l}   {eye_r}│ ", "bold red"),
-            (f" │ ‸ │ ", "bold red"),
+            (" │ ‸ │ ", "bold red"),
             (f" ╰──{badge}──╯ ", "bold red"),
         ],
     }
@@ -223,28 +236,28 @@ def _sub_lines(
 # Role-specific character definitions
 _SUB_CHARS: dict[str, dict[str, list[tuple[str, str]]]] = {
     "coding_assistant": _sub_lines(
-        "bright_blue", "⊙", "⊙", "💻",
-        mouth_active=" ⌢ ", mouth_done=" ◡ "
+        "bright_blue", "⊙", "⊙", "💻", mouth_active=" ⌢ ", mouth_done=" ◡ "
     ),
     "navigation": _sub_lines(
-        "bright_green", "◀", "▶", "🗺",
-        mouth_active=" ⁻ ", mouth_done=" ◡ "
+        "bright_green", "◀", "▶", "🗺", mouth_active=" ⁻ ", mouth_done=" ◡ "
     ),
     "scheduler": _sub_lines(
-        "yellow", "●", "●", "⏰",
-        mouth_active=" ⌢ ", mouth_done=" ◡ "
+        "yellow", "●", "●", "⏰", mouth_active=" ⌢ ", mouth_done=" ◡ "
     ),
     "trip_planner": _sub_lines(
-        "bright_magenta", "▬", "▬", "✈",
-        mouth_idle=" ─ ", mouth_active=" ◡ ", mouth_done=" ◡ "
+        "bright_magenta",
+        "▬",
+        "▬",
+        "✈",
+        mouth_idle=" ─ ",
+        mouth_active=" ◡ ",
+        mouth_done=" ◡ ",
     ),
     "llm_inference": _sub_lines(
-        "bright_cyan", "✦", "✦", "🧠",
-        mouth_active=" ~ ", mouth_done=" ◡ "
+        "bright_cyan", "✦", "✦", "🧠", mouth_active=" ~ ", mouth_done=" ◡ "
     ),
     "system_commands": _sub_lines(
-        "bright_yellow", "◈", "◈", "⚙",
-        mouth_active=" ─ ", mouth_done=" ◡ "
+        "bright_yellow", "◈", "◈", "⚙", mouth_active=" ─ ", mouth_done=" ◡ "
     ),
 }
 _DEFAULT_SUB = _sub_lines("white", "◉", "◉", "?")
@@ -289,6 +302,7 @@ def _render_sub(agent: dict[str, Any], tick: int) -> "Text":
 # Duration helpers (copied to avoid cross-import)
 # ---------------------------------------------------------------------------
 
+
 def _age(ts: float | None) -> str:
     if ts is None:
         return "—"
@@ -316,14 +330,14 @@ def _dur(started: float | None, finished: float | None) -> str:
 
 _STATUS_COLOR = {
     "running": "green",
-    "done":    "cyan",
-    "failed":  "red",
+    "done": "cyan",
+    "failed": "red",
     "cancelled": "yellow",
 }
 _STATUS_ICON = {
     "running": "⚡",
-    "done":    "✅",
-    "failed":  "❌",
+    "done": "✅",
+    "failed": "❌",
     "cancelled": "⚠️",
 }
 
@@ -349,7 +363,7 @@ def _build_main_panel(task: dict[str, Any] | None, tick: int) -> "Panel":
         title = f"{icon} [{col} bold]Curie[/{col} bold]"
         subtitle = (
             f"[{col}]{t_desc}[/{col}]  "
-            f"[dim]#{task.get('id','?')[:8]} · {t_channel} · {t_age}[/dim]"
+            f"[dim]#{task.get('id', '?')[:8]} · {t_channel} · {t_age}[/dim]"
         )
 
     return Panel(
@@ -363,28 +377,27 @@ def _build_main_panel(task: dict[str, Any] | None, tick: int) -> "Panel":
     )
 
 
-def _build_sub_panel(agent: dict[str, Any], tick: int, highlighted: bool = False) -> "Panel":
+def _build_sub_panel(
+    agent: dict[str, Any], tick: int, highlighted: bool = False
+) -> "Panel":
     """Render a single sub-agent as a character panel."""
     role = agent.get("role", "?")
     status = agent.get("status", "idle")
     summary = agent.get("result_summary", "")
-    description = agent.get("description", "")
     ag_dur = _dur(agent.get("started_at"), agent.get("finished_at"))
 
     # Title = role label
     _ROLE_TITLES = {
         "coding_assistant": "💻 Coding",
-        "navigation":       "🗺  Nav",
-        "scheduler":        "⏰ Sched.",
-        "trip_planner":     "✈  Trip",
-        "llm_inference":    "🧠 LLM",
-        "system_commands":  "⚙  Sys",
+        "navigation": "🗺  Nav",
+        "scheduler": "⏰ Sched.",
+        "trip_planner": "✈  Trip",
+        "llm_inference": "🧠 LLM",
+        "system_commands": "⚙  Sys",
     }
     title = _ROLE_TITLES.get(role, f"🔧 {role[:8]}")
 
     # Subtitle = status + duration
-    col = _STATUS_COLOR.get(status, "white")
-    icon = _STATUS_ICON.get(status, "❓")
     if status == "done" and summary == "skipped":
         subtitle = "[dim]skipped[/dim]"
         border = "dim"
@@ -430,7 +443,11 @@ def _build_spotlight(agent: dict[str, Any] | None, tick: int) -> "Panel":
     activity = agent.get("description") or agent.get("result_summary") or "(no details)"
     ag_dur = _dur(agent.get("started_at"), agent.get("finished_at"))
     col = _STATUS_COLOR.get(status, "white")
-    spin = _SPIN[tick % len(_SPIN)] if status == "running" else _STATUS_ICON.get(status, "")
+    spin = (
+        _SPIN[tick % len(_SPIN)]
+        if status == "running"
+        else _STATUS_ICON.get(status, "")
+    )
 
     content = Text()
     content.append(f"{spin}  ", style=f"bold {col}")
@@ -474,7 +491,6 @@ def _build_visual(
     items: list[Any] = []
 
     for task in visible:
-        t_status = task.get("status", "running")
         sub_agents = list(task.get("sub_agents", {}).values())
         running_agents = [a for a in sub_agents if a.get("status") == "running"]
 
@@ -488,10 +504,9 @@ def _build_visual(
         # Build the row: main Curie + sub-agents side by side
         row_panels: list[Any] = [_build_main_panel(task, tick)]
         for agent in sub_agents:
-            highlighted = (
-                spotlight_agent is not None
-                and agent.get("id") == spotlight_agent.get("id")
-            )
+            highlighted = spotlight_agent is not None and agent.get(
+                "id"
+            ) == spotlight_agent.get("id")
             row_panels.append(_build_sub_panel(agent, tick, highlighted=highlighted))
 
         items.append(Columns(row_panels, equal=False, expand=False))

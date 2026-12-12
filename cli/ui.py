@@ -30,7 +30,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, Iterable, List, Optional, Sequence
+from typing import Any, Generator, List, Optional, Sequence
 
 # ─── Rich availability ────────────────────────────────────────────────────────
 
@@ -49,10 +49,9 @@ try:
     )
     from rich.prompt import Confirm as _RichConfirm
     from rich.rule import Rule
-    from rich.syntax import Syntax
-    from rich.table import Table
     from rich.text import Text
     from rich import box
+
     _RICH = True
     console = Console()
     _console = console
@@ -70,6 +69,7 @@ _IS_TTY = sys.stdin.isatty() and sys.stdout.isatty()
 # ═══════════════════════════════════════════════════════════════════════════════
 # Simple print helpers
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 def success(msg: str) -> None:
     if _RICH:
@@ -115,8 +115,11 @@ def print_rule(title: str = "") -> None:
 # Spinner
 # ═══════════════════════════════════════════════════════════════════════════════
 
+
 @contextmanager
-def spinner(label: str, done_label: Optional[str] = None) -> Generator[None, None, None]:
+def spinner(
+    label: str, done_label: Optional[str] = None
+) -> Generator[None, None, None]:
     """
     Animated spinner for the duration of the body block.
 
@@ -149,6 +152,7 @@ def spinner(label: str, done_label: Optional[str] = None) -> Generator[None, Non
 # ═══════════════════════════════════════════════════════════════════════════════
 # Multi-step progress
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 @contextmanager
 def step_progress(steps: List[str], title: str = "") -> Generator[None, None, None]:
@@ -224,7 +228,9 @@ def progress_bar(
 
             def advance(self, n: int = 1) -> None:
                 self.__class__._count += n
-                print(f"\r  {label} ({self.__class__._count}/{total})", end="", flush=True)
+                print(
+                    f"\r  {label} ({self.__class__._count}/{total})", end="", flush=True
+                )
 
         yield _DummyHandle()  # type: ignore[misc]
         print()
@@ -249,13 +255,13 @@ def progress_bar(
 
 # Log-level colour map used by live_tail
 _LOG_COLOURS: dict[str, str] = {
-    "error":    "bold red",
-    "err":      "bold red",
+    "error": "bold red",
+    "err": "bold red",
     "critical": "bold magenta",
-    "warning":  "yellow",
-    "warn":     "yellow",
-    "info":     "cyan",
-    "debug":    "dim",
+    "warning": "yellow",
+    "warn": "yellow",
+    "info": "cyan",
+    "debug": "dim",
 }
 
 
@@ -317,6 +323,7 @@ def live_tail(
 
     def _build_panel(lines: list[str]) -> "Panel":
         from rich.text import Text as _Text
+
         content = _Text()
         for ln in lines:
             content.append_text(_colourise_log_line(ln))
@@ -328,7 +335,9 @@ def live_tail(
             box=box.ROUNDED,
         )
 
-    with Live(_build_panel(tail), console=_console, refresh_per_second=4, screen=False) as live:
+    with Live(
+        _build_panel(tail), console=_console, refresh_per_second=4, screen=False
+    ) as live:
         try:
             with open(path, errors="replace") as fh:
                 fh.seek(0, 2)
@@ -347,6 +356,7 @@ def live_tail(
 # ═══════════════════════════════════════════════════════════════════════════════
 # Arrow-key interactive selector
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 def _raw_read_key() -> str:
     """
@@ -368,7 +378,7 @@ def _raw_read_key() -> str:
     try:
         tty.setraw(fd)
         ch = os.read(fd, 1).decode("utf-8", errors="replace")
-        if ch == "\x1b":                            # ESC sequence
+        if ch == "\x1b":  # ESC sequence
             ch2 = os.read(fd, 1).decode("utf-8", errors="replace")
             if ch2 == "[":
                 ch3 = os.read(fd, 1).decode("utf-8", errors="replace")
@@ -379,7 +389,7 @@ def _raw_read_key() -> str:
             return "space"
         if ch == "\x03":
             raise KeyboardInterrupt
-        if ch == "\x04":                            # Ctrl-D
+        if ch == "\x04":  # Ctrl-D
             raise EOFError
         return ch
     finally:
@@ -432,7 +442,9 @@ def _select_numbered(
         marker = "▶" if i == default else " "
         print(f"  {marker} {i + 1}. {opt}")
     while True:
-        raw = input(f"\n  Enter number [1-{len(options)}] (default {default + 1}): ").strip()
+        raw = input(
+            f"\n  Enter number [1-{len(options)}] (default {default + 1}): "
+        ).strip()
         if not raw:
             return default
         try:
@@ -525,7 +537,7 @@ def _multi_select_numbered(
         check = "✓" if i in selected else " "
         print(f"  [{check}] {i + 1}. {opt}")
     raw = input(
-        f"\n  Enter numbers to select (comma-separated, e.g. 1,3) or leave blank for none: "
+        "\n  Enter numbers to select (comma-separated, e.g. 1,3) or leave blank for none: "
     ).strip()
     if not raw:
         return sorted(selected)
@@ -589,13 +601,16 @@ def _multi_select_arrow(
     # Print summary
     if _RICH and selected:
         chosen_names = ", ".join(options[i] for i in sorted(selected))
-        _console.print(f"  [bold cyan]Selected:[/bold cyan] [white]{chosen_names}[/white]")
+        _console.print(
+            f"  [bold cyan]Selected:[/bold cyan] [white]{chosen_names}[/white]"
+        )
     return sorted(selected)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Desktop notifications
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 def notify(title: str, body: str, urgency: str = "normal") -> bool:
     """
@@ -608,11 +623,17 @@ def notify(title: str, body: str, urgency: str = "normal") -> bool:
     Returns True if the notification was dispatched successfully.
     Silent on failure (notifications are always best-effort).
     """
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv(
+        "CURIE_DISABLE_NOTIFICATIONS", ""
+    ).strip().casefold() in {"1", "true", "yes"}:
+        return False
     try:
         if _OS == "Linux" and shutil.which("notify-send"):
-            urgency_flag = {"low": "low", "normal": "normal", "critical": "critical"}.get(
-                urgency, "normal"
-            )
+            urgency_flag = {
+                "low": "low",
+                "normal": "normal",
+                "critical": "critical",
+            }.get(urgency, "normal")
             subprocess.Popen(
                 ["notify-send", "-u", urgency_flag, "-a", "Curie AI", title, body],
                 stdout=subprocess.DEVNULL,
@@ -657,6 +678,7 @@ def notify(title: str, body: str, urgency: str = "normal") -> bool:
 # ═══════════════════════════════════════════════════════════════════════════════
 # Styled confirm prompt
 # ═══════════════════════════════════════════════════════════════════════════════
+
 
 def confirm(label: str, default: bool = True) -> bool:
     """Prompt the user for a yes/no answer with consistent Rich styling."""

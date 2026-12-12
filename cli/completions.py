@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import sys
 
-
 # ─── Bash ─────────────────────────────────────────────────────────────────────
 
 _BASH_COMPLETION = """\
@@ -301,7 +300,10 @@ def cmd_completions(shell: str) -> int:
     shell = shell.lower()
     script = _SCRIPTS.get(shell)
     if script is None:
-        print(f"Unsupported shell: {shell!r}. Supported: {', '.join(_SCRIPTS)}", file=sys.stderr)
+        print(
+            f"Unsupported shell: {shell!r}. Supported: {', '.join(_SCRIPTS)}",
+            file=sys.stderr,
+        )
         return 1
     print(script, end="")
     return 0

@@ -316,6 +316,19 @@ class DeliveryQueue:
         else:
             self._gateway = _PythonGateway(self.capacity, self.concurrency)
             self.backend = "python"
+        self._waiters_lock = threading.Lock()
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._state_version = 0
+
+    def _notify_waiters(self) -> None:
+        with self._waiters_lock:
+            self._state_version += 1
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
 
     @property
     def size(self) -> int:
@@ -350,7 +363,10 @@ class DeliveryQueue:
         _record(enqueued=1)
         claimed = False
         try:
+            loop = asyncio.get_running_loop()
             while True:
+                with self._waiters_lock:
+                    observed_version = self._state_version
                 claim = self._gateway.try_claim(
                     int(job_id), int(time.monotonic() * 1000)
                 )
@@ -358,9 +374,32 @@ class DeliveryQueue:
                     claimed = True
                     break
                 if claim in {"expired", "unknown"}:
+                    self._notify_waiters()
                     _record(expired=1)
                     raise DeliveryQueueExpired("connector delivery deadline expired")
-                await asyncio.sleep(0.001)
+                event = asyncio.Event()
+                waiter = (loop, event)
+                with self._waiters_lock:
+                    if self._state_version != observed_version:
+                        continue
+                    self._waiters.add(waiter)
+                try:
+                    if deadline_ms is not None:
+                        remaining_s = max(
+                            0.0, (deadline_ms - time.monotonic() * 1000) / 1000.0
+                        )
+                        if remaining_s <= 0.0:
+                            continue
+                        timeout = remaining_s
+                    else:
+                        timeout = 1.0
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                finally:
+                    with self._waiters_lock:
+                        self._waiters.discard(waiter)
             queue_wait_ms = max(0.0, time.monotonic() * 1000 - submitted_ms)
             _record(
                 queue_wait_ms=queue_wait_ms,
@@ -368,10 +407,12 @@ class DeliveryQueue:
             )
             value = await operation()
             self._gateway.complete(int(job_id))
+            self._notify_waiters()
             _record(completed=1)
             return QueueExecution(value, round(queue_wait_ms, 3), self.backend)
         except asyncio.CancelledError:
             self._gateway.cancel(int(job_id))
+            self._notify_waiters()
             _record(cancelled=1)
             raise
         except Exception:
@@ -379,6 +420,7 @@ class DeliveryQueue:
                 self._gateway.complete(int(job_id))
             else:
                 self._gateway.cancel(int(job_id))
+            self._notify_waiters()
             raise
 
     async def run(self, operation: Callable[[], Awaitable], **kwargs):

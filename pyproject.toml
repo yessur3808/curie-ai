@@ -17,6 +17,21 @@ authors = [
 curie = "cli.main:main"
 curie-evaluate = "evaluation.release:main"
 
+[tool.setuptools.packages.find]
+include = [
+    "agent*",
+    "cli*",
+    "config*",
+    "connectors*",
+    "contracts*",
+    "evaluation*",
+    "llm*",
+    "memory*",
+    "services*",
+    "utils*",
+]
+exclude = ["tests*", "native*", "assets*", "deploy*", "docs*", "migrations*", "scripts*"]
+
 [tool.black]
 line-length = 88
 target-version = ['py310', 'py311', 'py312']

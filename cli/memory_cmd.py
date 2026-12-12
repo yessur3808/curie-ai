@@ -57,6 +57,7 @@ try:
     from rich.console import Console
     from rich.table import Table
     from rich import box
+
     _RICH = True
     _console = Console()
 except ImportError:
@@ -76,6 +77,7 @@ def _load_dotenv() -> None:
     if env_path.exists():
         try:
             from dotenv import load_dotenv  # noqa: PLC0415
+
             load_dotenv(env_path, override=False)
         except ImportError:
             pass
@@ -87,11 +89,13 @@ def _load_dotenv() -> None:
 def _get_mongo_db():
     """Return the MongoDB database object, or raise RuntimeError."""
     from memory.database import mongo_db  # noqa: PLC0415
+
     return mongo_db
 
 
 def _get_pg_conn():
     from memory.database import get_pg_conn  # noqa: PLC0415
+
     return get_pg_conn
 
 
@@ -117,6 +121,10 @@ def _value_preview(value: object, max_len: int = 48) -> str:
 # ─── Public commands ──────────────────────────────────────────────────────────
 
 
+def _use_sqlite_backend() -> bool:
+    return not (os.getenv("POSTGRES_DSN") and os.getenv("MONGODB_URI"))
+
+
 def cmd_memory_list(limit: int = 20) -> int:
     """
     List users and their stored fact counts.
@@ -126,38 +134,61 @@ def cmd_memory_list(limit: int = 20) -> int:
     """
     _load_dotenv()
 
-    try:
-        mdb = _get_mongo_db()
-        get_pg = _get_pg_conn()
-    except Exception as e:
-        _p(f"[red]❌ Database connection failed:[/red] {e}")
-        return 1
-
-    # Fetch user rows from PostgreSQL
-    try:
-        with get_pg() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT internal_id, secret_username, display_name, created_at "
-                "FROM users ORDER BY created_at DESC LIMIT %s",
-                (limit,),
-            )
-            rows = cur.fetchall()
-    except Exception as e:
-        _p(f"[red]❌ PostgreSQL error:[/red] {e}")
-        return 1
-
-    # Count facts per user from MongoDB, and cache key names
+    rows: list[dict] = []
     fact_counts: dict[str, int] = {}
     fact_keys: dict[str, list[str]] = {}
-    try:
-        for doc in mdb.user_profiles.find({}, {"_id": 1, "facts": 1}):
-            facts = doc.get("facts") or {}
-            uid = str(doc["_id"])
-            fact_counts[uid] = len(facts)
-            fact_keys[uid] = sorted(facts.keys())
-    except Exception:
-        pass
+
+    if _use_sqlite_backend():
+        try:
+            from memory.local_store import list_users_with_profiles  # noqa: PLC0415
+
+            for item in list_users_with_profiles()[: max(1, int(limit))]:
+                iid = str(item.get("internal_id") or "")
+                facts = item.get("facts") or {}
+                rows.append(
+                    {
+                        "internal_id": iid,
+                        "display_name": item.get("display_name") or "",
+                        "secret_username": item.get("secret_username") or "",
+                        "created_at": item.get("created_at") or "—",
+                    }
+                )
+                fact_counts[iid] = len(facts)
+                fact_keys[iid] = sorted(facts.keys())
+        except Exception as e:
+            _p(f"[red]❌ SQLite memory read failed:[/red] {e}")
+            return 1
+    else:
+        try:
+            mdb = _get_mongo_db()
+            get_pg = _get_pg_conn()
+        except Exception as e:
+            _p(f"[red]❌ Database connection failed:[/red] {e}")
+            return 1
+
+        # Fetch user rows from PostgreSQL
+        try:
+            with get_pg() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT internal_id, secret_username, display_name, created_at "
+                    "FROM users ORDER BY created_at DESC LIMIT %s",
+                    (limit,),
+                )
+                rows = cur.fetchall()
+        except Exception as e:
+            _p(f"[red]❌ PostgreSQL error:[/red] {e}")
+            return 1
+
+        # Count facts per user from MongoDB, and cache key names
+        try:
+            for doc in mdb.user_profiles.find({}, {"_id": 1, "facts": 1}):
+                facts = doc.get("facts") or {}
+                uid = str(doc["_id"])
+                fact_counts[uid] = len(facts)
+                fact_keys[uid] = sorted(facts.keys())
+        except Exception:
+            pass
 
     if not rows:
         _p("[yellow]No users found in the database.[/yellow]")
@@ -224,11 +255,14 @@ def cmd_memory_keys(internal_id: Optional[str] = None) -> int:
 
     target_id = internal_id or _master_internal_id()
     if not target_id:
-        _p("[red]❌ No target user.[/red]  Pass [bold]--user INTERNAL_ID[/bold] or set [bold]MASTER_USER_ID[/bold].")
+        _p(
+            "[red]❌ No target user.[/red]  Pass [bold]--user INTERNAL_ID[/bold] or set [bold]MASTER_USER_ID[/bold]."
+        )
         return 1
 
     try:
         from memory.users import UserManager  # noqa: PLC0415
+
         profile = UserManager.get_user_profile(target_id)
     except Exception as e:
         _p(f"[red]❌ Could not read user profile:[/red] {e}")
@@ -236,7 +270,9 @@ def cmd_memory_keys(internal_id: Optional[str] = None) -> int:
 
     if not profile:
         _p(f"[yellow]No memory keys found[/yellow] for user [dim]{target_id}[/dim].")
-        _p("  Facts are stored when a user uses [bold]/remember key value[/bold] in chat.")
+        _p(
+            "  Facts are stored when a user uses [bold]/remember key value[/bold] in chat."
+        )
         return 0
 
     if _RICH:
@@ -274,29 +310,37 @@ def cmd_memory_get(key: str, internal_id: Optional[str] = None) -> int:
 
     target_id = internal_id or _master_internal_id()
     if not target_id:
-        _p("[red]❌ No target user.[/red]  Pass [bold]--user INTERNAL_ID[/bold] or set [bold]MASTER_USER_ID[/bold].")
+        _p(
+            "[red]❌ No target user.[/red]  Pass [bold]--user INTERNAL_ID[/bold] or set [bold]MASTER_USER_ID[/bold]."
+        )
         return 1
 
     try:
         from memory.users import UserManager  # noqa: PLC0415
+
         profile = UserManager.get_user_profile(target_id)
     except Exception as e:
         _p(f"[red]❌ Could not read user profile:[/red] {e}")
         return 1
 
     if key not in profile:
-        _p(f"[yellow]Key [bold]{key}[/bold] not found[/yellow] in user [dim]{target_id}[/dim]'s memory.")
+        _p(
+            f"[yellow]Key [bold]{key}[/bold] not found[/yellow] in user [dim]{target_id}[/dim]'s memory."
+        )
         if profile:
             available = ", ".join(sorted(profile.keys())[:10])
             _p(f"  Available keys: [bold]{available}[/bold]")
             _p(f"  Or run: [bold]curie memory keys --user {target_id}[/bold]")
         else:
-            _p(f"  No keys stored yet. Run: [bold]curie memory keys --user {target_id}[/bold]")
+            _p(
+                f"  No keys stored yet. Run: [bold]curie memory keys --user {target_id}[/bold]"
+            )
         return 1
 
     value = profile[key]
     if _RICH:
         import json as _json  # noqa: PLC0415
+
         if isinstance(value, (dict, list)):
             formatted = _json.dumps(value, indent=2, default=str)
             _console.print(f"[bold]{key}[/bold] =")
@@ -314,38 +358,60 @@ def cmd_memory_stats() -> int:
 
     stats: dict[str, object] = {}
 
-    # PostgreSQL: user count
-    try:
-        get_pg = _get_pg_conn()
-        with get_pg() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM users")
-            stats["total_users"] = cur.fetchone()[0]
-    except Exception as e:
-        stats["total_users"] = f"error ({e})"
+    if _use_sqlite_backend():
+        try:
+            from memory import local_store  # noqa: PLC0415
 
-    # MongoDB: profiles & facts
-    try:
-        mdb = _get_mongo_db()
-        profiles = list(mdb.user_profiles.find({}, {"facts": 1}))
-        total_facts = sum(len(p.get("facts") or {}) for p in profiles)
-        stats["user_profiles"] = len(profiles)
-        stats["total_facts"] = total_facts
-    except Exception as e:
-        stats["user_profiles"] = f"error ({e})"
-        stats["total_facts"] = "error"
+            stats["backend"] = f"sqlite ({local_store._PATH})"
+            users = local_store.list_users_with_profiles()
+            stats["total_users"] = len(users)
+            stats["user_profiles"] = sum(1 for u in users if u.get("facts"))
+            stats["total_facts"] = sum(len(u.get("facts") or {}) for u in users)
+            with local_store._LOCK, local_store._managed_read_connection() as conn:
+                msg_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM messages"
+                ).fetchone()
+                mem_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM adaptive_memories"
+                ).fetchone()
+                stats["messages"] = msg_row["cnt"] if msg_row else 0
+                stats["adaptive_memories"] = mem_row["cnt"] if mem_row else 0
+        except Exception as e:
+            stats["sqlite_error"] = str(e)
+    else:
+        # PostgreSQL: user count
+        try:
+            get_pg = _get_pg_conn()
+            with get_pg() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*) FROM users")
+                stats["total_users"] = cur.fetchone()[0]
+        except Exception as e:
+            stats["total_users"] = f"error ({e})"
 
-    # MongoDB: sessions
-    try:
-        from memory.session_store import get_session_manager  # noqa: PLC0415
-        sm = get_session_manager()
-        col = getattr(sm, "_collection", None) or getattr(sm, "collection", None)
-        if col is not None:
-            stats["session_documents"] = col.count_documents({})
-        else:
-            stats["session_documents"] = "unavailable"
-    except Exception as e:
-        stats["session_documents"] = f"error ({e})"
+        # MongoDB: profiles & facts
+        try:
+            mdb = _get_mongo_db()
+            profiles = list(mdb.user_profiles.find({}, {"facts": 1}))
+            total_facts = sum(len(p.get("facts") or {}) for p in profiles)
+            stats["user_profiles"] = len(profiles)
+            stats["total_facts"] = total_facts
+        except Exception as e:
+            stats["user_profiles"] = f"error ({e})"
+            stats["total_facts"] = "error"
+
+        # MongoDB: sessions
+        try:
+            from memory.session_store import get_session_manager  # noqa: PLC0415
+
+            sm = get_session_manager()
+            col = getattr(sm, "_collection", None) or getattr(sm, "collection", None)
+            if col is not None:
+                stats["session_documents"] = col.count_documents({})
+            else:
+                stats["session_documents"] = "unavailable"
+        except Exception as e:
+            stats["session_documents"] = f"error ({e})"
 
     if _RICH:
         table = Table(
@@ -371,6 +437,7 @@ def cmd_memory_clear_user(internal_id: str) -> int:
 
     try:
         from memory.session_store import get_session_manager  # noqa: PLC0415
+
         sm = get_session_manager()
         sm.reset_user_all_channels(internal_id)
         _p(f"[green]✅ Session memory cleared for user:[/green] {internal_id}")
@@ -378,5 +445,3 @@ def cmd_memory_clear_user(internal_id: str) -> int:
     except Exception as e:
         _p(f"[red]❌ Could not clear session memory:[/red] {e}")
         return 1
-
-

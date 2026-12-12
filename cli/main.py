@@ -54,9 +54,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-import os
 from pathlib import Path
-
 
 # ─── sub-command handlers ─────────────────────────────────────────────────────
 
@@ -77,7 +75,12 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     # Interactive connector picker if no flags were given AND we have a real TTY
     if not connector_args and sys.stdin.isatty():
-        _connector_opts = ["API (HTTP REST)", "Telegram bot", "Discord bot", "All connectors"]
+        _connector_opts = [
+            "API (HTTP REST)",
+            "Telegram bot",
+            "Discord bot",
+            "All connectors",
+        ]
         _connector_flags = ["--api", "--telegram", "--discord", "--all"]
         try:
             chosen = ui.multi_select(
@@ -95,7 +98,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     label = f"Starting Curie daemon with {connector_args or 'defaults'!s}…"
     with ui.spinner(label):
-        result = start_daemon(connector_args=connector_args if connector_args else None, instance=getattr(args, "instance", "default"))
+        result = start_daemon(
+            connector_args=connector_args if connector_args else None,
+            instance=getattr(args, "instance", "default"),
+        )
 
     if result["success"]:
         ui.success(result["message"])
@@ -108,6 +114,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
 def _cmd_stop(args: argparse.Namespace) -> int:
     from cli.daemon import stop_daemon
     from cli import ui
+
     with ui.spinner("Stopping Curie daemon…"):
         result = stop_daemon(instance=getattr(args, "instance", "default"))
     if result["success"]:
@@ -121,6 +128,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
 def _cmd_restart(args: argparse.Namespace) -> int:
     from cli.daemon import restart_daemon
     from cli import ui
+
     connector_args: list[str] = []
     if args.telegram:
         connector_args.append("--telegram")
@@ -131,7 +139,10 @@ def _cmd_restart(args: argparse.Namespace) -> int:
     if args.all_connectors:
         connector_args = ["--all"]
     with ui.spinner("Restarting Curie daemon…"):
-        result = restart_daemon(connector_args=connector_args if connector_args else None, instance=getattr(args, "instance", "default"))
+        result = restart_daemon(
+            connector_args=connector_args if connector_args else None,
+            instance=getattr(args, "instance", "default"),
+        )
     if result["success"]:
         ui.success(result["message"])
         ui.notify("Curie AI", result["message"])
@@ -147,13 +158,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
         from rich.console import Console
         from rich.table import Table
         from rich import box
+
         console = Console()
 
         st = get_status(getattr(args, "instance", "default"))
         table = Table(box=box.ROUNDED, show_header=False, expand=False)
         table.add_column("Key", style="bold cyan")
         table.add_column("Value")
-        table.add_row("Status", "[green]running[/green]" if st["running"] else "[red]stopped[/red]")
+        table.add_row(
+            "Status",
+            "[green]running[/green]" if st["running"] else "[red]stopped[/red]",
+        )
         if st["pid"]:
             table.add_row("PID", str(st["pid"]))
         if st.get("uptime_seconds") is not None:
@@ -174,6 +189,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_metrics(args: argparse.Namespace) -> int:
     from cli.metrics import show_metrics_live, show_metrics_once
+
     if args.once:
         show_metrics_once()
     else:
@@ -183,6 +199,7 @@ def _cmd_metrics(args: argparse.Namespace) -> int:
 
 def _cmd_dashboard(args: argparse.Namespace) -> int:
     from cli.dashboard import show_dashboard
+
     show_dashboard(once=args.once, refresh_rate=args.interval)
     return 0
 
@@ -190,13 +207,16 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
 def _cmd_tasks(args: argparse.Namespace) -> int:
     if getattr(args, "canvas", False):
         from cli.canvas_webview import show_canvas
+
         show_canvas(show_finished=args.all)
         return 0
     if getattr(args, "web", False):
         from cli.agent_webview import show_web
+
         show_web(show_finished=args.all)
         return 0
     from cli.tasks_display import show_tasks
+
     show_tasks(
         show_finished=args.all,
         live=args.live,
@@ -208,6 +228,7 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
 
 def _cmd_canvas(args: argparse.Namespace) -> int:
     from cli.canvas_webview import show_canvas
+
     show_canvas(show_finished=getattr(args, "all", False))
     return 0
 
@@ -215,10 +236,12 @@ def _cmd_canvas(args: argparse.Namespace) -> int:
 def _cmd_sessions(args: argparse.Namespace) -> int:
     """Manage and inspect conversation sessions."""
     from cli import ui
+
     sub = args.sessions_action
 
     try:
         from memory.session_store import get_session_manager
+
         sm = get_session_manager()
     except Exception as exc:
         ui.error(f"Could not connect to session store: {exc}")
@@ -238,6 +261,7 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
             from rich.console import Console
             from rich.table import Table
             from rich import box
+
             console = Console()
             table = Table(box=box.SIMPLE_HEAVY, show_header=True)
             table.add_column("Session key", style="cyan")
@@ -293,11 +317,12 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
             from rich.console import Console
             from rich.table import Table
             from rich import box
+
             console = Console()
-            console.print(f"\n[bold cyan]Session Statistics[/bold cyan]")
+            console.print("\n[bold cyan]Session Statistics[/bold cyan]")
             console.print(f"  Total sessions : [bold]{total}[/bold]")
             console.print(f"  Total messages : [bold]{total_msgs}[/bold]")
-            console.print(f"  By channel:")
+            console.print("  By channel:")
             for ch, cnt in sorted(channels.items()):
                 console.print(f"    {ch}: {cnt}")
             console.print()
@@ -319,6 +344,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
 
     try:
         from agent.tools import list_tools
+
         tools = list_tools(available_only=available_only, category=category, tag=tag)
     except Exception as exc:
         ui.error(f"Could not load tools registry: {exc}")
@@ -332,6 +358,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
         from rich.console import Console
         from rich.table import Table
         from rich import box
+
         console = Console()
         table = Table(
             box=box.SIMPLE_HEAVY,
@@ -346,11 +373,19 @@ def _cmd_tools(args: argparse.Namespace) -> int:
         diagnostics = {}
         if getattr(args, "diagnostics", False):
             from agent.tooling import get_runtime_registry
-            diagnostics = {row["name"]: row for row in get_runtime_registry().diagnostics()}
+
+            diagnostics = {
+                row["name"]: row for row in get_runtime_registry().diagnostics()
+            }
         for t in tools:
             if diagnostics:
                 state = diagnostics[t.name]["status"]
-                styles = {"reachable": "green", "registered": "cyan", "permission_blocked": "yellow", "dependency_missing": "red"}
+                styles = {
+                    "reachable": "green",
+                    "registered": "cyan",
+                    "permission_blocked": "yellow",
+                    "dependency_missing": "red",
+                }
                 status = f"[{styles.get(state, 'white')}]{state}[/]"
             else:
                 status = "[green]✓[/green]" if t.available else "[red]✗[/red]"
@@ -376,6 +411,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
 
 def _cmd_agent(args: argparse.Namespace) -> int:
     from cli.agent_cmd import run_single_message, run_interactive_chat
+
     api_url = args.api_url or "http://127.0.0.1:8000"
     if args.message:
         run_single_message(args.message, use_api=not args.no_api, api_url=api_url)
@@ -386,11 +422,13 @@ def _cmd_agent(args: argparse.Namespace) -> int:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from cli.doctor import run_doctor
+
     return run_doctor(verbose=args.verbose)
 
 
 def _cmd_service(args: argparse.Namespace) -> int:
     from cli.service import install_service, service_action
+
     action = args.service_action
     if action == "install":
         return install_service()
@@ -409,7 +447,11 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
     if args.follow:
         # Rich live tail (press Ctrl-C to exit)
-        ui.live_tail(log_file, n_lines=n, label=f"{getattr(args, 'instance', 'default')} daemon log")
+        ui.live_tail(
+            log_file,
+            n_lines=n,
+            label=f"{getattr(args, 'instance', 'default')} daemon log",
+        )
         return 0
 
     # Plain one-shot print
@@ -422,7 +464,7 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
     try:
         from rich.console import Console
-        from rich.text import Text
+
         con = Console()
         for line in tail:
             con.print(ui._colourise_log_line(line))
@@ -434,6 +476,7 @@ def _cmd_logs(args: argparse.Namespace) -> int:
 
 def _cmd_livelogs(args: argparse.Namespace) -> int:
     from cli.livelogs import show_live_logs
+
     show_live_logs(
         instance=args.instance,
         lines=args.lines,
@@ -449,11 +492,13 @@ def _cmd_livelogs(args: argparse.Namespace) -> int:
 
 def _cmd_onboard(args: argparse.Namespace) -> int:
     from cli.onboard import run_onboard
+
     return run_onboard(verbose=getattr(args, "verbose", False))
 
 
 def _cmd_channel(args: argparse.Namespace) -> int:
     from cli.channel import cmd_channel_list, cmd_channel_doctor, cmd_channel_bind
+
     sub = args.channel_action
     if sub == "list":
         return cmd_channel_list()
@@ -472,6 +517,7 @@ def _cmd_channel(args: argparse.Namespace) -> int:
 
 def _cmd_cron(args: argparse.Namespace) -> int:
     from cli.cron import cmd_cron_list, cmd_cron_add, cmd_cron_remove, cmd_cron_enable
+
     sub = args.cron_action
     if sub == "list":
         return cmd_cron_list()
@@ -492,9 +538,13 @@ def _cmd_cron(args: argparse.Namespace) -> int:
 
 def _cmd_memory(args: argparse.Namespace) -> int:
     from cli.memory_cmd import (
-        cmd_memory_list, cmd_memory_keys, cmd_memory_get,
-        cmd_memory_stats, cmd_memory_clear_user,
+        cmd_memory_list,
+        cmd_memory_keys,
+        cmd_memory_get,
+        cmd_memory_stats,
+        cmd_memory_clear_user,
     )
+
     sub = args.memory_action
     if sub == "list":
         return cmd_memory_list(limit=getattr(args, "limit", 20))
@@ -513,6 +563,7 @@ def _cmd_memory(args: argparse.Namespace) -> int:
 def _cmd_auth(args: argparse.Namespace) -> int:
     from cli.auth import cmd_auth_login, cmd_auth_status, cmd_auth_use
     from cli import ui
+
     sub = args.auth_action
     if sub == "login":
         provider = getattr(args, "provider", None)
@@ -545,11 +596,13 @@ def _cmd_auth(args: argparse.Namespace) -> int:
 
 def _cmd_completions(args: argparse.Namespace) -> int:
     from cli.completions import cmd_completions
+
     return cmd_completions(args.shell)
 
 
 def _cmd_hardware(args: argparse.Namespace) -> int:
     from cli.hardware import cmd_hardware_discover
+
     sub = args.hardware_action
     if sub == "discover":
         return cmd_hardware_discover()
@@ -559,12 +612,14 @@ def _cmd_hardware(args: argparse.Namespace) -> int:
 
 def _cmd_peripheral(args: argparse.Namespace) -> int:
     from cli.hardware import cmd_peripheral_list
+
     fresh = getattr(args, "fresh", False)
     return cmd_peripheral_list(fresh=fresh)
 
 
 def _cmd_help(args: argparse.Namespace) -> int:
     from cli.help_cmd import print_full_help
+
     return print_full_help()
 
 
@@ -626,15 +681,33 @@ Examples:
 
     subs = parser.add_subparsers(dest="command", metavar="<command>")
     from cli.personalities import register
+
     register(subs)
 
     # ── start ──────────────────────────────────────────────────────────────
     p_start = subs.add_parser("start", help="Start Curie daemon in background")
-    p_start.add_argument("--api", action="store_true", help="Enable API connector (default if none specified)")
-    p_start.add_argument("--telegram", action="store_true", help="Enable Telegram connector")
-    p_start.add_argument("--discord", action="store_true", help="Enable Discord connector")
-    p_start.add_argument("--all", dest="all_connectors", action="store_true", help="Enable all connectors")
-    p_start.add_argument("--instance", default="default", help="Named instance environment from instances/NAME.env")
+    p_start.add_argument(
+        "--api",
+        action="store_true",
+        help="Enable API connector (default if none specified)",
+    )
+    p_start.add_argument(
+        "--telegram", action="store_true", help="Enable Telegram connector"
+    )
+    p_start.add_argument(
+        "--discord", action="store_true", help="Enable Discord connector"
+    )
+    p_start.add_argument(
+        "--all",
+        dest="all_connectors",
+        action="store_true",
+        help="Enable all connectors",
+    )
+    p_start.add_argument(
+        "--instance",
+        default="default",
+        help="Named instance environment from instances/NAME.env",
+    )
     p_start.set_defaults(func=_cmd_start)
 
     # ── stop ───────────────────────────────────────────────────────────────
@@ -648,34 +721,60 @@ Examples:
     p_restart.add_argument("--telegram", action="store_true")
     p_restart.add_argument("--discord", action="store_true")
     p_restart.add_argument("--all", dest="all_connectors", action="store_true")
-    p_restart.add_argument("--instance", default="default", help="Named instance environment from instances/NAME.env")
+    p_restart.add_argument(
+        "--instance",
+        default="default",
+        help="Named instance environment from instances/NAME.env",
+    )
     p_restart.set_defaults(func=_cmd_restart)
 
     # ── status ─────────────────────────────────────────────────────────────
     p_status = subs.add_parser("status", help="Show daemon / agent status")
-    p_status.add_argument("--instance", default="default", help="Named instance to inspect")
+    p_status.add_argument(
+        "--instance", default="default", help="Named instance to inspect"
+    )
     p_status.set_defaults(func=_cmd_status)
 
     # ── metrics ────────────────────────────────────────────────────────────
-    p_metrics = subs.add_parser("metrics", help="Live system metrics dashboard (CPU, RAM, GPU, …)")
-    p_metrics.add_argument("--once", action="store_true", help="Show a one-shot snapshot and exit")
-    p_metrics.add_argument("--interval", type=float, default=1.0, metavar="SECS",
-                           help="Refresh interval in seconds (default: 1.0)")
+    p_metrics = subs.add_parser(
+        "metrics", help="Live system metrics dashboard (CPU, RAM, GPU, …)"
+    )
+    p_metrics.add_argument(
+        "--once", action="store_true", help="Show a one-shot snapshot and exit"
+    )
+    p_metrics.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        metavar="SECS",
+        help="Refresh interval in seconds (default: 1.0)",
+    )
     p_metrics.set_defaults(func=_cmd_metrics)
 
     # ── dashboard ─────────────────────────────────────────────────────────
     p_dashboard = subs.add_parser(
         "dashboard", help="Live instances, personalities, models, and resource usage"
     )
-    p_dashboard.add_argument("--once", action="store_true", help="Show one snapshot and exit")
-    p_dashboard.add_argument("--interval", type=float, default=1.0, metavar="SECS",
-                             help="Refresh interval in seconds (default: 1.0)")
+    p_dashboard.add_argument(
+        "--once", action="store_true", help="Show one snapshot and exit"
+    )
+    p_dashboard.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        metavar="SECS",
+        help="Refresh interval in seconds (default: 1.0)",
+    )
     p_dashboard.set_defaults(func=_cmd_dashboard)
 
     # ── tasks ──────────────────────────────────────────────────────────────
     p_tasks = subs.add_parser("tasks", help="Show task and sub-agent breakdown")
-    p_tasks.add_argument("--live", action="store_true", help="Live-updating view (refresh every second)")
-    p_tasks.add_argument("--all", dest="all", action="store_true", help="Include finished tasks")
+    p_tasks.add_argument(
+        "--live", action="store_true", help="Live-updating view (refresh every second)"
+    )
+    p_tasks.add_argument(
+        "--all", dest="all", action="store_true", help="Include finished tasks"
+    )
     p_tasks.add_argument(
         "--tree",
         action="store_true",
@@ -699,13 +798,29 @@ Examples:
     p_tasks.set_defaults(func=_cmd_tasks)
 
     # ── agent ──────────────────────────────────────────────────────────────
-    p_agent = subs.add_parser("agent", help="Chat with Curie (interactive or single message)")
-    p_agent.add_argument("-m", "--message", type=str, default=None, metavar="MSG",
-                         help="Send a single message and exit")
-    p_agent.add_argument("--no-api", action="store_true",
-                         help="Force in-process mode (do not try the HTTP API)")
-    p_agent.add_argument("--api-url", type=str, default=None, metavar="URL",
-                         help="Base URL of the running Curie API (default: http://127.0.0.1:8000)")
+    p_agent = subs.add_parser(
+        "agent", help="Chat with Curie (interactive or single message)"
+    )
+    p_agent.add_argument(
+        "-m",
+        "--message",
+        type=str,
+        default=None,
+        metavar="MSG",
+        help="Send a single message and exit",
+    )
+    p_agent.add_argument(
+        "--no-api",
+        action="store_true",
+        help="Force in-process mode (do not try the HTTP API)",
+    )
+    p_agent.add_argument(
+        "--api-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Base URL of the running Curie API (default: http://127.0.0.1:8000)",
+    )
     p_agent.set_defaults(func=_cmd_agent)
 
     # ── doctor ─────────────────────────────────────────────────────────────
@@ -725,28 +840,58 @@ Examples:
 
     # ── logs ───────────────────────────────────────────────────────────────
     p_logs = subs.add_parser("logs", help="Show / follow daemon log output")
-    p_logs.add_argument("-n", "--lines", type=int, default=50, metavar="N",
-                        help="Number of lines to show (default: 50)")
-    p_logs.add_argument("-f", "--follow", action="store_true",
-                        help="Follow log output (like tail -f)")
-    p_logs.add_argument("--instance", default="default", help="Named instance log to show")
+    p_logs.add_argument(
+        "-n",
+        "--lines",
+        type=int,
+        default=50,
+        metavar="N",
+        help="Number of lines to show (default: 50)",
+    )
+    p_logs.add_argument(
+        "-f", "--follow", action="store_true", help="Follow log output (like tail -f)"
+    )
+    p_logs.add_argument(
+        "--instance", default="default", help="Named instance log to show"
+    )
     p_logs.set_defaults(func=_cmd_logs)
 
     # ── live logs ──────────────────────────────────────────────────────────
-    p_livelogs = subs.add_parser("livelogs", help="Follow logs from all Curie instances")
-    p_livelogs.add_argument("--instance", default="all", help="Named instance, or all (default)")
-    p_livelogs.add_argument("-n", "--lines", type=int, default=100, metavar="N",
-                            help="Number of recent lines retained (default: 100)")
-    p_livelogs.add_argument("--level", choices=["all", "debug", "info", "warning", "error"],
-                            default="all", help="Filter by log severity")
-    p_livelogs.add_argument("--interval", type=float, default=0.5, metavar="SECS",
-                            help="Refresh interval in seconds (default: 0.5)")
+    p_livelogs = subs.add_parser(
+        "livelogs", help="Follow logs from all Curie instances"
+    )
+    p_livelogs.add_argument(
+        "--instance", default="all", help="Named instance, or all (default)"
+    )
+    p_livelogs.add_argument(
+        "-n",
+        "--lines",
+        type=int,
+        default=100,
+        metavar="N",
+        help="Number of recent lines retained (default: 100)",
+    )
+    p_livelogs.add_argument(
+        "--level",
+        choices=["all", "debug", "info", "warning", "error"],
+        default="all",
+        help="Filter by log severity",
+    )
+    p_livelogs.add_argument(
+        "--interval",
+        type=float,
+        default=0.5,
+        metavar="SECS",
+        help="Refresh interval in seconds (default: 0.5)",
+    )
     p_livelogs.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
     p_livelogs.set_defaults(func=_cmd_livelogs)
 
     # ── onboard ────────────────────────────────────────────────────────────
     p_onboard = subs.add_parser("onboard", help="Guided first-time setup wizard")
-    p_onboard.add_argument("--verbose", action="store_true", help="Show extra detail after setup")
+    p_onboard.add_argument(
+        "--verbose", action="store_true", help="Show extra detail after setup"
+    )
     p_onboard.set_defaults(func=_cmd_onboard)
 
     # ── channel ────────────────────────────────────────────────────────────
@@ -757,8 +902,13 @@ Examples:
         metavar="ACTION",
         help="list | doctor | bind-telegram TOKEN | bind-discord TOKEN",
     )
-    p_channel.add_argument("token", nargs="?", default=None, metavar="TOKEN",
-                           help="Bot token (for bind-* actions)")
+    p_channel.add_argument(
+        "token",
+        nargs="?",
+        default=None,
+        metavar="TOKEN",
+        help="Bot token (for bind-* actions)",
+    )
     p_channel.set_defaults(func=_cmd_channel)
 
     # ── cron ───────────────────────────────────────────────────────────────
@@ -768,10 +918,14 @@ Examples:
     cron_subs.add_parser("list", help="List all scheduled jobs")
 
     p_cron_add = cron_subs.add_parser("add", help="Add a new scheduled job")
-    p_cron_add.add_argument("schedule", metavar="SCHEDULE",
-                            help="Cron expression, e.g. '*/5 * * * *' or '@hourly'")
-    p_cron_add.add_argument("--prompt", required=True, metavar="TEXT",
-                            help="Prompt to run on schedule")
+    p_cron_add.add_argument(
+        "schedule",
+        metavar="SCHEDULE",
+        help="Cron expression, e.g. '*/5 * * * *' or '@hourly'",
+    )
+    p_cron_add.add_argument(
+        "--prompt", required=True, metavar="TEXT", help="Prompt to run on schedule"
+    )
 
     p_cron_remove = cron_subs.add_parser("remove", help="Remove a job by ID")
     p_cron_remove.add_argument("job_id", metavar="ID")
@@ -779,7 +933,9 @@ Examples:
     p_cron_enable = cron_subs.add_parser("enable", help="Enable a disabled job")
     p_cron_enable.add_argument("job_id", metavar="ID")
 
-    p_cron_disable = cron_subs.add_parser("disable", help="Disable a job without removing it")
+    p_cron_disable = cron_subs.add_parser(
+        "disable", help="Disable a job without removing it"
+    )
     p_cron_disable.add_argument("job_id", metavar="ID")
 
     p_cron.set_defaults(func=_cmd_cron)
@@ -788,24 +944,41 @@ Examples:
     p_mem = subs.add_parser("memory", help="Inspect and manage user memory")
     mem_subs = p_mem.add_subparsers(dest="memory_action", metavar="ACTION")
 
-    p_mem_list = mem_subs.add_parser("list", help="List users and fact counts (with key preview)")
-    p_mem_list.add_argument("--limit", type=int, default=20, metavar="N",
-                            help="Max number of users to show (default: 20)")
+    p_mem_list = mem_subs.add_parser(
+        "list", help="List users and fact counts (with key preview)"
+    )
+    p_mem_list.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        metavar="N",
+        help="Max number of users to show (default: 20)",
+    )
 
     p_mem_keys = mem_subs.add_parser(
         "keys", help="List all memory key names and value previews for a user"
     )
-    p_mem_keys.add_argument("--user", metavar="INTERNAL_ID", default=None,
-                            help="Target user (default: MASTER_USER_ID)")
+    p_mem_keys.add_argument(
+        "--user",
+        metavar="INTERNAL_ID",
+        default=None,
+        help="Target user (default: MASTER_USER_ID)",
+    )
 
     p_mem_get = mem_subs.add_parser("get", help="Get the full value of a memory key")
     p_mem_get.add_argument("key", metavar="KEY")
-    p_mem_get.add_argument("--user", metavar="INTERNAL_ID", default=None,
-                           help="Target user (default: MASTER_USER_ID)")
+    p_mem_get.add_argument(
+        "--user",
+        metavar="INTERNAL_ID",
+        default=None,
+        help="Target user (default: MASTER_USER_ID)",
+    )
 
     mem_subs.add_parser("stats", help="Aggregate memory statistics")
 
-    p_mem_clear = mem_subs.add_parser("clear-user", help="Clear session memory for a user")
+    p_mem_clear = mem_subs.add_parser(
+        "clear-user", help="Clear session memory for a user"
+    )
     p_mem_clear.add_argument("user_id", metavar="INTERNAL_ID")
 
     p_mem.set_defaults(func=_cmd_memory)
@@ -816,18 +989,26 @@ Examples:
 
     p_auth_login = auth_subs.add_parser("login", help="Store an API key for a provider")
     p_auth_login.add_argument(
-        "--provider", required=False, default=None,
+        "--provider",
+        required=False,
+        default=None,
         choices=["openai", "anthropic", "gemini", "llama.cpp"],
         help="Provider name (interactive selector if omitted)",
     )
-    p_auth_login.add_argument("--key", default=None, metavar="API_KEY",
-                              help="API key (omit to enter interactively)")
+    p_auth_login.add_argument(
+        "--key",
+        default=None,
+        metavar="API_KEY",
+        help="API key (omit to enter interactively)",
+    )
 
     auth_subs.add_parser("status", help="Show configured LLM providers")
 
     p_auth_use = auth_subs.add_parser("use", help="Set active LLM provider priority")
     p_auth_use.add_argument(
-        "--provider", required=False, default=None,
+        "--provider",
+        required=False,
+        default=None,
         choices=["openai", "anthropic", "gemini", "llama.cpp"],
         help="Provider to move to the top of the priority list (interactive selector if omitted)",
     )
@@ -835,7 +1016,9 @@ Examples:
     p_auth.set_defaults(func=_cmd_auth)
 
     # ── completions ────────────────────────────────────────────────────────
-    p_completions = subs.add_parser("completions", help="Generate shell completion scripts")
+    p_completions = subs.add_parser(
+        "completions", help="Generate shell completion scripts"
+    )
     p_completions.add_argument(
         "shell",
         choices=["bash", "zsh", "fish"],
@@ -872,7 +1055,8 @@ Examples:
         help="List peripherals (from cache; use --fresh to re-scan)",
     )
     p_periph_list.add_argument(
-        "--fresh", action="store_true",
+        "--fresh",
+        action="store_true",
         help="Re-scan devices instead of using the cache",
     )
     p_periph.set_defaults(func=_cmd_peripheral)
@@ -955,7 +1139,8 @@ Examples:
         help="Show only tools whose dependencies are satisfied",
     )
     p_tools.add_argument(
-        "--diagnostics", action="store_true",
+        "--diagnostics",
+        action="store_true",
         help="Show registered/reachable/permission/dependency status",
     )
     p_tools.set_defaults(func=_cmd_tools)
@@ -971,6 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
         # Show the beautiful full help instead of bare argparse usage
         try:
             from cli.help_cmd import print_full_help
+
             return print_full_help()
         except Exception:
             parser.print_help()

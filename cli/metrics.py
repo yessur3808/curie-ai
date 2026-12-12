@@ -11,6 +11,7 @@ from typing import Optional
 
 try:
     import psutil
+
     PSUTIL_AVAILABLE = True
 except ImportError:
     PSUTIL_AVAILABLE = False
@@ -18,11 +19,10 @@ except ImportError:
 try:
     from rich.live import Live
     from rich.table import Table
-    from rich.panel import Panel
-    from rich.layout import Layout
     from rich.console import Console
     from rich.text import Text
     from rich import box
+
     RICH_AVAILABLE = True
 except ImportError:
     RICH_AVAILABLE = False
@@ -57,6 +57,7 @@ def _gpu_rows() -> list[tuple[str, ...]]:
     # Try pynvml (nvidia)
     try:
         import pynvml  # type: ignore
+
         pynvml.nvmlInit()
         count = pynvml.nvmlDeviceGetCount()
         for i in range(count):
@@ -66,13 +67,17 @@ def _gpu_rows() -> list[tuple[str, ...]]:
                 name = name.decode()
             util = pynvml.nvmlDeviceGetUtilizationRates(handle)
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            temp_struct = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-            rows.append((
-                f"GPU {i}: {name}",
-                f"{util.gpu}%",
-                f"{_fmt_bytes(mem.used)} / {_fmt_bytes(mem.total)}",
-                f"{temp_struct}°C",
-            ))
+            temp_struct = pynvml.nvmlDeviceGetTemperature(
+                handle, pynvml.NVML_TEMPERATURE_GPU
+            )
+            rows.append(
+                (
+                    f"GPU {i}: {name}",
+                    f"{util.gpu}%",
+                    f"{_fmt_bytes(mem.used)} / {_fmt_bytes(mem.total)}",
+                    f"{temp_struct}°C",
+                )
+            )
         pynvml.nvmlShutdown()
         return rows
     except Exception:
@@ -81,22 +86,30 @@ def _gpu_rows() -> list[tuple[str, ...]]:
     # Try subprocess nvidia-smi as fallback
     try:
         import subprocess
+
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=3
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
         )
         if result.returncode == 0:
             for line in result.stdout.strip().splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 5:
                     name, util_gpu, mem_used, mem_total, temp = parts[:5]
-                    rows.append((
-                        f"GPU: {name}",
-                        f"{util_gpu}%",
-                        f"{_fmt_bytes(float(mem_used) * 1024 * 1024)} / {_fmt_bytes(float(mem_total) * 1024 * 1024)}",
-                        f"{temp}°C",
-                    ))
+                    rows.append(
+                        (
+                            f"GPU: {name}",
+                            f"{util_gpu}%",
+                            f"{_fmt_bytes(float(mem_used) * 1024 * 1024)} / {_fmt_bytes(float(mem_total) * 1024 * 1024)}",
+                            f"{temp}°C",
+                        )
+                    )
             return rows
     except Exception:
         pass
@@ -140,9 +153,9 @@ def _build_metrics_table() -> "Table":
         temp_str = "N/A"
 
     per_core = psutil.cpu_percent(percpu=True)
-    core_bar = " ".join(
-        f"[{_color_pct(p)}]{p:4.1f}%[/]" for p in per_core[:8]
-    ) + (" …" if len(per_core) > 8 else "")
+    core_bar = " ".join(f"[{_color_pct(p)}]{p:4.1f}%[/]" for p in per_core[:8]) + (
+        " …" if len(per_core) > 8 else ""
+    )
 
     table.add_row(
         "CPU  Overall",
@@ -189,7 +202,9 @@ def _build_metrics_table() -> "Table":
                 f"total ↑{_fmt_bytes(net.bytes_sent)} ↓{_fmt_bytes(net.bytes_recv)}"
             )
         else:
-            net_detail = f"total ↑{_fmt_bytes(net.bytes_sent)} ↓{_fmt_bytes(net.bytes_recv)}"
+            net_detail = (
+                f"total ↑{_fmt_bytes(net.bytes_sent)} ↓{_fmt_bytes(net.bytes_recv)}"
+            )
         _prev_net = net
         _prev_net_time = now
         table.add_row("Network", "I/O rates", net_detail)
@@ -210,7 +225,9 @@ def _build_metrics_table() -> "Table":
                 f"Mem: {gpu_mem}  Temp: {gpu_temp}",
             )
     else:
-        table.add_row("GPU", "—", "No GPU detected (or pynvml/nvidia-smi not available)")
+        table.add_row(
+            "GPU", "—", "No GPU detected (or pynvml/nvidia-smi not available)"
+        )
 
     # ── Process count ────────────────────────────────────────────────────
     try:
@@ -234,7 +251,9 @@ def show_metrics_live(refresh_rate: float = 1.0) -> None:
     # Prime the per-interval CPU counter
     psutil.cpu_percent(interval=None)
 
-    with Live(console=console, refresh_per_second=1 / refresh_rate, screen=False) as live:
+    with Live(
+        console=console, refresh_per_second=1 / refresh_rate, screen=False
+    ) as live:
         try:
             while True:
                 live.update(_build_metrics_table())

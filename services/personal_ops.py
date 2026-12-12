@@ -112,11 +112,12 @@ def sync_hk_holidays(
         if not summary or not start:
             continue
         parsed = datetime.strptime(str(start).replace("-", "")[:8], "%Y%m%d").date()
+        summary_digest = hashlib.sha256(str(summary).encode("utf-8")).hexdigest()[:10]
         save_personal_item(
             owner_id,
             "holiday",
             {
-                "id": f"hk-holiday-{parsed.isoformat()}-{abs(hash(str(summary))) % 100000}",
+                "id": f"hk-holiday-{parsed.isoformat()}-{summary_digest}",
                 "title": str(summary)[:160],
                 "date": parsed.isoformat(),
                 "authority": HK_HOLIDAY_AUTHORITY,
@@ -209,45 +210,63 @@ def agenda(owner_id: str, start: date | None = None, days: int = 14) -> list[dic
     start = start or datetime.now(timezone.utc).date()
     end = start + timedelta(days=max(1, min(days, 31)))
     candidates: list[dict] = []
-    for item in list_personal_items(owner_id):
-        kind = "birthday" if item.get("private") and "month" in item else None
-        if kind:
-            for year in {start.year, end.year}:
-                try:
-                    event_date = date(year, item["month"], item["day"])
-                except ValueError:
-                    continue
-                if start <= event_date <= end:
-                    candidates.append(
-                        {
-                            "kind": "birthday",
-                            "title": f"{item['name']}'s birthday",
-                            "at": event_date.isoformat(),
-                            "source": item["provenance"],
-                        }
-                    )
-        elif item.get("date"):
-            event_date = date.fromisoformat(item["date"])
+    for item in list_personal_items(owner_id, kind="birthday"):
+        if not isinstance(item, dict) or not item.get("private"):
+            continue
+        month = item.get("month")
+        day = item.get("day")
+        if month is None or day is None:
+            continue
+        for year in {start.year, end.year}:
+            try:
+                event_date = date(year, int(month), int(day))
+            except (TypeError, ValueError):
+                continue
             if start <= event_date <= end:
                 candidates.append(
                     {
-                        "kind": "holiday",
-                        "title": item["title"],
-                        "at": item["date"],
-                        "source": item["source"],
+                        "kind": "birthday",
+                        "title": f"{item.get('name', 'Someone')}'s birthday",
+                        "at": event_date.isoformat(),
+                        "source": item.get("provenance", "explicit_user"),
                     }
                 )
-        elif item.get("start"):
-            event_date = datetime.fromisoformat(item["start"]).date()
-            if start <= event_date <= end:
-                candidates.append(
-                    {
-                        "kind": "event",
-                        "title": item["title"],
-                        "at": item["start"],
-                        "source": item["provider"],
-                    }
-                )
+    for item in list_personal_items(owner_id, kind="holiday"):
+        if not isinstance(item, dict) or not item.get("date"):
+            continue
+        try:
+            event_date = date.fromisoformat(str(item["date"])[:10])
+        except ValueError:
+            continue
+        if start <= event_date <= end:
+            candidates.append(
+                {
+                    "kind": "holiday",
+                    "title": str(item.get("title") or "Holiday"),
+                    "at": str(item["date"]),
+                    "source": str(
+                        item.get("source") or item.get("authority") or "holiday"
+                    ),
+                }
+            )
+    for item in list_personal_items(owner_id, kind="calendar_event"):
+        if not isinstance(item, dict) or not item.get("start"):
+            continue
+        try:
+            event_date = datetime.fromisoformat(
+                str(item["start"]).replace("Z", "+00:00")
+            ).date()
+        except ValueError:
+            continue
+        if start <= event_date <= end:
+            candidates.append(
+                {
+                    "kind": "event",
+                    "title": str(item.get("title") or "Event"),
+                    "at": str(item["start"]),
+                    "source": str(item.get("provider") or "calendar"),
+                }
+            )
     from memory.local_store import list_reminders
 
     for reminder in list_reminders(
@@ -638,12 +657,15 @@ def handle_personal_ops_command(owner_id: str, text: str) -> str | None:
         r"/birthday add\s+(.+?)\s+(\d{1,2})-(\d{1,2})(?:-(\d{4}))?", stripped, re.I
     )
     if match:
-        item = add_birthday(
-            owner_id,
-            match.group(1),
-            int(match.group(2)),
-            int(match.group(3)),
-            year=int(match.group(4)) if match.group(4) else None,
-        )
+        try:
+            item = add_birthday(
+                owner_id,
+                match.group(1),
+                int(match.group(2)),
+                int(match.group(3)),
+                year=int(match.group(4)) if match.group(4) else None,
+            )
+        except ValueError as exc:
+            return f"Could not store birthday: {exc}"
         return f"Stored private birthday `{item['id']}` from your explicit instruction."
     return None

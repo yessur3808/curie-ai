@@ -14,7 +14,6 @@ import json
 import os
 import time
 import threading
-from pathlib import Path
 from typing import Any
 
 CURIE_DIR = assistant_state_dir()
@@ -106,7 +105,9 @@ def update_sub_agent_description(task_id: str, agent_id: str, description: str) 
         _save_raw(data)
 
 
-def update_sub_agent(task_id: str, agent_id: str, status: str, result_summary: str = "") -> None:
+def update_sub_agent(
+    task_id: str, agent_id: str, status: str, result_summary: str = ""
+) -> None:
     """Mark a sub-agent as finished/failed."""
     with _lock:
         data = _load_raw()
@@ -140,8 +141,7 @@ def clear_finished_tasks() -> int:
         data = _load_raw()
         before = len(data["tasks"])
         data["tasks"] = {
-            k: v for k, v in data["tasks"].items()
-            if v.get("status") == "running"
+            k: v for k, v in data["tasks"].items() if v.get("status") == "running"
         }
         _save_raw(data)
         return before - len(data["tasks"])

@@ -7,24 +7,39 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
+import time
 import uuid
 
 _PATH = Path(os.getenv("CURIE_LOCAL_MEMORY_DB", ".curie_memory.sqlite3"))
 _LOCK = threading.RLock()
 _NATIVE_SCHEMA_READY: set[str] = set()
+_PYTHON_SCHEMA_READY: set[tuple[str, int]] = set()
+_AUDIT_PRUNE_STATE: dict[str, tuple[int, float]] = {}
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_PATH, timeout=10, check_same_thread=False)
+    resolved = _PATH.resolve()
+    conn = sqlite3.connect(resolved, timeout=10, check_same_thread=False)
     try:
-        os.chmod(_PATH, 0o600)
+        os.chmod(resolved, 0o600)
     except OSError:
         pass
     conn.row_factory = sqlite3.Row
+    try:
+        inode = os.stat(resolved).st_ino
+    except OSError:
+        inode = 0
+    schema_key = (str(resolved), inode)
+    if schema_key in _PYTHON_SCHEMA_READY and inode != 0:
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
     conn.executescript("""
         PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS users (
             channel TEXT NOT NULL, external_id TEXT NOT NULL, internal_id TEXT NOT NULL,
             PRIMARY KEY(channel, external_id)
@@ -135,6 +150,10 @@ def _connect() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_personal_items_owner_kind
             ON personal_items(internal_id, kind, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_personal_items_kind_updated
+            ON personal_items(kind, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_action_audit_created_at
+            ON action_audit(created_at);
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
         );
@@ -142,7 +161,34 @@ def _connect() -> sqlite3.Connection:
     from memory.schema_migrations import apply_migrations
 
     apply_migrations(conn)
+    try:
+        inode = os.stat(resolved).st_ino
+        if inode:
+            _PYTHON_SCHEMA_READY.add((str(resolved), inode))
+    except OSError:
+        pass
     return conn
+
+
+@contextmanager
+def _managed_read_connection():
+    """Open a read connection without acquiring a BEGIN IMMEDIATE write lock."""
+    from services.runtime_kernel import persistence_connection, use_native
+
+    if use_native():
+        schema_path = str(_PATH.resolve())
+        if schema_path not in _NATIVE_SCHEMA_READY:
+            bootstrap = _connect()
+            bootstrap.commit()
+            bootstrap.close()
+            _NATIVE_SCHEMA_READY.add(schema_path)
+        yield persistence_connection(_PATH)
+        return
+    connection = _connect()
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 @contextmanager
@@ -169,6 +215,18 @@ def _managed_connection():
             yield connection
     finally:
         connection.close()
+
+
+def checkpoint_wal(mode: str = "PASSIVE") -> tuple[int, int, int]:
+    """Run a bounded WAL checkpoint so sidecar files do not grow unbounded."""
+    from contextlib import closing
+
+    allowed = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
+    chosen = mode.upper() if str(mode).upper() in allowed else "PASSIVE"
+    with _LOCK:
+        with closing(sqlite3.connect(_PATH, timeout=10)) as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({chosen})").fetchone()
+            return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
 
 
 def initialize_durable_task_store() -> None:
@@ -213,7 +271,7 @@ def save_personal_item(internal_id: str, kind: str, document: dict) -> dict:
 
 
 def list_personal_items(internal_id: str, kind: str | None = None) -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         if kind:
             rows = conn.execute(
                 "SELECT document_json FROM personal_items WHERE internal_id=? AND kind=? ORDER BY updated_at",
@@ -266,7 +324,7 @@ def get_or_create_user(channel: str, external_id: str) -> str:
 
 
 def get_profile(internal_id: str) -> dict:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         row = conn.execute(
             "SELECT facts_json FROM profiles WHERE internal_id=?", (str(internal_id),)
         ).fetchone()
@@ -330,7 +388,7 @@ def delete_profile_facts(
 
 
 def list_users_with_profiles() -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         rows = conn.execute(
             "SELECT u.channel,u.external_id,u.internal_id,p.facts_json FROM users u "
             "LEFT JOIN profiles p ON p.internal_id=u.internal_id"
@@ -347,7 +405,7 @@ def list_users_with_profiles() -> list[dict]:
 
 
 def get_external_id(internal_id: str, channel: str) -> str | None:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         row = conn.execute(
             "SELECT external_id FROM users WHERE internal_id=? AND channel=? "
             "ORDER BY rowid LIMIT 1",
@@ -371,7 +429,7 @@ def add_message(platform: str, internal_id: str, role: str, content: str) -> Non
 
 
 def get_history(platform: str, internal_id: str, limit: int = 100) -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         rows = conn.execute(
             "SELECT role,content,created_at FROM messages WHERE platform=? AND internal_id=? "
             "ORDER BY id DESC LIMIT ?",
@@ -397,7 +455,7 @@ def reset_history(platform: str, internal_id: str) -> None:
 
 def get_session_metadata(platform: str, internal_id: str) -> dict:
     """Return owner/session-scoped metadata without exposing other sessions."""
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         rows = conn.execute(
             "SELECT key,value_json FROM session_metadata "
             "WHERE platform=? AND internal_id=?",
@@ -473,6 +531,46 @@ def purge_expired_records(
             (approval_cutoff, *owner_args),
         )
         removed["approvals"] = int(cursor.rowcount)
+        # Prune operational/telemetry/learning tables that otherwise grow unbounded.
+        op_days = max(1, int(policy.get("operational_events", 30)))
+        op_cutoff = datetime.fromtimestamp(
+            now.timestamp() - op_days * 86400, timezone.utc
+        ).isoformat()
+        for key, table, owner_col, ts_col, extra_where in (
+            (
+                "memory_retrievals",
+                "memory_retrieval_events",
+                "owner_id",
+                "created_at",
+                "",
+            ),
+            ("learning_events", "learning_events", "internal_id", "created_at", ""),
+            ("adaptation_events", "adaptation_events", "internal_id", "created_at", ""),
+            ("mutation_attempts", "mutation_attempts", "internal_id", "updated_at", ""),
+            ("fired_reminders", "reminders", "internal_id", "due_at", " AND fired=1"),
+        ):
+            clause = f" AND {owner_col}=?" if owner_id is not None else ""
+            try:
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE {ts_col} < ?{clause}{extra_where}",
+                    (op_cutoff, *owner_args),
+                )
+                removed[key] = int(cur.rowcount)
+            except (sqlite3.Error, RuntimeError):
+                pass
+        try:
+            cur = conn.execute(
+                "DELETE FROM memory_migration_backups WHERE expires_at < ?"
+                + (" AND owner_id=?" if owner_id is not None else ""),
+                (approval_cutoff, *owner_args),
+            )
+            removed["migration_backups"] = int(cur.rowcount)
+        except (sqlite3.Error, RuntimeError):
+            pass
+    try:
+        checkpoint_wal("PASSIVE")
+    except sqlite3.Error:
+        pass
     return removed
 
 
@@ -496,12 +594,12 @@ class LocalSessionManager:
         return None
 
 
-def upsert_adaptive_memory(doc: dict) -> None:
+def upsert_adaptive_memory(doc: dict, *, increment_confirmation: bool = True) -> None:
     with _LOCK, _managed_connection() as conn:
         old = conn.execute(
             "SELECT document_json FROM adaptive_memories WHERE id=?", (doc["_id"],)
         ).fetchone()
-        if old:
+        if old and increment_confirmation:
             previous = json.loads(old["document_json"])
             doc["confirmation_count"] = int(previous.get("confirmation_count", 0)) + 1
         else:
@@ -558,7 +656,7 @@ def delete_adaptive_memories(internal_id: str, key: str | None = None) -> int:
 
 
 def list_adaptive_memories(internal_id: str) -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         rows = conn.execute(
             "SELECT document_json FROM adaptive_memories WHERE internal_id=?",
             (str(internal_id),),
@@ -640,7 +738,7 @@ def update_ability_status(internal_id: str, name: str, old: str, new: str) -> bo
 
 
 def list_abilities(internal_id: str, status: str | None = None) -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         if status is None:
             rows = conn.execute(
                 "SELECT document_json FROM learned_abilities WHERE internal_id=?",
@@ -655,7 +753,7 @@ def list_abilities(internal_id: str, status: str | None = None) -> list[dict]:
 
 
 def get_adaptation_profile(internal_id: str) -> dict:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         row = conn.execute(
             "SELECT document_json FROM adaptation_profiles WHERE internal_id=?",
             (str(internal_id),),
@@ -693,7 +791,7 @@ def add_adaptation_event(internal_id: str, signal: str, document: dict) -> None:
 
 
 def list_adaptation_events(internal_id: str, signal: str | None = None) -> list[dict]:
-    with _LOCK, _managed_connection() as conn:
+    with _LOCK, _managed_read_connection() as conn:
         if signal:
             rows = conn.execute(
                 "SELECT signal,document_json,created_at FROM adaptation_events "
@@ -1024,7 +1122,7 @@ def list_durable_tasks(internal_id: str, status: str | None = None) -> list[dict
 def create_pending_action(internal_id: str, action: dict, ttl_minutes: int = 30) -> str:
     from datetime import timedelta
 
-    token = uuid.uuid4().hex[:8]
+    token = secrets.token_hex(4)
     now = datetime.now(timezone.utc)
     with _LOCK, _managed_connection() as conn:
         conn.execute(
@@ -1061,8 +1159,8 @@ def consume_pending_action(
         ):
             return None
         conn.execute(
-            "UPDATE pending_actions SET status=? WHERE token=?",
-            ("approved" if approve else "rejected", token.lower()),
+            "UPDATE pending_actions SET status=? WHERE token=? AND internal_id=? AND status='pending'",
+            ("approved" if approve else "rejected", token.lower(), str(internal_id)),
         )
         return action
 
@@ -1071,12 +1169,20 @@ def append_action_audit(
     internal_id: str, action: str, status: str, details: dict
 ) -> None:
     with _LOCK, _managed_connection() as conn:
-        retention_days = max(1, int(os.getenv("CURIE_AUDIT_RETENTION_DAYS", "90")))
-        cutoff = datetime.fromtimestamp(
-            datetime.now(timezone.utc).timestamp() - retention_days * 86400,
-            timezone.utc,
-        ).isoformat()
-        conn.execute("DELETE FROM action_audit WHERE created_at < ?", (cutoff,))
+        db_key = str(_PATH.resolve())
+        now_mono = time.monotonic()
+        writes, last_prune = _AUDIT_PRUNE_STATE.get(db_key, (0, 0.0))
+        writes += 1
+        if writes >= 50 or (now_mono - last_prune) >= 600.0 or last_prune == 0.0:
+            retention_days = max(1, int(os.getenv("CURIE_AUDIT_RETENTION_DAYS", "90")))
+            cutoff = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() - retention_days * 86400,
+                timezone.utc,
+            ).isoformat()
+            conn.execute("DELETE FROM action_audit WHERE created_at < ?", (cutoff,))
+            _AUDIT_PRUNE_STATE[db_key] = (0, now_mono)
+        else:
+            _AUDIT_PRUNE_STATE[db_key] = (writes, last_prune)
         previous = conn.execute(
             "SELECT details_json FROM action_audit WHERE internal_id=? ORDER BY id DESC LIMIT 1",
             (str(internal_id),),

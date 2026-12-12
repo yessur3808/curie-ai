@@ -207,6 +207,8 @@ class SmartHomeHub:
         target: str,
         state: str,
         provider: str | None = None,
+        *,
+        _prefetched: tuple[list[Any], list[Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         state = require_power_state(state)
         if _normalize(target) in {
@@ -219,9 +221,12 @@ class SmartHomeHub:
             raise ValueError(
                 "Bulk whole-home power changes are not accepted from a simple command; name one device"
             )
-        canonical, issues = await self.canonical_inventory(
-            owner_id, provider, force=True
-        )
+        if _prefetched is not None:
+            canonical, issues = _prefetched
+        else:
+            canonical, issues = await self.canonical_inventory(
+                owner_id, provider, force=True
+            )
         aliases = _owner_aliases(owner_id)
         resolution = self.resolver.resolve(
             target,
@@ -231,7 +236,13 @@ class SmartHomeHub:
             consequential=True,
         )
         if resolution.status is ResolutionStatus.GROUP:
-            return await self.control_group(owner_id, target, state, provider)
+            return await self.control_group(
+                owner_id,
+                target,
+                state,
+                provider,
+                _prefetched=(canonical, issues),
+            )
         if not resolution.resolved:
             if resolution.status is ResolutionStatus.REJECTED_ALIAS:
                 raise LookupError(
@@ -323,12 +334,17 @@ class SmartHomeHub:
         target: str,
         state: str,
         provider: str | None = None,
+        *,
+        _prefetched: tuple[list[Any], list[Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Resolve and control every device in one bounded semantic category."""
         state = require_power_state(state)
-        canonical, issues = await self.canonical_inventory(
-            owner_id, provider, force=True
-        )
+        if _prefetched is not None:
+            canonical, issues = _prefetched
+        else:
+            canonical, issues = await self.canonical_inventory(
+                owner_id, provider, force=True
+            )
         resolution = self.resolver.resolve(
             target,
             canonical,
@@ -359,11 +375,19 @@ class SmartHomeHub:
             )
         if len(selected) == 1:
             text, data = await self.control(
-                owner_id, selected[0].canonical_id, state, provider
+                owner_id,
+                selected[0].canonical_id,
+                state,
+                provider,
+                _prefetched=(canonical, issues),
             )
         else:
             text, data = await self.control_many(
-                owner_id, [item.canonical_id for item in selected], state, provider
+                owner_id,
+                [item.canonical_id for item in selected],
+                state,
+                provider,
+                _prefetched=(canonical, issues),
             )
         data["group"] = {
             "kind": _group_kind(target) or "capability_group",
@@ -379,6 +403,8 @@ class SmartHomeHub:
         targets: list[str],
         state: str,
         provider: str | None = None,
+        *,
+        _prefetched: tuple[list[Any], list[Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Resolve an entire device set first, then execute it as one plan."""
         state = require_power_state(state)
@@ -391,9 +417,12 @@ class SmartHomeHub:
                 "Bulk whole-home power changes are not accepted; name each device"
             )
 
-        canonical, issues = await self.canonical_inventory(
-            owner_id, provider, force=True
-        )
+        if _prefetched is not None:
+            canonical, issues = _prefetched
+        else:
+            canonical, issues = await self.canonical_inventory(
+                owner_id, provider, force=True
+            )
         aliases = _owner_aliases(owner_id)
         plan: list[tuple[str, DeviceSnapshot, float, str]] = []
         for target in clean_targets:

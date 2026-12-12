@@ -20,6 +20,7 @@ Both tokens are created in the Slack app dashboard at https://api.slack.com/apps
 """
 
 import asyncio
+from collections import OrderedDict
 import datetime
 import logging
 import os
@@ -27,7 +28,7 @@ import threading
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -50,6 +51,24 @@ logger = logging.getLogger(__name__)
 
 # Shared ChatWorkflow instance (set by main.py)
 _workflow: Optional[ChatWorkflow] = None
+_slack_app: Optional[Any] = None
+_handler: Optional[Any] = None
+
+# Bounded deduplication cache to stop @mention events from triggering both
+# the `message` and `app_mention` handlers for the same (channel, ts).
+_SEEN_EVENTS_LOCK = threading.Lock()
+_SEEN_EVENTS: OrderedDict[tuple[str, str], None] = OrderedDict()
+_SEEN_EVENTS_MAX = 512
+_IGNORED_SUBTYPES = frozenset(
+    {
+        "bot_message",
+        "message_changed",
+        "message_deleted",
+        "channel_join",
+        "channel_leave",
+    }
+)
+_SLACK_MAX_CHARS = 4000
 
 # Dedicated asyncio event loop running in a background thread so that async
 # ChatWorkflow calls can be dispatched from Slack Bolt's sync event handlers
@@ -135,9 +154,76 @@ def _download_slack_file(file_info: dict, bot_token: str) -> tuple[str, str, str
         raise
 
 
+def _chunk_text(text: str, limit: int = _SLACK_MAX_CHARS) -> list[str]:
+    if not text:
+        return [""]
+    return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+def _mark_event_seen(channel_id: str, ts: str) -> bool:
+    """Return True if this (channel_id, ts) was already seen."""
+    if not channel_id or not ts:
+        return False
+    key = (str(channel_id), str(ts))
+    with _SEEN_EVENTS_LOCK:
+        if key in _SEEN_EVENTS:
+            _SEEN_EVENTS.move_to_end(key)
+            return True
+        _SEEN_EVENTS[key] = None
+        while len(_SEEN_EVENTS) > _SEEN_EVENTS_MAX:
+            _SEEN_EVENTS.popitem(last=False)
+    return False
+
+
+def _should_ignore_event(event: dict) -> bool:
+    if event.get("bot_id"):
+        return True
+    if event.get("subtype") in _IGNORED_SUBTYPES:
+        return True
+    return False
+
+
+def _send_slack_sync(external_user_id: str, message: str) -> bool:
+    if _slack_app is None:
+        logger.warning("Slack app not initialized; cannot send proactive message")
+        return False
+    try:
+        target = str(external_user_id).strip()
+        if target.startswith(("C", "D", "G")):
+            channel_id = target
+        else:
+            dm_response = _slack_app.client.conversations_open(users=target)
+            channel_id = dm_response["channel"]["id"]
+        for chunk in _chunk_text(message):
+            _slack_app.client.chat_postMessage(channel=channel_id, text=chunk)
+        return True
+    except Exception as exc:
+        logger.error(
+            "Failed to send Slack proactive message to %s: %s", external_user_id, exc
+        )
+        return False
+
+
+async def send_message(external_user_id: str, message: str) -> bool:
+    """Send a proactive DM or channel message via Slack."""
+    return await asyncio.to_thread(_send_slack_sync, external_user_id, message)
+
+
+def stop_slack_bot() -> None:
+    """Close the active Socket Mode handler if running."""
+    global _handler
+    handler = _handler
+    _handler = None
+    if handler is not None:
+        try:
+            handler.close()
+        except Exception as exc:
+            logger.debug("Error stopping Slack Socket Mode handler: %s", exc)
+
+
 def start_slack_bot(workflow: ChatWorkflow) -> None:
     """Start the Slack bot using Socket Mode with the shared ChatWorkflow."""
-    global _workflow
+    global _workflow, _slack_app, _handler
     _workflow = workflow
 
     if not SLACK_BOLT_AVAILABLE:
@@ -157,6 +243,7 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
         )
 
     slack_app = SlackApp(token=bot_token)
+    _slack_app = slack_app
 
     # ── Message handler ──────────────────────────────────────────────────────
 
@@ -169,8 +256,8 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
             say("❌ System not initialized.")
             return
 
-        # Ignore messages from bots (including self) to prevent loops
-        if event.get("bot_id"):
+        # Ignore messages from bots (including self) and edit/delete subtypes
+        if _should_ignore_event(event):
             return
 
         slack_user_id = event.get("user", "unknown")
@@ -180,6 +267,8 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
         files = event.get("files") or []
 
         if not text and not files:
+            return
+        if _mark_event_seen(channel_id, ts):
             return
 
         internal_id = _get_internal_id(slack_user_id)
@@ -216,7 +305,7 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
             "external_chat_id": channel_id,
             "message_id": ts or str(uuid.uuid4()),
             "text": text,
-            "timestamp": datetime.datetime.utcnow(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc),
             "internal_id": internal_id,
         }
 
@@ -244,7 +333,8 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
                         Path(voice_path).unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Slack voice reply failed; sending text: %s", exc)
-        say(response_text)
+        for chunk in _chunk_text(response_text):
+            say(chunk)
 
     # ── App mention handler (@Curie …) ───────────────────────────────────────
 
@@ -256,4 +346,5 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
 
     print("🤖 Slack bot is running (Socket Mode)…")
     handler = SocketModeHandler(slack_app, app_token)
+    _handler = handler
     handler.start()

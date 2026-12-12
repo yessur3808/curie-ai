@@ -32,7 +32,6 @@ from __future__ import annotations
 from utils.instance_paths import assistant_state_dir
 
 import json
-import os
 import platform
 import re
 import shutil
@@ -44,8 +43,8 @@ from typing import Optional
 try:
     from rich.console import Console
     from rich.table import Table
-    from rich.panel import Panel
     from rich import box
+
     _RICH = True
     _console = Console()
 except ImportError:
@@ -61,6 +60,7 @@ _OS = platform.system()  # "Linux", "Darwin", "Windows"
 
 
 # ─── Device record ────────────────────────────────────────────────────────────
+
 
 def _device(
     category: str,
@@ -84,26 +84,34 @@ def _device(
 
 # ─── Serial / COM ports ───────────────────────────────────────────────────────
 
+
 def _scan_serial() -> list[dict]:
     """Enumerate serial/COM ports using pyserial (cross-platform)."""
     devices: list[dict] = []
     try:
         from serial.tools import list_ports  # type: ignore
+
         for port in list_ports.comports():
             # Skip placeholder entries that have no real hardware
             if port.description in ("n/a", "Unknown") and port.vid is None:
                 continue
             vendor = f"{port.manufacturer or ''}"
-            vid_pid = f"VID:PID {port.vid:04X}:{port.pid:04X}" if port.vid and port.pid else ""
-            devices.append(_device(
-                category="Serial / COM",
-                name=port.description or port.device,
-                path=port.device,
-                vendor=vendor,
-                product=port.product or "",
-                description=vid_pid,
-                extra=port.hwid or "",
-            ))
+            vid_pid = (
+                f"VID:PID {port.vid:04X}:{port.pid:04X}"
+                if port.vid and port.pid
+                else ""
+            )
+            devices.append(
+                _device(
+                    category="Serial / COM",
+                    name=port.description or port.device,
+                    path=port.device,
+                    vendor=vendor,
+                    product=port.product or "",
+                    description=vid_pid,
+                    extra=port.hwid or "",
+                )
+            )
     except ImportError:
         pass
     except Exception:
@@ -113,15 +121,14 @@ def _scan_serial() -> list[dict]:
 
 # ─── USB devices ─────────────────────────────────────────────────────────────
 
+
 def _scan_usb_lsusb() -> list[dict]:
     """Parse `lsusb` output (Linux/macOS with lsusb installed)."""
     devices: list[dict] = []
     if not shutil.which("lsusb"):
         return devices
     try:
-        result = subprocess.run(
-            ["lsusb"], capture_output=True, text=True, timeout=6
-        )
+        result = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=6)
         if result.returncode != 0:
             return devices
         # Each line: Bus 001 Device 003: ID 1234:5678 Manufacturer Device Name
@@ -132,14 +139,16 @@ def _scan_usb_lsusb() -> list[dict]:
             m = pattern.match(line.strip())
             if m:
                 bus, dev, vid, pid, desc = m.groups()
-                devices.append(_device(
-                    category="USB",
-                    name=desc.strip() or f"USB {vid}:{pid}",
-                    path=f"/dev/bus/usb/{bus.zfill(3)}/{dev.zfill(3)}",
-                    vendor=vid,
-                    product=pid,
-                    description=f"Bus {bus} Dev {dev}",
-                ))
+                devices.append(
+                    _device(
+                        category="USB",
+                        name=desc.strip() or f"USB {vid}:{pid}",
+                        path=f"/dev/bus/usb/{bus.zfill(3)}/{dev.zfill(3)}",
+                        vendor=vid,
+                        product=pid,
+                        description=f"Bus {bus} Dev {dev}",
+                    )
+                )
     except Exception:
         pass
     return devices
@@ -169,14 +178,16 @@ def _scan_usb_sysfs() -> list[dict]:
         prod_name = _read(entry / "product")
         if not vendor:
             continue
-        devices.append(_device(
-            category="USB",
-            name=prod_name or f"USB {vendor}:{product}",
-            path=str(entry),
-            vendor=vendor,
-            product=product,
-            description=manufacturer,
-        ))
+        devices.append(
+            _device(
+                category="USB",
+                name=prod_name or f"USB {vendor}:{product}",
+                path=str(entry),
+                vendor=vendor,
+                product=product,
+                description=manufacturer,
+            )
+        )
     return devices
 
 
@@ -188,20 +199,24 @@ def _scan_usb_macos() -> list[dict]:
     try:
         result = subprocess.run(
             ["system_profiler", "SPUSBDataType", "-json"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
         if result.returncode != 0:
             return devices
         data = json.loads(result.stdout)
         for section in data.get("SPUSBDataType", []):
             for item in section.get("_items", []):
-                devices.append(_device(
-                    category="USB",
-                    name=item.get("_name", "Unknown USB"),
-                    vendor=item.get("vendor_id", ""),
-                    product=item.get("product_id", ""),
-                    description=item.get("manufacturer", ""),
-                ))
+                devices.append(
+                    _device(
+                        category="USB",
+                        name=item.get("_name", "Unknown USB"),
+                        vendor=item.get("vendor_id", ""),
+                        product=item.get("product_id", ""),
+                        description=item.get("manufacturer", ""),
+                    )
+                )
     except Exception:
         pass
     return devices
@@ -224,6 +239,7 @@ def _scan_usb() -> list[dict]:
 
 # ─── Audio devices ────────────────────────────────────────────────────────────
 
+
 def _scan_audio_linux() -> list[dict]:
     """Read /proc/asound/cards and arecord -l on Linux."""
     devices: list[dict] = []
@@ -234,12 +250,14 @@ def _scan_audio_linux() -> list[dict]:
             m = re.match(r"\s*(\d+)\s+\[(.+)\]:\s+(.+)", line)
             if m:
                 idx, short, full = m.groups()
-                devices.append(_device(
-                    category="Audio",
-                    name=full.strip(),
-                    path=f"/dev/snd/controlC{idx}",
-                    description=f"Card {idx} ({short.strip()})",
-                ))
+                devices.append(
+                    _device(
+                        category="Audio",
+                        name=full.strip(),
+                        path=f"/dev/snd/controlC{idx}",
+                        description=f"Card {idx} ({short.strip()})",
+                    )
+                )
     return devices
 
 
@@ -251,18 +269,22 @@ def _scan_audio_macos() -> list[dict]:
     try:
         result = subprocess.run(
             ["system_profiler", "SPAudioDataType", "-json"],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True,
+            text=True,
+            timeout=8,
         )
         if result.returncode != 0:
             return devices
         data = json.loads(result.stdout)
         for section in data.get("SPAudioDataType", []):
             for item in section.get("_items", []):
-                devices.append(_device(
-                    category="Audio",
-                    name=item.get("_name", "Audio Device"),
-                    description=item.get("coreaudio_device_transport", ""),
-                ))
+                devices.append(
+                    _device(
+                        category="Audio",
+                        name=item.get("_name", "Audio Device"),
+                        description=item.get("coreaudio_device_transport", ""),
+                    )
+                )
     except Exception:
         pass
     return devices
@@ -278,6 +300,7 @@ def _scan_audio() -> list[dict]:
 
 # ─── Cameras / Video ─────────────────────────────────────────────────────────
 
+
 def _scan_cameras_linux() -> list[dict]:
     """List /dev/video* devices on Linux."""
     devices: list[dict] = []
@@ -288,7 +311,9 @@ def _scan_cameras_linux() -> list[dict]:
         try:
             result = subprocess.run(
                 ["udevadm", "info", "--query=property", f"--name={v}"],
-                capture_output=True, text=True, timeout=3,
+                capture_output=True,
+                text=True,
+                timeout=3,
             )
             for prop_line in result.stdout.splitlines():
                 if prop_line.startswith("ID_V4L_PRODUCT="):
@@ -296,11 +321,13 @@ def _scan_cameras_linux() -> list[dict]:
                     break
         except Exception:
             pass
-        devices.append(_device(
-            category="Camera / Video",
-            name=label,
-            path=str(v),
-        ))
+        devices.append(
+            _device(
+                category="Camera / Video",
+                name=label,
+                path=str(v),
+            )
+        )
     return devices
 
 
@@ -311,18 +338,22 @@ def _scan_cameras_macos() -> list[dict]:
     try:
         result = subprocess.run(
             ["system_profiler", "SPCameraDataType", "-json"],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True,
+            text=True,
+            timeout=8,
         )
         if result.returncode != 0:
             return devices
         data = json.loads(result.stdout)
         for section in data.get("SPCameraDataType", []):
             for item in section.get("_items", []):
-                devices.append(_device(
-                    category="Camera / Video",
-                    name=item.get("_name", "Camera"),
-                    description=item.get("spcamera_unique-id", ""),
-                ))
+                devices.append(
+                    _device(
+                        category="Camera / Video",
+                        name=item.get("_name", "Camera"),
+                        description=item.get("spcamera_unique-id", ""),
+                    )
+                )
     except Exception:
         pass
     return devices
@@ -338,6 +369,7 @@ def _scan_cameras() -> list[dict]:
 
 # ─── Bluetooth ────────────────────────────────────────────────────────────────
 
+
 def _scan_bluetooth_linux() -> list[dict]:
     devices: list[dict] = []
     if not shutil.which("bluetoothctl"):
@@ -345,19 +377,25 @@ def _scan_bluetooth_linux() -> list[dict]:
     try:
         result = subprocess.run(
             ["bluetoothctl", "devices"],
-            capture_output=True, text=True, timeout=4,
+            capture_output=True,
+            text=True,
+            timeout=4,
         )
         for line in result.stdout.splitlines():
             # "Device AA:BB:CC:DD:EE:FF My Device"
-            m = re.match(r"Device\s+([0-9A-F:]{17})\s+(.*)", line.strip(), re.IGNORECASE)
+            m = re.match(
+                r"Device\s+([0-9A-F:]{17})\s+(.*)", line.strip(), re.IGNORECASE
+            )
             if m:
                 addr, name = m.groups()
-                devices.append(_device(
-                    category="Bluetooth",
-                    name=name.strip() or addr,
-                    path=addr,
-                    description="paired/known device",
-                ))
+                devices.append(
+                    _device(
+                        category="Bluetooth",
+                        name=name.strip() or addr,
+                        path=addr,
+                        description="paired/known device",
+                    )
+                )
     except Exception:
         pass
     return devices
@@ -370,7 +408,9 @@ def _scan_bluetooth_macos() -> list[dict]:
     try:
         result = subprocess.run(
             ["system_profiler", "SPBluetoothDataType", "-json"],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True,
+            text=True,
+            timeout=8,
         )
         if result.returncode != 0:
             return devices
@@ -379,12 +419,14 @@ def _scan_bluetooth_macos() -> list[dict]:
             for cat in ["device_connected", "device_not_connected"]:
                 for item in section.get(cat, []):
                     for dev_name, dev_info in item.items():
-                        devices.append(_device(
-                            category="Bluetooth",
-                            name=dev_name,
-                            description=dev_info.get("device_minorType", ""),
-                            extra=dev_info.get("device_address", ""),
-                        ))
+                        devices.append(
+                            _device(
+                                category="Bluetooth",
+                                name=dev_name,
+                                description=dev_info.get("device_minorType", ""),
+                                extra=dev_info.get("device_address", ""),
+                            )
+                        )
     except Exception:
         pass
     return devices
@@ -400,16 +442,21 @@ def _scan_bluetooth() -> list[dict]:
 
 # ─── Input devices ────────────────────────────────────────────────────────────
 
+
 def _scan_input_linux() -> list[dict]:
     """List /dev/input/event* devices on Linux with udevadm labels."""
     devices: list[dict] = []
-    for ev in sorted(Path("/dev/input").glob("event*")) if Path("/dev/input").exists() else []:
+    for ev in (
+        sorted(Path("/dev/input").glob("event*")) if Path("/dev/input").exists() else []
+    ):
         label = ev.name
         dev_type = ""
         try:
             result = subprocess.run(
                 ["udevadm", "info", "--query=property", f"--name={ev}"],
-                capture_output=True, text=True, timeout=3,
+                capture_output=True,
+                text=True,
+                timeout=3,
             )
             for prop_line in result.stdout.splitlines():
                 if prop_line.startswith("NAME="):
@@ -419,12 +466,14 @@ def _scan_input_linux() -> list[dict]:
                     dev_type = kind
         except Exception:
             pass
-        devices.append(_device(
-            category="Input",
-            name=label,
-            path=str(ev),
-            description=dev_type,
-        ))
+        devices.append(
+            _device(
+                category="Input",
+                name=label,
+                path=str(ev),
+                description=dev_type,
+            )
+        )
     return devices
 
 
@@ -436,24 +485,30 @@ def _scan_input() -> list[dict]:
 
 # ─── Network interfaces ───────────────────────────────────────────────────────
 
+
 def _scan_network() -> list[dict]:
     """List network interfaces using psutil (cross-platform)."""
     devices: list[dict] = []
     try:
         import psutil  # type: ignore
+
         stats = psutil.net_if_stats()
         addrs = psutil.net_if_addrs()
         for iface, stat in stats.items():
             if iface == "lo":
                 continue  # skip loopback
             addr_list = addrs.get(iface, [])
-            ipv4 = next((a.address for a in addr_list if a.family.name == "AF_INET"), "")
-            devices.append(_device(
-                category="Network",
-                name=iface,
-                description=f"{'up' if stat.isup else 'down'}  speed:{stat.speed}Mbps  mtu:{stat.mtu}",
-                extra=ipv4,
-            ))
+            ipv4 = next(
+                (a.address for a in addr_list if a.family.name == "AF_INET"), ""
+            )
+            devices.append(
+                _device(
+                    category="Network",
+                    name=iface,
+                    description=f"{'up' if stat.isup else 'down'}  speed:{stat.speed}Mbps  mtu:{stat.mtu}",
+                    extra=ipv4,
+                )
+            )
     except ImportError:
         pass
     except Exception:
@@ -462,6 +517,7 @@ def _scan_network() -> list[dict]:
 
 
 # ─── Main scan ────────────────────────────────────────────────────────────────
+
 
 def _run_all_scans() -> list[dict]:
     """
@@ -499,6 +555,7 @@ def _load_cache() -> Optional[dict]:
 
 
 # ─── Rendering ────────────────────────────────────────────────────────────────
+
 
 def _render_devices(devices: list[dict], scanned_at: str = "") -> None:
     """Print devices grouped by category using Rich table or plain text."""
@@ -548,7 +605,11 @@ def _render_devices(devices: list[dict], scanned_at: str = "") -> None:
                 table.add_row(
                     d["name"] or "—",
                     d["path"] or "—",
-                    f"{d['vendor']}:{d['product']}" if d["vendor"] and d["product"] else (d["vendor"] or "—"),
+                    (
+                        f"{d['vendor']}:{d['product']}"
+                        if d["vendor"] and d["product"]
+                        else (d["vendor"] or "—")
+                    ),
                     d["description"] or d["extra"] or "—",
                 )
             _console.print(table)
@@ -566,6 +627,7 @@ def _render_devices(devices: list[dict], scanned_at: str = "") -> None:
 
 # ─── Public commands ──────────────────────────────────────────────────────────
 
+
 def cmd_hardware_discover(save: bool = True) -> int:
     """
     Scan the host for connected hardware peripherals.
@@ -574,7 +636,7 @@ def cmd_hardware_discover(save: bool = True) -> int:
     table of every device found.  Results are cached to
     ~/.curie/peripherals.json for use by ``curie peripheral list``.
     """
-    from cli.ui import spinner, success, info  # noqa: PLC0415
+    from cli.ui import spinner  # noqa: PLC0415
 
     if _RICH:
         _console.print(
@@ -584,13 +646,16 @@ def cmd_hardware_discover(save: bool = True) -> int:
 
     devices: list[dict] = []
 
-    with spinner("Scanning USB, serial, audio, cameras, Bluetooth, input…",
-                 done_label=None):
+    with spinner(
+        "Scanning USB, serial, audio, cameras, Bluetooth, input…", done_label=None
+    ):
         devices = _run_all_scans()
 
     total = len(devices)
     if _RICH:
-        _console.print(f"[green]✅ Found [bold]{total}[/bold] device{'s' if total != 1 else ''}[/green]\n")
+        _console.print(
+            f"[green]✅ Found [bold]{total}[/bold] device{'s' if total != 1 else ''}[/green]\n"
+        )
     else:
         print(f"Found {total} devices.")
 

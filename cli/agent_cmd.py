@@ -14,18 +14,19 @@ Features
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
-import json
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
     from rich.console import Console
     from rich.markdown import Markdown
     from rich.panel import Panel
-    from rich.rule import Rule
     from rich import box
+
     RICH_AVAILABLE = True
     console = Console()
 except ImportError:
@@ -60,21 +61,67 @@ def _print_user_line(message: str) -> None:
         print(f"[{ts}] You: {message}")
 
 
+def _api_headers() -> dict[str, str]:
+    token = os.getenv("CURIE_API_AUTH_TOKEN", "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _probe_api_health(base_url: str = "http://127.0.0.1:8000") -> bool:
+    """Return True if the Curie HTTP API /health endpoint responds 2xx."""
+    try:
+        import requests
+
+        resp = requests.get(
+            f"{base_url.rstrip('/')}/health",
+            headers=_api_headers(),
+            timeout=2,
+        )
+        return 200 <= resp.status_code < 300
+    except Exception:
+        return False
+
+
 def _via_api(message: str, base_url: str = "http://127.0.0.1:8000") -> str | None:
     """Try to send a message through the running HTTP API. Returns None on error."""
     try:
         import requests
+
         resp = requests.post(
-            f"{base_url}/chat",
+            f"{base_url.rstrip('/')}/chat",
             json={"message": message, "user_id": "cli_user"},
+            headers=_api_headers(),
             timeout=60,
         )
         if resp.status_code == 200:
             data = resp.json()
-            return data.get("response") or data.get("message") or str(data)
+            return (
+                data.get("text")
+                or data.get("response")
+                or data.get("message")
+                or str(data)
+            )
     except Exception:
         pass
     return None
+
+
+def _build_cli_input(message: str) -> dict:
+    internal_id = os.getenv("MASTER_USER_ID", "").strip() or "cli_user"
+    return {
+        "platform": "api",
+        "external_user_id": "cli_user",
+        "external_chat_id": "cli_session",
+        "message_id": str(uuid.uuid4()),
+        "text": message,
+        "timestamp": datetime.now(timezone.utc),
+        "internal_id": internal_id,
+    }
+
+
+def _extract_workflow_text(result: object) -> str:
+    if isinstance(result, dict):
+        return str(result.get("text") or result.get("response") or "")
+    return result if isinstance(result, str) else str(result)
 
 
 def _via_workflow(message: str) -> str:
@@ -84,12 +131,14 @@ def _via_workflow(message: str) -> str:
     """
     try:
         repo_root = Path(__file__).resolve().parent.parent
-        sys.path.insert(0, str(repo_root))
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
 
         env_file = repo_root / ".env"
         if env_file.exists():
             try:
                 from dotenv import load_dotenv
+
                 load_dotenv(env_file)
             except ImportError:
                 pass
@@ -99,17 +148,8 @@ def _via_workflow(message: str) -> str:
 
         persona = load_persona()
         workflow = ChatWorkflow(persona=persona, max_history=5, enable_small_talk=False)
-        import asyncio
-        loop = asyncio.new_event_loop()
-        result = loop.run_until_complete(
-            workflow.process_message(
-                user_message=message,
-                platform="cli",
-                external_user_id="cli_user",
-            )
-        )
-        loop.close()
-        return result if isinstance(result, str) else str(result)
+        result = asyncio.run(workflow.process_message(_build_cli_input(message)))
+        return _extract_workflow_text(result)
     except Exception as e:
         return f"[error invoking workflow: {e}]"
 
@@ -137,17 +177,10 @@ def _fetch_with_spinner(
         else:
             if workflow is not None:
                 try:
-                    import asyncio
-                    loop = asyncio.new_event_loop()
-                    result = loop.run_until_complete(
-                        workflow.process_message(  # type: ignore[union-attr]
-                            user_message=message,
-                            platform="cli",
-                            external_user_id="cli_user",
-                        )
+                    result = asyncio.run(
+                        workflow.process_message(_build_cli_input(message))  # type: ignore[union-attr]
                     )
-                    loop.close()
-                    response = result if isinstance(result, str) else str(result)
+                    response = _extract_workflow_text(result)
                 except Exception as e:
                     response = f"[error: {e}]"
             else:
@@ -156,20 +189,25 @@ def _fetch_with_spinner(
     return response
 
 
-def run_single_message(message: str, use_api: bool = True, api_url: str = "http://127.0.0.1:8000") -> None:
+def run_single_message(
+    message: str, use_api: bool = True, api_url: str = "http://127.0.0.1:8000"
+) -> None:
     """Send a single message to Curie and print the response."""
     _print_user_line(message)
+    api_available = use_api and _probe_api_health(api_url)
     response = _fetch_with_spinner(
         message,
         use_api=use_api,
         api_url=api_url,
-        api_available=use_api,
+        api_available=api_available,
         workflow=None,
     )
     _print_response(response)
 
 
-def run_interactive_chat(use_api: bool = True, api_url: str = "http://127.0.0.1:8000") -> None:
+def run_interactive_chat(
+    use_api: bool = True, api_url: str = "http://127.0.0.1:8000"
+) -> None:
     """Start an interactive REPL-style chat session with Curie."""
     if RICH_AVAILABLE and console:
         console.print(
@@ -185,13 +223,15 @@ def run_interactive_chat(use_api: bool = True, api_url: str = "http://127.0.0.1:
     else:
         print("Curie AI – Interactive Chat (type 'exit' to quit)\n")
 
-    # Check if the API daemon is reachable
-    _api_available = use_api and (_via_api("ping", api_url) is not None)
+    # Check if the API daemon is reachable via GET /health (without generating a chat turn)
+    _api_available = use_api and _probe_api_health(api_url)
 
     workflow = None
     if not _api_available:
         if RICH_AVAILABLE and console:
-            console.print("[yellow]⚠️  Daemon not reachable – running in-process.[/yellow]\n")
+            console.print(
+                "[yellow]⚠️  Daemon not reachable – running in-process.[/yellow]\n"
+            )
         try:
             repo_root = Path(__file__).resolve().parent.parent
             sys.path.insert(0, str(repo_root))
@@ -199,13 +239,17 @@ def run_interactive_chat(use_api: bool = True, api_url: str = "http://127.0.0.1:
             if env_file.exists():
                 try:
                     from dotenv import load_dotenv
+
                     load_dotenv(env_file)
                 except ImportError:
                     pass
             from utils.persona import load_persona
             from agent.chat_workflow import ChatWorkflow
+
             persona = load_persona()
-            workflow = ChatWorkflow(persona=persona, max_history=5, enable_small_talk=False)
+            workflow = ChatWorkflow(
+                persona=persona, max_history=5, enable_small_talk=False
+            )
         except Exception as e:
             print(f"Failed to initialize workflow: {e}")
             return

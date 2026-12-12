@@ -47,6 +47,7 @@ seconds (default: 30, configurable via ``CRON_CHECK_INTERVAL`` env var) and:
 from __future__ import annotations
 
 import logging
+import inspect
 import os
 import re
 import threading
@@ -59,10 +60,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _parse_check_interval() -> int:
+    try:
+        return max(5, int(os.getenv("CRON_CHECK_INTERVAL", "30")))
+    except (TypeError, ValueError):
+        return 30
+
+
 # How often the runner wakes to check for due jobs (seconds).
 # Minimum effective resolution is one minute because cron expressions are
 # minute-granular, so checking every 30s is safe and responsive.
-_CHECK_INTERVAL = int(os.getenv("CRON_CHECK_INTERVAL", "30"))
+_CHECK_INTERVAL = _parse_check_interval()
 
 # ─── Named macro expansions ──────────────────────────────────────────────────
 
@@ -106,8 +115,8 @@ def _expand_macro(schedule: str) -> str:
                 raise ValueError(f"Interval hours must be 1-23, got {n}")
             return f"0 */{n} * * *"
         if unit == "d":
-            if n < 1:
-                raise ValueError(f"Interval days must be >= 1, got {n}")
+            if n < 1 or n > 31:
+                raise ValueError(f"Interval days must be 1-31, got {n}")
             return f"0 0 */{n} * *"
     # Must be a raw 5-field expression
     parts = schedule.strip().split()
@@ -132,6 +141,8 @@ def _parse_field(field: str, min_val: int, max_val: int) -> set[int]:
         if "/" in part:
             range_part, step_str = part.split("/", 1)
             step = int(step_str)
+            if step <= 0:
+                raise ValueError(f"Cron step must be positive, got {step}")
             if range_part == "*":
                 start, end = min_val, max_val
             elif "-" in range_part:
@@ -174,7 +185,8 @@ def cron_matches(schedule: str, dt: datetime) -> bool:
     hours = _parse_field(hour_f, 0, 23)
     doms = _parse_field(dom_f, 1, 31)
     months = _parse_field(month_f, 1, 12)
-    dows = _parse_field(dow_f, 0, 6)  # 0=Sunday
+    # Standard crontab allows both 0 and 7 for Sunday.
+    dows = {0 if v == 7 else v for v in _parse_field(dow_f, 0, 7)}
 
     # isoweekday: Mon=1…Sun=7; cron: Sun=0…Sat=6
     iso_dow = dt.isoweekday() % 7  # Mon=1→1, Sun=7→0
@@ -287,7 +299,11 @@ async def _run_job(
             try:
                 send = getattr(connector, "send_message", None)
                 if send:
-                    await send(master_external_id, f"⏰ Cron job {job_id}:\n{response}")
+                    sent = send(
+                        master_external_id, f"⏰ Cron job {job_id}:\n{response}"
+                    )
+                    if inspect.isawaitable(sent):
+                        await sent
                     delivered = True
             except Exception as e:
                 logger.warning("Cron: could not deliver via %s: %s", master_platform, e)
@@ -431,13 +447,12 @@ class CronRunner:
                 if use_native():
                     due = next_due("cron")
                     if due is not None:
-                        delay = min(
-                            delay,
-                            max(
-                                0.25,
-                                (due - datetime.now(timezone.utc)).total_seconds(),
-                            ),
-                        )
+                        remaining = (due - datetime.now(timezone.utc)).total_seconds()
+                        if remaining <= 0:
+                            # Overdue job was not cleared in this tick; back off instead of 4 Hz spin.
+                            delay = min(delay, max(5.0, float(_CHECK_INTERVAL)))
+                        else:
+                            delay = min(delay, max(1.0, remaining))
             except Exception:
                 pass
             if self._stop_event.wait(delay):
@@ -466,24 +481,32 @@ class CronRunner:
                 schedule = str(job.get("schedule") or "")
                 if schedule.casefold() == "@reboot":
                     continue
-                due = (
-                    now.replace(second=0, microsecond=0)
-                    if _is_due(job, now)
-                    else next_scheduled_at(schedule, now)
-                )
-                upsert_scheduled(
-                    {
-                        "id": f"cron:{job_id}",
-                        "owner_id": master_id or "system",
-                        "kind": "cron",
-                        "schedule_type": "cron",
-                        "schedule": schedule,
-                        "due_at_ms": int(due.timestamp() * 1000),
-                        "payload": {"job_id": job_id},
-                        "enabled": bool(job.get("enabled", True)),
-                        "max_attempts": int(job.get("max_attempts", 3)),
-                    }
-                )
+                try:
+                    due = (
+                        now.replace(second=0, microsecond=0)
+                        if _is_due(job, now)
+                        else next_scheduled_at(schedule, now)
+                    )
+                    upsert_scheduled(
+                        {
+                            "id": f"cron:{job_id}",
+                            "owner_id": master_id or "system",
+                            "kind": "cron",
+                            "schedule_type": "cron",
+                            "schedule": schedule,
+                            "due_at_ms": int(due.timestamp() * 1000),
+                            "payload": {"job_id": job_id},
+                            "enabled": bool(job.get("enabled", True)),
+                            "max_attempts": int(job.get("max_attempts", 3)),
+                        }
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "CronRunner: skipping job %r with invalid schedule %r: %s",
+                        job_id,
+                        schedule,
+                        exc,
+                    )
             claimed = claim_scheduled(
                 worker_id=self._worker_id,
                 kind="cron",
@@ -537,7 +560,16 @@ class CronRunner:
 
         fired_any = False
         for job in jobs:
-            if _is_due(job, now):
+            try:
+                due_now = _is_due(job, now)
+            except ValueError as exc:
+                logger.warning(
+                    "CronRunner: skipping job %r with invalid schedule: %s",
+                    job.get("id"),
+                    exc,
+                )
+                continue
+            if due_now:
                 try:
                     asyncio.run(
                         _run_job(
@@ -553,6 +585,9 @@ class CronRunner:
                     fired_any = True
                     logger.info("CronRunner: job %r fired successfully", job.get("id"))
                 except Exception as e:
+                    job["last_run"] = now.isoformat()
+                    job["last_error"] = str(e)[:200]
+                    fired_any = True
                     logger.error(
                         "CronRunner: error running job %r: %s",
                         job.get("id"),

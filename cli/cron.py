@@ -26,16 +26,15 @@ from utils.instance_paths import assistant_state_dir
 
 import json
 import re
-import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 try:
     from rich.console import Console
     from rich.table import Table
     from rich import box
+
     _RICH = True
     _console = Console()
 except ImportError:
@@ -81,7 +80,11 @@ def get_jobs() -> list[dict]:
 def add_job(schedule: str, prompt: str, job_id: Optional[str] = None) -> dict:
     """Add a new cron job and return its record."""
     jobs = _load()
-    slug = job_id or re.sub(r"[^a-z0-9]+", "-", prompt.lower())[:32].strip("-") or str(uuid.uuid4())[:8]
+    slug = (
+        job_id
+        or re.sub(r"[^a-z0-9]+", "-", prompt.lower())[:32].strip("-")
+        or str(uuid.uuid4())[:8]
+    )
     # Ensure uniqueness
     existing_ids = {j["id"] for j in jobs}
     base_slug = slug
@@ -134,7 +137,9 @@ def cmd_cron_list() -> int:
 
     if not jobs:
         _p("[yellow]No cron jobs configured.[/yellow]")
-        _p("  Add one with: [bold]curie cron add '*/5 * * * *' --prompt 'Check system health'[/bold]")
+        _p(
+            "  Add one with: [bold]curie cron add '*/5 * * * *' --prompt 'Check system health'[/bold]"
+        )
         return 0
 
     if _RICH:
@@ -151,9 +156,13 @@ def cmd_cron_list() -> int:
         table.add_column("Last Run", min_width=20)
 
         for job in jobs:
-            enabled_cell = "[green]yes[/green]" if job.get("enabled") else "[red]no[/red]"
+            enabled_cell = (
+                "[green]yes[/green]" if job.get("enabled") else "[red]no[/red]"
+            )
             last_run = job.get("last_run") or "never"
-            prompt_preview = (job["prompt"][:55] + "…") if len(job["prompt"]) > 56 else job["prompt"]
+            prompt_preview = (
+                (job["prompt"][:55] + "…") if len(job["prompt"]) > 56 else job["prompt"]
+            )
             table.add_row(
                 job["id"],
                 job["schedule"],
@@ -166,8 +175,12 @@ def cmd_cron_list() -> int:
         print(f"{'ID':<22} {'Schedule':<18} {'Enabled':<8} {'Prompt'}")
         print("-" * 80)
         for job in jobs:
-            prompt_preview = (job["prompt"][:40] + "…") if len(job["prompt"]) > 41 else job["prompt"]
-            print(f"{job['id']:<22} {job['schedule']:<18} {'yes' if job.get('enabled') else 'no':<8} {prompt_preview}")
+            prompt_preview = (
+                (job["prompt"][:40] + "…") if len(job["prompt"]) > 41 else job["prompt"]
+            )
+            print(
+                f"{job['id']:<22} {job['schedule']:<18} {'yes' if job.get('enabled') else 'no':<8} {prompt_preview}"
+            )
 
     return 0
 

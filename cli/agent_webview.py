@@ -25,24 +25,15 @@ No external Python dependencies beyond the standard library.
 
 from __future__ import annotations
 
-from utils.instance_paths import assistant_state_dir
-
 import json
-import os
 import socket
-import sys
 import threading
 import time
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
-from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# tasks.json location (mirrors cli/tasks.py)
-# ---------------------------------------------------------------------------
-_CURIE_DIR = assistant_state_dir()
-_TASKS_FILE = _CURIE_DIR / "tasks.json"
+from cli.tasks import TASKS_FILE as _TASKS_FILE
 
 _SHUTDOWN_EVENT = threading.Event()
 
@@ -647,30 +638,39 @@ function renderTasks(data, showAll){
   }
   empty.style.display='none';
 
+  function escHtml(val){
+    return String(val??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  }
+
   const html=tasks.map(task=>{
-    const st=task.status||'running';
+    const rawSt=String(task.status||'running');
+    const st=['running','done','error'].includes(rawSt)?rawSt:'running';
     const subs=Object.values(task.sub_agents||{});
-    const age=fmt_age(task.started_at);
-    const desc=(task.description||'').substring(0,80);
+    const age=escHtml(fmt_age(task.started_at));
+    const desc=escHtml((task.description||'').substring(0,80));
 
     const subCards=subs.map(ag=>{
       const svgStatus=ag.status==='done'?(ag.result_summary==='skipped'?'done-skipped':'done-handled'):ag.status;
-      const tooltip=ag.description||ag.result_summary||ag.role||'';
-      const dur=fmt_dur(ag.started_at,ag.finished_at);
-      return `<div class="${subCardClass(ag)}" title="">
+      const tooltip=escHtml(ag.description||ag.result_summary||ag.role||'');
+      const dur=escHtml(fmt_dur(ag.started_at,ag.finished_at));
+      const roleLabel=escHtml(ROLE_LABELS[ag.role]||ag.role||'?');
+      const badgeLabel=escHtml(subBadgeLabel(ag));
+      return `<div class="${escHtml(subCardClass(ag))}" title="">
         ${buildSubSVG(ag.role||'',svgStatus)}
-        <div class="role-label">${ROLE_LABELS[ag.role]||ag.role||'?'}</div>
-        <div class="status-badge">${subBadgeLabel(ag)}</div>
+        <div class="role-label">${roleLabel}</div>
+        <div class="status-badge">${badgeLabel}</div>
         <div class="dur">${dur}</div>
         <div class="tooltip">${tooltip}</div>
       </div>`;
     }).join('');
 
+    const taskId=escHtml((task.id||'?').substring(0,8));
+    const channel=escHtml(task.channel||'?');
     return `<div class="task-card ${st}">
       <div class="task-header">
         <div class="task-status-dot"></div>
         <div class="task-desc" title="${desc}">${desc||'(no description)'}</div>
-        <div class="task-meta">#${(task.id||'?').substring(0,8)} &middot; ${task.channel||'?'} &middot; ${age}</div>
+        <div class="task-meta">#${taskId} &middot; ${channel} &middot; ${age}</div>
       </div>
       <div class="agents-row">
         <div class="curie-avatar-wrap">
@@ -750,9 +750,7 @@ class _Handler(BaseHTTPRequestHandler):
                 while not _SHUTDOWN_EVENT.is_set():
                     data = _load_tasks()
                     payload = json.dumps(data)
-                    self.wfile.write(
-                        f"data: {payload}\n\n".encode()
-                    )
+                    self.wfile.write(f"data: {payload}\n\n".encode())
                     self.wfile.flush()
                     _SHUTDOWN_EVENT.wait(timeout=1.0)
             except (BrokenPipeError, ConnectionResetError):
@@ -820,7 +818,7 @@ def show_web(show_finished: bool = False) -> None:
             )
         )
     except ImportError:
-        print(f"\nCurie AI – Animated Dashboard")
+        print("\nCurie AI – Animated Dashboard")
         print(f"Open in your browser: {url}")
         print("Press Ctrl-C to stop.\n")
 

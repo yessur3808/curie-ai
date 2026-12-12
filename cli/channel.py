@@ -29,6 +29,7 @@ try:
     from rich.console import Console
     from rich.table import Table
     from rich import box
+
     _RICH = True
     _console = Console()
 except ImportError:
@@ -52,6 +53,7 @@ def _load_dotenv() -> None:
     if env_path.exists():
         try:
             from dotenv import load_dotenv  # noqa: PLC0415
+
             load_dotenv(env_path, override=False)
         except ImportError:
             pass
@@ -69,7 +71,11 @@ def _update_env_key(key: str, value: str) -> bool:
     if env_path.exists():
         for line in env_path.read_text().splitlines():
             stripped = line.strip()
-            if stripped and not stripped.startswith("#") and stripped.startswith(key + "="):
+            if (
+                stripped
+                and not stripped.startswith("#")
+                and stripped.startswith(key + "=")
+            ):
                 lines.append(f"{key}={value}")
                 found = True
             else:
@@ -80,6 +86,10 @@ def _update_env_key(key: str, value: str) -> bool:
 
     try:
         env_path.write_text("\n".join(lines) + "\n")
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError:
+            pass
         return True
     except OSError as e:
         _p(f"[red]❌ Could not write to {env_path}: {e}[/red]")
@@ -118,6 +128,7 @@ _CHANNELS = [
 
 # ─── Bot identity lookup ──────────────────────────────────────────────────────
 
+
 def _telegram_identity(token: str) -> Optional[str]:
     """
     Query Telegram's getMe endpoint to retrieve the bot's username.
@@ -126,6 +137,7 @@ def _telegram_identity(token: str) -> Optional[str]:
     try:
         import urllib.request  # noqa: PLC0415
         import json as _json  # noqa: PLC0415
+
         url = f"https://api.telegram.org/bot{token}/getMe"
         with urllib.request.urlopen(url, timeout=5) as r:
             data = _json.loads(r.read())
@@ -144,6 +156,7 @@ def _discord_identity(token: str) -> Optional[str]:
     try:
         import urllib.request  # noqa: PLC0415
         import json as _json  # noqa: PLC0415
+
         req = urllib.request.Request(
             "https://discord.com/api/v10/users/@me",
             headers={"Authorization": f"Bot {token}"},
@@ -161,8 +174,8 @@ def _discord_identity(token: str) -> Optional[str]:
 
 def _api_identity() -> str:
     """Return the base URL of the REST API connector."""
-    host = os.getenv("API_HOST", "127.0.0.1")
-    port = os.getenv("API_PORT", "8000")
+    host = os.getenv("CURIE_API_HOST") or os.getenv("API_HOST") or "127.0.0.1"
+    port = os.getenv("CURIE_API_PORT") or os.getenv("API_PORT") or "8000"
     return f"http://{host}:{port}"
 
 
@@ -177,7 +190,9 @@ def _channel_status(ch: dict) -> dict:
     if ch["token_env"]:
         configured = bool(token)
         masked_token = (
-            (token[:6] + "…" + token[-4:]) if token and len(token) > 10 else ("set" if token else "not set")
+            (token[:6] + "…" + token[-4:])
+            if token and len(token) > 10
+            else ("set" if token else "not set")
         )
     else:
         configured = True  # REST API has no token requirement
@@ -252,16 +267,18 @@ def cmd_channel_list(fetch_identity: bool = True) -> int:
             status_str = "✅ ready"
             status_rich = "[green]✅ ready[/green]"
 
-        rows.append({
-            "label": st["label"],
-            "status_str": status_str,
-            "status_rich": status_rich,
-            "identity": identity or "—",
-            "token_env": st["token_env"] or "—",
-            "enabled": st["enabled"],
-            "configured": st["configured"],
-            "setup_hint": st["setup_hint"],
-        })
+        rows.append(
+            {
+                "label": st["label"],
+                "status_str": status_str,
+                "status_rich": status_rich,
+                "identity": identity or "—",
+                "token_env": st["token_env"] or "—",
+                "enabled": st["enabled"],
+                "configured": st["configured"],
+                "setup_hint": st["setup_hint"],
+            }
+        )
 
     if _RICH:
         table = Table(
@@ -284,14 +301,18 @@ def cmd_channel_list(fetch_identity: bool = True) -> int:
         needs_setup = [r for r in rows if not r["configured"]]
         if needs_setup:
             _console.print()
-            _console.print("[bold yellow]Setup hints for unconfigured channels:[/bold yellow]")
+            _console.print(
+                "[bold yellow]Setup hints for unconfigured channels:[/bold yellow]"
+            )
             for r in needs_setup:
                 _console.print(f"  [bold]{r['label']}:[/bold] {r['setup_hint']}")
     else:
         print(f"{'Channel':<12} {'Status':<16} {'Identity':<26} {'Token env'}")
         print("-" * 76)
         for r in rows:
-            print(f"{r['label']:<12} {r['status_str']:<16} {r['identity']:<26} {r['token_env']}")
+            print(
+                f"{r['label']:<12} {r['status_str']:<16} {r['identity']:<26} {r['token_env']}"
+            )
 
         needs_setup = [r for r in rows if not r["configured"]]
         if needs_setup:
@@ -320,7 +341,9 @@ def cmd_channel_doctor() -> int:
 
         api_url = ch.get("api_url")
         if not api_url:
-            _p(f"[green]✅ {label}:[/green] local — no connectivity check needed  ({_api_identity()})")
+            _p(
+                f"[green]✅ {label}:[/green] local — no connectivity check needed  ({_api_identity()})"
+            )
             continue
 
         # Identity check (live API call)
@@ -329,9 +352,10 @@ def cmd_channel_doctor() -> int:
             _p(f"[green]✅ {label}:[/green] connected as [bold]{identity}[/bold]")
         else:
             # Fall back to plain connectivity check
+            prev_timeout = socket.getdefaulttimeout()
             try:
                 from urllib.parse import urlparse  # noqa: PLC0415
-                import urllib.request  # noqa: PLC0415
+
                 host = urlparse(api_url).hostname
                 socket.setdefaulttimeout(4)
                 socket.gethostbyname(host)
@@ -339,6 +363,8 @@ def cmd_channel_doctor() -> int:
             except Exception as e:
                 _p(f"[red]❌ {label}:[/red] connectivity check failed – {e}")
                 overall_ok = False
+            finally:
+                socket.setdefaulttimeout(prev_timeout)
 
     return 0 if overall_ok else 1
 
@@ -365,7 +391,6 @@ def cmd_channel_bind(platform: str, token: str) -> int:
         identity = _lookup_identity(ch, {"token": token})
         if identity and "failed" not in identity and identity != "—":
             _p(f"   Bot identity: [bold]{identity}[/bold]")
-        _p(f"   Restart Curie to activate: [bold]curie restart[/bold]")
+        _p("   Restart Curie to activate: [bold]curie restart[/bold]")
         return 0
     return 1
-

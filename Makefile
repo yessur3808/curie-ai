@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: install install-optional memory-kernel memory-kernel-check media-transport media-transport-check api-voice-runtime api-voice-runtime-check connector-gateway connector-gateway-check device-resolver device-resolver-check task-engine task-engine-check runtime-kernel runtime-kernel-check run start test migrate migrate-down lint format check install-hooks shell verify help
+.PHONY: install install-optional native-all native-check memory-kernel memory-kernel-check media-transport media-transport-check api-voice-runtime api-voice-runtime-check connector-gateway connector-gateway-check device-resolver device-resolver-check task-engine task-engine-check runtime-kernel runtime-kernel-check run start test migrate migrate-down lint format check install-hooks shell verify help
 .PHONY: db-start db-stop db-restart db-status setup-db
 .PHONY: run-telegram run-discord run-whatsapp run-api run-all
 .PHONY: check-ports test-imports clean sync-env sync-env-add sync-env-clean sync-env-backup restart-clean
@@ -11,6 +11,17 @@ install:  ## Install all dependencies from requirements.txt
 
 install-optional:  ## Install optional dependencies (voice features, Discord, WhatsApp)
 	pip install -r requirements-optional.txt
+
+native-all:  ## Build and install all 7 workspace Rust extensions into .venv
+	.venv/bin/pip install -r requirements-rust.txt
+	for crate in memory_kernel media_transport api_voice_runtime connector_gateway device_resolver task_engine runtime_kernel; do \
+		.venv/bin/maturin develop --release --locked --manifest-path native/$$crate/Cargo.toml || exit 1; \
+	done
+
+native-check:  ## Format, lint, and test the entire Rust workspace in one pass
+	cargo fmt --manifest-path native/Cargo.toml --all -- --check
+	cargo clippy --locked --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+	cargo test --locked --manifest-path native/Cargo.toml --workspace
 
 memory-kernel:  ## Build and install Curie's Rust memory ranker into .venv
 	.venv/bin/pip install -r requirements-rust.txt
@@ -134,15 +145,15 @@ test:  ## Run all tests
 	pytest tests/
 
 lint:  ## Lint code with flake8
-	flake8 agent/ connectors/ llm/ memory/ services/ utils/ scripts/ main.py tests/
+	flake8 agent/ cli/ connectors/ contracts/ evaluation/ llm/ memory/ services/ utils/ scripts/ main.py tests/
 
 format:  ## Format code with black
-	black agent/ connectors/ llm/ memory/ services/ utils/ scripts/ main.py tests/
+	black agent/ cli/ connectors/ contracts/ evaluation/ llm/ memory/ services/ utils/ scripts/ main.py tests/
 
 check:  ## Run lint + format-check in one shot (non-destructive)
-	flake8 agent/ connectors/ llm/ memory/ services/ utils/ main.py tests/ \
+	flake8 agent/ cli/ connectors/ contracts/ evaluation/ llm/ memory/ services/ utils/ scripts/ main.py tests/ \
 	    --exclude=__pycache__,migrations
-	black --check agent/ connectors/ llm/ memory/ services/ utils/ scripts/ main.py tests/
+	black --check agent/ cli/ connectors/ contracts/ evaluation/ llm/ memory/ services/ utils/ scripts/ main.py tests/
 
 install-hooks:  ## Install git pre-commit and pre-push hooks via pre-commit
 	pre-commit install

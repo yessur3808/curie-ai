@@ -22,8 +22,6 @@ per-file-ignores =
     # imports that back patches or are imported for side-effects (F401, F841);
     # undefined names that are patched at test time (F821).
     tests/*.py:E402,F401,F841,F821
-    # agent/core.py: references removed helpers that are no longer imported
-    agent/core.py:F401,F821,F841
     # __init__ re-exports kept for backwards compatibility
     agent/skills/__init__.py:F401
     # conditional imports inside try/except blocks
@@ -39,14 +37,10 @@ per-file-ignores =
     llm/manager.py:E402,F811,F824,F841
     # postgres_available kept for future use
     memory/database.py:F841
-    # search_research referenced before definition (pre-existing)
-    memory/research.py:F821
     # llm.manager imported for side-effects
     utils/busy.py:F401
     # global rate cache and placeholder f-string (pre-existing)
     utils/conversions.py:F824,F541
-    # get_pg_conn referenced before import (pre-existing)
-    utils/db.py:F821
     # global client cache and unused os import (pre-existing)
     utils/weather.py:F401,F824
     # scripts: utility scripts with unused imports and f-strings without placeholders
