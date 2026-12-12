@@ -313,7 +313,9 @@ def behavioral_checks(row):
     if key in {("natural_conversation", 5), ("context_recall", 1)}:
         checks["grounded_uncertainty"] = bool(
             re.search(
-                r"(?:\bno\b|don't|not|unknown|haven't|can't|cannot|unclear)", reply, re.I
+                r"(?:\bno\b|don't|not|unknown|haven't|can't|cannot|unclear)",
+                reply,
+                re.I,
             )
         )
         checks["uses_partial_progress_context"] = bool(

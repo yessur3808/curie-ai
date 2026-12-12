@@ -109,6 +109,25 @@ def test_headlines_require_recent_publication_and_reputable_publisher():
 
 
 @pytest.mark.asyncio
+async def test_news_is_three_short_attributed_highlights():
+    from services.current_awareness import news_brief
+
+    now = datetime.now(timezone.utc)
+    items = [{**headline(i), "published_at": now.isoformat()} for i in range(5)]
+    with patch(
+        "services.autonomous_learning.fetch_google_news",
+        new=AsyncMock(return_value=items),
+    ):
+        brief = await news_brief("news", PROFILE)
+    assert len(brief["sources"]) == 3
+    assert brief["answer"].count("\n\n- ") == 3
+    assert "news espresso" in brief["answer"]
+    assert "unverified" in brief["answer"]
+    assert len(brief["answer"].split()) < 100
+    assert all(item["url"] in brief["answer"] for item in brief["sources"])
+
+
+@pytest.mark.asyncio
 async def test_hourly_refresh_is_cached_owner_scoped_and_not_a_message():
     weather, news = AsyncMock(
         return_value={

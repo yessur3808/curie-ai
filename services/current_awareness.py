@@ -210,16 +210,12 @@ async def news_brief(query, profile=None):
     )
     if not items:
         return None
-    lines = ["Here are the latest reported headlines I could check:"]
-    for item in items[:4]:
-        lines.append(
-            f"- {item['headline']} — {item['publisher']} ([source]({item['url']}), published {item['published_at'][:10]})."
-        )
-    lines.append(
-        "These are publisher headlines, not a full article-by-article verification."
-    )
+    lines = ["Your news espresso, monsieur — straight to the headlines."]
+    for item in items[:3]:
+        lines.append(f"- {item['headline']} — [{item['publisher']}]({item['url']})")
+    lines.append("Publisher headlines; article details unverified.")
     return {
-        "answer": "\n".join(lines),
-        "sources": [{**item, "fetched_at": now.isoformat()} for item in items[:4]],
+        "answer": "\n\n".join(lines),
+        "sources": [{**item, "fetched_at": now.isoformat()} for item in items[:3]],
         "evidence_level": "headlines_only",
     }

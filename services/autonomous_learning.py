@@ -971,9 +971,8 @@ class AutonomousLearningService:
             label = str(source.get("publisher") or source.get("domain") or "Source")
             source_lines.append(f"• {label}: {source.get('url')}")
         message = (
-            f"I found something worth sharing, monsieur: {_clean_summary(finding.get('summary'), 560)}\n\n"
-            f"Confidence: {round(float(finding.get('confidence', 0)) * 100)}% "
-            f"from {len(sources)} independent sources.\n\nSources:\n"
+            f"A little signal from the noise, monsieur: {_clean_summary(finding.get('summary'), 320)}\n\n"
+            f"Reported by {len(sources)} independent sources; not independently verified.\n\nSources:\n"
             + "\n".join(source_lines)
         )
         return {

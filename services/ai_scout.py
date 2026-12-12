@@ -710,6 +710,8 @@ def latest(owner, now=None):
 
 def report_parts(items, coverage, prefs=None):
     """One self-contained, bounded card per finding; no raw changelog dump."""
+    from textwrap import shorten
+
     parts = []
     for index, item in enumerate(items[:3], 1):
         title = re.sub(r"[\n*`<>\[\]]", "", item["title"])[:110]
@@ -727,21 +729,20 @@ def report_parts(items, coverage, prefs=None):
             ]
             if re.search(r"nightly|canary|preview|beta", item.get("title", ""), re.I):
                 title += " · preview"
-        heading = "Curie’s discoveries" if discovery else "Curie’s engineering brief"
+        heading = "Curie’s discoveries" if discovery else "Curie’s tech picks"
         lines = [f"**{heading} · {index}/{min(3, len(items))}**"]
         engineering = (prefs or {}).get("focus") == "engineering_lead"
-        if index == 1 and not engineering:
-            lines.append("A little inspiration for your next build, monsieur.")
+        if index == 1:
+            lines.append("Tech espresso, monsieur. Small cup, useful kick.")
         lines.extend(
             [
                 f"\n**{title}**",
-                f"\n**{'What’s new / possible' if discovery else 'What changed'}:** {summary or 'See the source for details.'}",
+                f"\n{shorten(summary or 'See the source for details.', width=180, placeholder='…')}",
                 *(
                     []
                     if engineering
                     else [
-                        f"\n**Why it matters:** {why}",
-                        f"\n**Try this:** {experiment}",
+                        f"\nMy take: {shorten(why, width=100, placeholder='…')}",
                     ]
                 ),
                 f"\n[{label}]({item['url']}) · Not independently tested.",
@@ -752,7 +753,13 @@ def report_parts(items, coverage, prefs=None):
 
             explanation = workflow_explanation(item)
             if explanation:
-                lines.insert(-1, "\n**Where I’d use it:** " + explanation)
+                # One useful angle, not several overlapping explanation sections.
+                lines = [line for line in lines if not line.startswith("\nMy take:")]
+                lines.insert(
+                    -1,
+                    "\n**Where I’d use it:** "
+                    + shorten(explanation, width=100, placeholder="…"),
+                )
         if coverage.get("x") != "read" and index == min(3, len(items)):
             lines.append("\nX browsing is unavailable; this edition uses public feeds.")
         parts.append("\n".join(lines))

@@ -1,7 +1,6 @@
 """Keep research readable while retaining owner-scoped source references."""
 
 import re
-from agent.presentation import message as presentation_message
 
 from memory.local_store import list_personal_items, save_personal_item
 
@@ -42,8 +41,8 @@ def compact_research(owner: str, message: str, *, remember: bool = True) -> str:
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     text = text.replace("I found something worth sharing, monsieur: ", "")
-    opening = presentation_message("research", seed=text)
-    return opening + "\n\n" + text + "\n\n" + presentation_message("sources_saved")
+    # The card/digest already has its own voice; do not wrap it in another intro.
+    return text + "\n\nSources? Just ask."
 
 
 def requested_sources(owner: str, text: str) -> str | None:

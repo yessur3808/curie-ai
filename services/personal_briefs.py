@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import ssl
+import re
 
 import httpx
 from zoneinfo import ZoneInfo
@@ -71,6 +72,273 @@ def weather_brief(report):
     lines.append(comparison + advice)
     lines.append("Open-Meteo forecast; later days may change.")
     return "\n\n".join([lines[0], "\n".join(lines[1:5]), " ".join(lines[5:])])
+
+
+def _weather_mentions_rain(*values):
+    text = " ".join(str(value or "") for value in values).casefold()
+    return bool(
+        re.search(r"\b(rain|rainy|showers?|drizzle|thunderstorms?|squally)\b", text)
+    )
+
+
+def _compact_weather_advisory(text):
+    """Extract actionable sentences, retaining risk qualifiers and nearby timing.
+
+    No generated facts: unknown wording falls back to a bounded excerpt. The
+    detailed report retains the original bulletin.
+    """
+    from textwrap import shorten
+
+    sentences = list(
+        dict.fromkeys(re.split(r"(?<=[.!?])\s+", " ".join(str(text).split())))
+    )
+    ranked = []
+    for index, sentence in enumerate(sentences):
+        risk = bool(
+            re.search(
+                r"flood|landslide|lightning|tsunami|tornado|stay away|avoid|take shelter",
+                sentence,
+                re.I,
+            )
+        )
+        temperature = bool(
+            re.search(
+                r"minimum temperatures?|maximum temperatures?|keep warm|heatstroke",
+                sentence,
+                re.I,
+            )
+        )
+        if not (risk or temperature):
+            continue
+        # Temperature/flooding timing is often in the preceding sentence.
+        # Carry it forward without changing certainty or making future lows today's.
+        if index and (temperature or re.search(r"flood", sentence, re.I)):
+            timing = re.search(
+                r"\b(?:on )?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?: and (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday))?(?: night| morning| afternoon| evening)?\b",
+                sentences[index - 1],
+            )
+            if timing and not re.search(
+                r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday", sentence
+            ):
+                sentence = timing.group().removeprefix("on ") + ": " + sentence
+        sentence = re.sub(
+            r"The minimum temperatures will be around (\d+) degrees in the urban areas",
+            r"Urban lows around \1°C",
+            sentence,
+            flags=re.I,
+        )
+        sentence = re.sub(
+            r", and a couple of degrees lower in the New Territories",
+            "; cooler in the New Territories",
+            sentence,
+            flags=re.I,
+        )
+        ranked.append((0 if risk else 1, index, sentence))
+    selected = sorted(ranked)[:2]
+    if not selected:
+        return shorten(" ".join(sentences), width=150, placeholder="…")
+    return " ".join(
+        shorten(row[2], width=150, placeholder="…")
+        for row in sorted(selected, key=lambda row: row[1])
+    )
+
+
+def hko_weather_brief(report, *, detailed=False):
+    """Today's essentials with summarized alerts; full bulletin on request."""
+    if detailed:
+        return _detailed_hko_weather_brief(report)
+    from textwrap import shorten
+
+    today = report["today"]
+    current = report.get("current") or {}
+    low, high = today.get("low"), today.get("high")
+    temperature = current.get("temperature")
+    description = today.get("description") or report.get("forecast_description")
+    conditions = shorten(
+        description or "Forecast unavailable.", width=140, placeholder="…"
+    )
+    readings = []
+    if low is not None and high is not None:
+        readings.append(f"{low:g}–{high:g}°C")
+    if temperature is not None:
+        readings.append(f"currently {temperature:g}°C")
+    lines = [
+        f"Bonjour, Hong Kong — {'; '.join(readings) or 'Temperature unavailable'}. {conditions}"
+    ]
+    jacket_temp = low if low is not None else temperature
+    if jacket_temp is None:
+        jacket = "Temperature missing — jacket verdict unavailable."
+    elif jacket_temp <= 16:
+        jacket = "Take a proper jacket."
+    elif jacket_temp <= 20:
+        jacket = "Light jacket weather."
+    elif jacket_temp <= 23:
+        jacket = "Light layer optional."
+    else:
+        jacket = "No jacket needed."
+    wet = (
+        _weather_mentions_rain(
+            description,
+            report.get("forecast_description"),
+            *report.get("warnings", []),
+            *report.get("special_tips", []),
+        )
+        or (current.get("rainfall_max_mm") or 0) > 0
+    )
+    umbrella = (
+        "Yes — bring an umbrella."
+        if wet
+        else (
+            "No umbrella needed per forecast."
+            if description
+            else "Rain forecast missing — umbrella verdict uncertain."
+        )
+    )
+    lines.extend([f"🧥 {jacket} ☂️ {umbrella}"])
+    alerts = list(
+        dict.fromkeys(
+            [
+                shorten(str(item), width=100, placeholder="…")
+                for item in (report.get("warnings") or [])
+            ]
+            + [_compact_weather_advisory(" ".join(report.get("special_tips") or []))]
+        )
+    )
+    alerts = [item for item in alerts if item]
+    if alerts:
+        lines.append("⚠️ " + " ".join(alerts[:3]))
+        if len(alerts) > 3:
+            lines.append("More alerts active — ask for details.")
+    else:
+        lines.append("The sky has submitted its plans. Dress accordingly, monsieur.")
+    return "\n\n".join(lines)
+
+
+def _detailed_hko_weather_brief(report):
+    """Render a practical, personality-forward daily HKO weather briefing."""
+    today = report["today"]
+    current = report.get("current") or {}
+    low, high = today.get("low"), today.get("high")
+    temperature = current.get("temperature")
+    wind = today.get("wind") or "Wind details are unavailable."
+    conditions = (
+        report.get("forecast_description")
+        or today.get("description")
+        or "Forecast details are unavailable."
+    )
+
+    jacket_temperature = low if low is not None else temperature
+    if low is not None and low <= 16:
+        jacket = f"Yes — take a proper jacket. The low is {low:g}°C" + (
+            ", and the wind may make the morning feel sharper." if wind else "."
+        )
+    elif low is not None and low <= 20:
+        jacket = f"Take a light jacket or cardigan; it bottoms out near {low:g}°C."
+    elif low is not None and low <= 23:
+        jacket = f"A light layer is optional for the {low:g}°C morning; you should not need a heavy jacket."
+    elif jacket_temperature is not None and jacket_temperature <= 20:
+        jacket = f"Take a light jacket or cardigan; it is currently {jacket_temperature:g}°C."
+    elif jacket_temperature is not None and jacket_temperature <= 23:
+        jacket = f"A light layer is optional at the current {jacket_temperature:g}°C."
+    else:
+        jacket = "No jacket looks necessary from the available temperature reading."
+
+    wet = _weather_mentions_rain(
+        conditions,
+        today.get("description"),
+        report.get("general_situation"),
+        *report.get("warnings", []),
+        *report.get("special_tips", []),
+    )
+    raining_now = (current.get("rainfall_max_mm") or 0) > 0
+    if wet or raining_now:
+        umbrella = "Yes — bring an umbrella; HKO is indicating rain or showers today."
+    else:
+        umbrella = "No umbrella looks necessary from HKO's current forecast."
+
+    lines = [
+        "Bonjour. Here is your Hong Kong weather briefing — practical version, because nobody enjoys being ambushed by the sky.",
+        "",
+        "🌤 Today at a glance",
+    ]
+    if low is not None and high is not None:
+        lines.append(
+            f"• Temperature: {low:g}–{high:g}°C"
+            + (
+                f"; currently {temperature:g}°C at HKO."
+                if temperature is not None
+                else "."
+            )
+        )
+    elif temperature is not None:
+        lines.append(f"• Temperature: currently {temperature:g}°C at HKO.")
+    lines.extend(
+        [
+            f"• Conditions: {conditions}",
+            f"• Wind: {wind}",
+        ]
+    )
+    min_rh, max_rh = today.get("min_humidity"), today.get("max_humidity")
+    if min_rh is not None and max_rh is not None:
+        lines.append(
+            f"• Humidity: {min_rh:g}–{max_rh:g}%"
+            + (
+                f"; currently {current['humidity']:g}%."
+                if current.get("humidity") is not None
+                else "."
+            )
+        )
+    elif current.get("humidity") is not None:
+        lines.append(f"• Humidity: currently {current['humidity']:g}% at HKO.")
+    if current.get("uv_index") is not None:
+        uv_desc = (
+            f" ({current['uv_description']})" if current.get("uv_description") else ""
+        )
+        lines.append(
+            f"• UV: {current['uv_index']:g}{uv_desc}. Use sun protection if you will be outside for long."
+        )
+
+    lines.extend(
+        [
+            "",
+            "🧥 Jacket verdict",
+            jacket,
+            "",
+            "☂️ Umbrella verdict",
+            umbrella,
+        ]
+    )
+
+    warnings = report.get("warnings") or []
+    tips = report.get("special_tips") or []
+    if warnings or tips:
+        lines.extend(["", "⚠️ HKO alerts"])
+        lines.extend(f"• {item}" for item in [*warnings, *tips])
+
+    upcoming = [
+        item for item in report.get("forecast", []) if item["date"] > today["date"]
+    ][:3]
+    if upcoming:
+        lines.extend(["", "📅 Looking ahead"])
+        for item in upcoming:
+            lines.append(
+                f"• {item.get('weekday') or item['date']}: {item['low']:g}–{item['high']:g}°C; {item['description']}"
+            )
+    if report.get("outlook"):
+        lines.append(f"• HKO outlook: {report['outlook']}")
+
+    return "\n".join(lines)
+
+
+def _morning_weather_due(profile, local):
+    configured = str(profile.get("morning_weather_time") or "07:00")
+    try:
+        hour, minute = (int(part) for part in configured.split(":", 1))
+        if hour not in range(24) or minute not in range(60):
+            raise ValueError
+    except (TypeError, ValueError):
+        hour, minute = 7, 0
+    return (local.hour, local.minute) >= (hour, minute)
 
 
 def analytics_brief(reports, now, *, initial=False):
@@ -174,40 +442,54 @@ class PersonalBriefWorker:
     async def run_owner(self, owner, now=None):
         now = now or datetime.now(timezone.utc)
         profile = UserManager.get_user_profile(owner) or {}
-        local = now.astimezone(ZoneInfo(profile.get("timezone") or "Asia/Hong_Kong"))
-        if (
-            profile.get("morning_weather_enabled")
-            and local.hour == 6
-            and local.minute >= 30
+        tz_name = str(profile.get("timezone") or "Asia/Hong_Kong")
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo("Asia/Hong_Kong")
+        local = now.astimezone(tz)
+        if profile.get("morning_weather_enabled") and _morning_weather_due(
+            profile, local
         ):
             date = local.date().isoformat()
             if profile.get("morning_weather_attempt_date") != date:
                 attempted = profile.get("morning_weather_fetch_at")
-                if attempted and now - datetime.fromisoformat(attempted) < timedelta(
-                    minutes=5
-                ):
-                    return
-                UserManager.update_user_profile(
-                    owner, {"morning_weather_fetch_at": now.isoformat()}
-                )
-                from utils.weather import get_weather_range
+                cooldown_active = False
+                if attempted:
+                    try:
+                        parsed_attempted = datetime.fromisoformat(str(attempted))
+                        if parsed_attempted.tzinfo is None:
+                            parsed_attempted = parsed_attempted.replace(
+                                tzinfo=timezone.utc
+                            )
+                        cooldown_active = now - parsed_attempted < timedelta(minutes=5)
+                    except ValueError:
+                        cooldown_active = False
+                if not cooldown_active:
+                    UserManager.update_user_profile(
+                        owner, {"morning_weather_fetch_at": now.isoformat()}
+                    )
+                    from utils.weather import get_hko_weather_report
 
-                report = await get_weather_range(
-                    profile.get("morning_weather_city") or "Hong Kong",
-                    local.date(),
-                    local.date() + timedelta(days=3),
-                )
-                text = weather_brief(report)
-                # Explicit requested briefing is independent of unsolicited quiet hours.
-                await self._deliver(owner, f"morning-weather:{date}", text)
-                UserManager.update_user_profile(
-                    owner, {"morning_weather_attempt_date": date}
-                )
+                    report = await get_hko_weather_report(local.date())
+                    text = hko_weather_brief(report)
+                    # Explicit requested briefing is independent of unsolicited quiet hours.
+                    if await self._deliver(owner, f"morning-weather:{date}", text):
+                        UserManager.update_user_profile(
+                            owner, {"morning_weather_attempt_date": date}
+                        )
         if not profile.get("portfolio_briefs_enabled"):
             return
         last = profile.get("portfolio_briefs_checked_at")
-        if last and now - datetime.fromisoformat(last) < timedelta(hours=1):
-            return
+        if last:
+            try:
+                parsed_last = datetime.fromisoformat(str(last))
+                if parsed_last.tzinfo is None:
+                    parsed_last = parsed_last.replace(tzinfo=timezone.utc)
+                if now - parsed_last < timedelta(hours=1):
+                    return
+            except ValueError:
+                pass
         UserManager.update_user_profile(
             owner, {"portfolio_briefs_checked_at": now.isoformat()}
         )

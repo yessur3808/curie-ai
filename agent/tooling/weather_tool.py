@@ -122,7 +122,11 @@ class WeatherTool:
         self, params: Mapping[str, Any], context: ToolContext
     ) -> ToolResult:
         from utils.datetime_info import extract_city_from_message
-        from utils.weather import get_weather, get_weather_range
+        from utils.weather import (
+            get_weather,
+            get_weather_range,
+            is_hong_kong_location,
+        )
 
         query = str(params.get("query", ""))
         city = extract_city_from_message(query)
@@ -145,6 +149,9 @@ class WeatherTool:
             return ToolResult(
                 "Which city should I check? I can remember it for future forecasts."
             )
+        uses_hko = is_hong_kong_location(city)
+        provider_name = "Hong Kong Observatory" if uses_hko else "Open-Meteo"
+        forecast_window_days = 8 if uses_hko else 15
 
         if requested:
             start, end = requested
@@ -152,12 +159,13 @@ class WeatherTool:
                 return ToolResult(
                     f"Those dates have passed. This tool provides forecasts, not historical weather, for {city}."
                 )
-            if (end - today).days > 15:
-                available_on = end - timedelta(days=15)
+            if (end - today).days > forecast_window_days:
+                available_on = end - timedelta(days=forecast_window_days)
                 label = f"{start.strftime('%b %-d')} to {end.strftime('%b %-d')}"
                 return ToolResult(
                     f"A reliable daily forecast for {city} from {label} is not available yet. "
-                    f"Curie’s live forecast window is 16 days. Ask again on or after "
+                    f"{provider_name}'s live forecast window is {forecast_window_days + 1} days. "
+                    "Ask again on or after "
                     f"{available_on.strftime('%b %-d')} for the complete range; I won’t substitute "
                     "your home location or invent conditions.",
                     data={
@@ -166,23 +174,37 @@ class WeatherTool:
                         "end_date": end.isoformat(),
                         "available_on": available_on.isoformat(),
                     },
-                    source="Open-Meteo",
+                    source=provider_name,
                 )
             forecast = await get_weather_range(city, start, end)
             days = list(forecast["days"])
             lows = [float(day["low"]) for day in days]
             highs = [float(day["high"]) for day in days]
-            rain_chance = max(
-                int(day.get("precipitation_probability") or 0) for day in days
-            )
+            probabilities = [
+                int(day["precipitation_probability"])
+                for day in days
+                if day.get("precipitation_probability") is not None
+            ]
+            rain_chance = max(probabilities) if probabilities else None
+            wet_forecast = any(day.get("is_raining") for day in days)
             tip = " Bring a light jacket." if min(lows) < 16 else ""
-            if rain_chance >= 40:
+            if (rain_chance is not None and rain_chance >= 40) or wet_forecast:
                 tip += " Pack an umbrella."
+            rain_summary = (
+                f"with up to {rain_chance}% precipitation chance"
+                if rain_chance is not None
+                else (
+                    "with rain in HKO's forecast"
+                    if wet_forecast
+                    else "with no rain indicated by HKO"
+                )
+            )
+            source = forecast.get("source") or provider_name
             text = (
                 f"{forecast['city']} forecast for {start.strftime('%b %-d')} to "
                 f"{end.strftime('%b %-d')}: lows {round(min(lows))}–{round(max(lows))}°C, "
-                f"highs {round(min(highs))}–{round(max(highs))}°C, with up to "
-                f"{rain_chance}% precipitation chance.{tip} Source: Open-Meteo."
+                f"highs {round(min(highs))}–{round(max(highs))}°C, {rain_summary}.{tip} "
+                f"Source: {source}."
             )
             return ToolResult(text=text, data=forecast, source=forecast.get("source"))
 
@@ -197,9 +219,24 @@ class WeatherTool:
             target = today + timedelta(days=offset)
             forecast = await get_weather_range(city, target, target)
             day = forecast["days"][0]
-            probability = int(day.get("precipitation_probability") or 0)
-            amount = float(day.get("rain_mm") or 0)
+            raw_probability = day.get("precipitation_probability")
+            probability = int(raw_probability) if raw_probability is not None else None
+            raw_amount = day.get("rain_mm")
+            amount = float(raw_amount) if raw_amount is not None else None
             timing = "tomorrow" if offset else "today"
+            if probability is None:
+                wet = bool(day.get("is_raining"))
+                opening = (
+                    "Rain is in HKO's forecast" if wet else "HKO is not indicating rain"
+                )
+                detail = str(day.get("description") or "").strip()
+                text = f"{opening} in Hong Kong {timing}."
+                if detail:
+                    text += f" {detail}"
+                text += " Source: Hong Kong Observatory."
+                return ToolResult(
+                    text=text, data=forecast, source=forecast.get("source")
+                )
             if probability >= 60:
                 opening = "Rain is likely"
             elif probability >= 30:
@@ -210,14 +247,13 @@ class WeatherTool:
                 opening = "No rain is currently forecast"
             text = (
                 f"{opening} in {forecast['city']} {timing}: the daily forecast shows "
-                f"up to a {probability}% precipitation chance and {amount:g} mm of rain. "
+                f"up to a {probability}% precipitation chance and {amount or 0:g} mm of rain. "
                 "Source: Open-Meteo."
             )
             return ToolResult(text=text, data=forecast, source=forecast.get("source"))
 
-        weather = await get_weather(
-            city, day_offset=1 if "tomorrow" in query.lower() else 0
-        )
+        day_offset = 1 if "tomorrow" in query.lower() else 0
+        weather = await get_weather(city, day_offset=day_offset)
         preferences = " ".join(
             str(context.profile.get(key, ""))
             for key in (
@@ -247,6 +283,23 @@ class WeatherTool:
             answer = "Yes" if weather.get("is_raining") else "No"
             source = weather.get("source", "the weather provider")
             text = f"{answer}. Current conditions from {source} show {weather['description'].lower()} in {weather['city']} at {weather['temperature']}°C. {tip}".strip()
+        elif weather.get("source") == "Hong Kong Observatory" and day_offset == 0:
+            from services.personal_briefs import hko_weather_brief
+
+            text = hko_weather_brief(
+                weather["hko_report"],
+                detailed=bool(
+                    re.search(
+                        r"\b(?:detailed|full breakdown|deep dive|all the details)\b",
+                        query,
+                        re.I,
+                    )
+                ),
+            )
         else:
-            text = f"Weather for {weather['city']}: {weather['description']}, {weather['temperature']}°C. {tip}".strip()
+            source = weather.get("source", "the weather provider")
+            text = (
+                f"Weather for {weather['city']}: {weather['description']}, "
+                f"{weather['temperature']}°C. {tip} Source: {source}."
+            ).strip()
         return ToolResult(text=text, data=weather, source=weather.get("source"))

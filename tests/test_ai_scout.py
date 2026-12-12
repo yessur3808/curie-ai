@@ -227,7 +227,9 @@ def test_engineering_digest_keeps_evidence_and_proposes_rather_than_claims_tests
         evidence="unverified_x_lead", url="https://x.com/Fixture/status/123"
     )
     message = scout.report(items, {"x": "read"}, {"focus": "engineering_lead"})
-    assert message.count("**Curie’s engineering brief") == 3
+    assert message.count("**Curie’s tech picks") == 3
+    assert "Tech espresso" in message
+    assert len(message.split()) < 180
     assert all(item["url"] in message for item in items[:3])
     assert items[3]["url"] not in message
     assert "Unverified X lead" in message

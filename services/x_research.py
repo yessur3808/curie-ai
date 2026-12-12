@@ -202,9 +202,7 @@ def digest(findings):
         lines.append(
             f"\n• {item['topic']}: {headline}\n{lead['url']}\nAlso reported: {item['sources'][1]['url']}\nSpotted on X: {item['post_url']}"
         )
-    lines.append(
-        "\nI found related reporting from multiple outlets. That’s a useful lead, not a full fact-check."
-    )
+    lines.append("\nMultiple outlets; useful leads, not a full fact-check.")
     return "\n".join(lines)
 
 
