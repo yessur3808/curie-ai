@@ -138,6 +138,55 @@ MIGRATIONS = (
             "DROP TABLE IF EXISTS durable_task_leases",
         ),
     ),
+    Migration(
+        7,
+        "memory_fts_entities_threads",
+        (
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_records_fts USING fts5("
+            "record_id UNINDEXED, owner_id UNINDEXED, subject, predicate, body, "
+            "tokenize='porter unicode61')",
+            "CREATE TABLE IF NOT EXISTS memory_entities ("
+            "owner_id TEXT NOT NULL, entity_id TEXT NOT NULL, kind TEXT NOT NULL, "
+            "name TEXT NOT NULL, canonical_name TEXT NOT NULL, "
+            "aliases_json TEXT NOT NULL DEFAULT '[]', "
+            "summary TEXT NOT NULL DEFAULT '', "
+            "attributes_json TEXT NOT NULL DEFAULT '{}', "
+            "mention_count INTEGER NOT NULL DEFAULT 1, "
+            "last_mentioned_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, entity_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_entities_owner_kind "
+            "ON memory_entities(owner_id, kind, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_entities_owner_canonical "
+            "ON memory_entities(owner_id, canonical_name)",
+            "CREATE TABLE IF NOT EXISTS memory_entity_links ("
+            "owner_id TEXT NOT NULL, entity_id TEXT NOT NULL, "
+            "record_id TEXT NOT NULL, relation TEXT NOT NULL DEFAULT 'mentions', "
+            "created_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, entity_id, record_id, relation))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_entity_links_owner_record "
+            "ON memory_entity_links(owner_id, record_id)",
+            "CREATE TABLE IF NOT EXISTS memory_threads ("
+            "owner_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
+            "title TEXT NOT NULL, canonical_title TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'active', "
+            "summary TEXT NOT NULL DEFAULT '', "
+            "open_loops_json TEXT NOT NULL DEFAULT '[]', "
+            "last_active_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, thread_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_threads_owner_status "
+            "ON memory_threads(owner_id, status, last_active_at)",
+        ),
+        (
+            "DROP INDEX IF EXISTS idx_memory_threads_owner_status",
+            "DROP TABLE IF EXISTS memory_threads",
+            "DROP INDEX IF EXISTS idx_memory_entity_links_owner_record",
+            "DROP TABLE IF EXISTS memory_entity_links",
+            "DROP INDEX IF EXISTS idx_memory_entities_owner_canonical",
+            "DROP INDEX IF EXISTS idx_memory_entities_owner_kind",
+            "DROP TABLE IF EXISTS memory_entities",
+            "DROP TABLE IF EXISTS memory_records_fts",
+        ),
+    ),
 )
 
 

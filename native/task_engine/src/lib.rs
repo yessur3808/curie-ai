@@ -1066,7 +1066,7 @@ fn expand_cron(schedule: &str) -> PyResult<String> {
         return match unit.chars().next() {
             Some('m') if (1..=59).contains(&count) => Ok(format!("*/{count} * * * *")),
             Some('h') if (1..=23).contains(&count) => Ok(format!("0 */{count} * * *")),
-            Some('d') if count >= 1 => Ok(format!("0 0 */{count} * *")),
+            Some('d') if (1..=31).contains(&count) => Ok(format!("0 0 */{count} * *")),
             _ => Err(value_error("invalid interval schedule")),
         };
     }
@@ -1125,7 +1125,10 @@ fn cron_matches_datetime(schedule: &str, date: DateTime<Utc>) -> PyResult<bool> 
     let hours = parse_cron_field(parts[1], 0, 23)?;
     let days = parse_cron_field(parts[2], 1, 31)?;
     let months = parse_cron_field(parts[3], 1, 12)?;
-    let weekdays = parse_cron_field(parts[4], 0, 6)?;
+    let weekdays: HashSet<u32> = parse_cron_field(parts[4], 0, 7)?
+        .into_iter()
+        .map(|day| if day == 7 { 0 } else { day })
+        .collect();
     let cron_weekday = date.weekday().num_days_from_sunday();
     let day_match = if parts[2] != "*" && parts[4] != "*" {
         days.contains(&date.day()) || weekdays.contains(&cron_weekday)
@@ -1215,6 +1218,9 @@ fn upsert_scheduled_work(db_path: &str, document_json: &str, now_ms: i64) -> PyR
                  THEN scheduled_work.due_at_ms ELSE excluded.due_at_ms END,
                payload_json=excluded.payload_json,enabled=excluded.enabled,
                status=CASE WHEN scheduled_work.status='leased' THEN scheduled_work.status ELSE excluded.status END,
+               attempts=CASE
+                 WHEN scheduled_work.status IN ('pending','retry','leased')
+                 THEN scheduled_work.attempts ELSE 0 END,
                max_attempts=excluded.max_attempts,updated_at_ms=excluded.updated_at_ms",
             params![id, owner_id, kind, schedule_type, schedule, due_at_ms, payload,
                     i64::from(enabled), if enabled { "pending" } else { "cancelled" }, max_attempts, now_ms],
@@ -1312,27 +1318,30 @@ fn complete_scheduled_work(
         .map_err(sqlite_error)?;
     let (schedule_type, schedule, attempts, max_attempts) =
         row.ok_or_else(|| PyPermissionError::new_err("scheduled-work lease is stale"))?;
-    let (status, due_at_ms) = if success && schedule_type == "cron" {
+    let (status, due_at_ms, next_attempts) = if success && schedule_type == "cron" {
         (
             "pending",
             next_cron_due(schedule.as_deref().unwrap_or(""), now_ms)?,
+            0,
         )
     } else if success {
-        ("completed", now_ms)
+        ("completed", now_ms, attempts)
     } else if attempts < max_attempts {
         (
             "retry",
             now_ms.saturating_add(retry_delay_ms.clamp(1_000, 3_600_000)),
+            attempts,
         )
     } else {
-        ("failed", now_ms)
+        ("failed", now_ms, attempts)
     };
     tx.execute(
-        "UPDATE scheduled_work SET status=?1,due_at_ms=?2,worker_id=NULL,
-           lease_expires_at_ms=NULL,last_error=?3,updated_at_ms=?4 WHERE id=?5",
+        "UPDATE scheduled_work SET status=?1,due_at_ms=?2,attempts=?3,worker_id=NULL,
+           lease_expires_at_ms=NULL,last_error=?4,updated_at_ms=?5 WHERE id=?6",
         params![
             status,
             due_at_ms,
+            next_attempts,
             error.map(|item| item.chars().take(500).collect::<String>()),
             now_ms,
             work_id
@@ -1342,7 +1351,7 @@ fn complete_scheduled_work(
     tx.commit().map_err(sqlite_error)?;
     Ok(
         json!({"id": work_id, "status": status, "due_at_ms": due_at_ms,
-        "attempts": attempts, "max_attempts": max_attempts})
+        "attempts": next_attempts, "max_attempts": max_attempts})
         .to_string(),
     )
 }

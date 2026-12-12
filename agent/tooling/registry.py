@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import importlib
+import os
 import re
+import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
+import weakref
 
 from agent.tooling.contracts import (
     CapabilityDefinition,
@@ -292,12 +295,13 @@ def _validate(schema: Mapping[str, Any], value: Mapping[str, Any]) -> None:
         "array": (list, tuple),
     }
     for key, item in schema.get("properties", {}).items():
-        if (
-            key in value
-            and item.get("type") in types
-            and not isinstance(value[key], types[item["type"]])
-        ):
-            raise ValueError(f"Parameter {key!r} must be {item['type']}")
+        if key in value and item.get("type") in types:
+            expected = item["type"]
+            val = value[key]
+            if expected in {"integer", "number"} and isinstance(val, bool):
+                raise ValueError(f"Parameter {key!r} must be {expected}")
+            if not isinstance(val, types[expected]):
+                raise ValueError(f"Parameter {key!r} must be {expected}")
         if key in value and item.get("enum") and value[key] not in item["enum"]:
             raise ValueError(
                 f"Parameter {key!r} must be one of {', '.join(map(str, item['enum']))}"
@@ -426,9 +430,22 @@ class ToolRegistry:
     def __init__(self, tools: Iterable[Tool | CapabilityDefinition] = ()):
         self._capabilities: dict[str, CapabilityDefinition] = {}
         self._routing_hints: dict[str, str] = {}
-        self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._semaphores_lock = threading.Lock()
+        self._loop_semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]
+        ] = weakref.WeakKeyDictionary()
         for tool in tools:
             self.register(tool)
+
+    def _semaphore_for(self, name: str, limit: int) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with self._semaphores_lock:
+            per_loop = self._loop_semaphores.setdefault(loop, {})
+            sem = per_loop.get(name)
+            if sem is None:
+                sem = asyncio.Semaphore(limit)
+                per_loop[name] = sem
+            return sem
 
     def register(self, item: Tool | CapabilityDefinition) -> None:
         capability = (
@@ -462,14 +479,12 @@ class ToolRegistry:
             re.compile(hint)
             self._routing_hints[normalized] = name
         self._capabilities[name] = capability
-        self._semaphores[name] = asyncio.Semaphore(
-            capability.resource_policy.concurrency_limit
-        )
 
     def reset(self) -> None:
         self._capabilities.clear()
         self._routing_hints.clear()
-        self._semaphores.clear()
+        with self._semaphores_lock:
+            self._loop_semaphores.clear()
 
     def get(self, name: str) -> CapabilityDefinition:
         try:
@@ -552,16 +567,13 @@ class ToolRegistry:
 
             raise CapabilityUnavailableError(name)
         _validate(capability.input_schema, params)
-        if (
-            context.permissions is not None
-            and not capability.required_permissions <= context.permissions
-        ):
-            raise PermissionError(f"Missing permissions for capability {name!r}")
-        if (
-            capability.approval_policy == "per_invocation"
-            and context.permissions is not None
-            and not context.approved
-        ):
+        if capability.required_permissions:
+            if (
+                context.permissions is None
+                or not capability.required_permissions <= context.permissions
+            ):
+                raise PermissionError(f"Missing permissions for capability {name!r}")
+        if capability.approval_policy == "per_invocation" and not context.approved:
             raise PermissionError(
                 f"Capability {name!r} requires per-invocation approval"
             )
@@ -569,7 +581,10 @@ class ToolRegistry:
             owner_id=context.internal_id,
             mutating=capability.risk == "mutating",
         ):
-            async with self._semaphores[name]:
+            semaphore = self._semaphore_for(
+                name, capability.resource_policy.concurrency_limit
+            )
+            async with semaphore:
                 result = await asyncio.wait_for(
                     capability.executor.execute(params, context),
                     timeout=capability.resource_policy.timeout_seconds,
@@ -619,6 +634,8 @@ def _dependency_probe(module: str, env: tuple[str, ...] = ()):
 def _coding_service_probe() -> tuple[bool, str | None]:
     import os
 
+    if os.getenv("CURIE_ENABLE_LEGACY_CODING_TOOLS", "false").casefold() != "true":
+        return False, "Legacy standalone coding service is quarantined by default"
     if os.getenv("RUN_CODING_SERVICE", "false").casefold() != "true":
         return False, "Standalone coding service is disabled"
     credentials = ("GITHUB_TOKEN", "GITLAB_TOKEN", "BITBUCKET_APP_PASSWORD")
@@ -697,6 +714,7 @@ def _build_runtime_registry() -> ToolRegistry:
     from agent.tooling.bus_tool import BusArrivalsTool
     from agent.tooling.observatory_tool import ObservatoryProjectAnalyticsTool
     from agent.tooling.weather_tool import WeatherTool
+    from agent.tooling.schwab_tool import SchwabPortfolioTool
     from services.observatory_analytics import observatory_analytics_available
 
     gmail_probe = _dependency_probe(
@@ -720,6 +738,15 @@ def _build_runtime_registry() -> ToolRegistry:
         ("X_OAUTH_CLIENT_ID", "X_OAUTH_REDIRECT_URI", "CURIE_CREDENTIAL_KEY"),
     )
     capabilities = [
+        definition(
+            SchwabPortfolioTool(),
+            description="Read the owner's Charles Schwab portfolio balances and positions. Reports setup requirements if disconnected. No trading capability.",
+            examples=("Show my Schwab portfolio", "How is my stock portfolio doing?"),
+            resource_policy=ResourcePolicy(
+                timeout_seconds=45, concurrency_limit=1, network=True
+            ),
+            tags=("schwab", "portfolio", "stocks", "read"),
+        ),
         definition(
             ObservatoryProjectAnalyticsTool(),
             description="Read aggregate GA4 page views, active users, sessions, and period comparisons for projects configured in Curie Observatory.",
@@ -961,11 +988,13 @@ def _build_runtime_registry() -> ToolRegistry:
         ),
         definition(
             CreateDirectoryTool(),
+            approval_policy="runtime",
             required_permissions=("write_project",),
             tags=("coding", "filesystem"),
         ),
         definition(
             CreatePythonProjectTool(),
+            approval_policy="runtime",
             required_permissions=("write_project",),
             tags=("coding",),
         ),
@@ -1150,7 +1179,31 @@ def _build_runtime_registry() -> ToolRegistry:
             ("coding",),
         ),
     )
+
+    def _security_skill_probe(module_name: str):
+        base = _module_probe(module_name)
+
+        def probe() -> tuple[bool, str | None]:
+            if os.getenv("CURIE_ENABLE_SECURITY_SKILLS", "").strip().casefold() not in {
+                "1",
+                "true",
+                "yes",
+            }:
+                return False, "Security scanning skills are disabled by default"
+            return base()
+
+        return probe
+
+    _disabled_security_skills = frozenset(
+        {
+            "network_scanner_skill",
+            "network_analyzer_skill",
+            "http_interceptor_skill",
+        }
+    )
     for name, display, handler, read_only, hint, module, tags in specs:
+        is_security_skill = name in _disabled_security_skills
+        effective_read_only = False if is_security_skill else read_only
         capabilities.append(
             CapabilityDefinition(
                 name=name,
@@ -1160,20 +1213,38 @@ def _build_runtime_registry() -> ToolRegistry:
                 examples=(),
                 input_schema=_TEXT_INPUT,
                 output_schema=_TEXT_OUTPUT,
-                executor=SpecialistTool(name, handler, read_only=read_only),
-                risk="read_only" if read_only else "mutating",
+                executor=SpecialistTool(name, handler, read_only=effective_read_only),
+                risk="read_only" if effective_read_only else "mutating",
                 required_permissions=frozenset(
-                    {"schedule_reminder"} if not read_only else ()
+                    {"security_ops"}
+                    if is_security_skill
+                    else ({"schedule_reminder"} if not read_only else ())
                 ),
-                approval_policy="runtime" if not read_only else "never",
-                availability_probe=_module_probe(module),
-                routing_hints=(hint,),
+                approval_policy=(
+                    "per_invocation"
+                    if is_security_skill
+                    else ("runtime" if not read_only else "never")
+                ),
+                availability_probe=(
+                    _security_skill_probe(module)
+                    if is_security_skill
+                    else _module_probe(module)
+                ),
+                chat_routable=not is_security_skill,
+                routing_hints=() if is_security_skill else (hint,),
                 confidence_threshold=0.8,
                 resource_policy=ResourcePolicy(
                     timeout_seconds=120,
                     concurrency_limit=2,
                     network=name
-                    in {"browser_skill", "navigation_skill", "trip_planner_skill"},
+                    in {
+                        "browser_skill",
+                        "navigation_skill",
+                        "trip_planner_skill",
+                        "network_scanner_skill",
+                        "network_analyzer_skill",
+                        "http_interceptor_skill",
+                    },
                 ),
                 tags=tags,
             )

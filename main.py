@@ -9,7 +9,6 @@ import logging
 from logging.handlers import RotatingFileHandler
 import faulthandler
 import signal
-import time
 import re
 
 if __name__ == "__main__":
@@ -98,12 +97,16 @@ DEFAULT_MAIN_REPO_URL = "https://github.com/yessur3808/curie-ai"
 # Import Discord connector (optional - may not be installed)
 try:
     from connectors.discord_bot import (
+        discord as _discord_sdk,
+        commands as _discord_commands,
         start_discord_bot,
         send_message as send_discord_message,
         set_workflow as set_discord_workflow,
     )
 
-    DISCORD_AVAILABLE = True
+    DISCORD_AVAILABLE = _discord_sdk is not None and _discord_commands is not None
+    if not DISCORD_AVAILABLE:
+        logger.info("Discord connector unavailable (discord.py not installed)")
 except ImportError:
     DISCORD_AVAILABLE = False
     logger.warning("Discord connector not available (discord.py not installed)")
@@ -111,11 +114,14 @@ except ImportError:
 # Import WhatsApp connector (optional - may not be installed)
 try:
     from connectors.whatsapp import (
+        WhatsApp as _whatsapp_sdk,
         start_whatsapp_bot,
         set_workflow as set_whatsapp_workflow,
     )
 
-    WHATSAPP_AVAILABLE = True
+    WHATSAPP_AVAILABLE = _whatsapp_sdk is not None
+    if not WHATSAPP_AVAILABLE:
+        logger.info("WhatsApp connector unavailable (whatsapp-web.py not installed)")
 except ImportError:
     WHATSAPP_AVAILABLE = False
     logger.warning("WhatsApp connector not available (whatsapp-web.py not installed)")
@@ -123,11 +129,16 @@ except ImportError:
 # Import Slack connector (optional - requires slack-bolt)
 try:
     from connectors.slack import (
+        SLACK_BOLT_AVAILABLE as _slack_bolt_available,
         start_slack_bot,
+        send_message as send_slack_message,
+        stop_slack_bot,
         set_workflow as set_slack_workflow,
     )
 
-    SLACK_AVAILABLE = True
+    SLACK_AVAILABLE = bool(_slack_bolt_available)
+    if not SLACK_AVAILABLE:
+        logger.info("Slack connector unavailable (slack-bolt not installed)")
 except ImportError:
     SLACK_AVAILABLE = False
     logger.warning("Slack connector not available (slack-bolt not installed)")
@@ -136,6 +147,8 @@ except ImportError:
 try:
     from connectors.signal import (
         start_signal_bot,
+        send_message as send_signal_message,
+        stop_signal_bot,
         set_workflow as set_signal_workflow,
     )
 
@@ -144,7 +157,13 @@ except ImportError:
     SIGNAL_AVAILABLE = False
     logger.warning("Signal connector not available")
 
-# Import Microsoft Teams connector (mounts on FastAPI app)
+
+# Import optional webhook connectors (Teams, LINE, KakaoTalk).
+# Opt-in only so unused/unconfigured webhooks are never exposed on the API server.
+def _connector_opt_in(env_name: str) -> bool:
+    return os.getenv(env_name, "false").strip().casefold() in {"1", "true", "yes", "on"}
+
+
 try:
     from connectors.teams import (
         mount_on as mount_teams,
@@ -152,12 +171,12 @@ try:
     )
 
     TEAMS_AVAILABLE = True
-    mount_teams(fastapi_app)
+    if _connector_opt_in("ENABLE_TEAMS_CONNECTOR"):
+        mount_teams(fastapi_app)
 except ImportError:
     TEAMS_AVAILABLE = False
     logger.warning("Microsoft Teams connector not available")
 
-# Import LINE connector (mounts on FastAPI app)
 try:
     from connectors.line import (
         mount_on as mount_line,
@@ -165,12 +184,12 @@ try:
     )
 
     LINE_AVAILABLE = True
-    mount_line(fastapi_app)
+    if _connector_opt_in("ENABLE_LINE_CONNECTOR"):
+        mount_line(fastapi_app)
 except ImportError:
     LINE_AVAILABLE = False
     logger.warning("LINE connector not available")
 
-# Import KakaoTalk connector (mounts on FastAPI app)
 try:
     from connectors.kakaotalk import (
         mount_on as mount_kakao,
@@ -178,7 +197,8 @@ try:
     )
 
     KAKAO_AVAILABLE = True
-    mount_kakao(fastapi_app)
+    if _connector_opt_in("ENABLE_KAKAOTALK_CONNECTOR"):
+        mount_kakao(fastapi_app)
 except ImportError:
     KAKAO_AVAILABLE = False
     logger.warning("KakaoTalk connector not available")
@@ -392,12 +412,32 @@ def run_api():
     if not 1 <= port <= 65535:
         port = 8000
     print(f"Starting API (FastAPI) connector on http://{host}:{port} ...")
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+    # OAuth callbacks carry authorization codes in query strings.
+    uvicorn.run(fastapi_app, host=host, port=port, log_level="info", access_log=False)
 
 
-def run_coding_service(workflow: ChatWorkflow):
+def _legacy_coding_tools_enabled() -> bool:
+    return os.getenv(
+        "CURIE_ENABLE_LEGACY_CODING_TOOLS", "false"
+    ).strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def run_coding_service(
+    workflow: ChatWorkflow, stop_event: threading.Event | None = None
+):
     """Run the standalone coding service in parallel with other modules"""
+    if not _legacy_coding_tools_enabled():
+        logger.warning(
+            "Legacy coding_service is disabled by default. "
+            "Set CURIE_ENABLE_LEGACY_CODING_TOOLS=true only if you explicitly want it."
+        )
+        return
     logger.info("Starting Coding Service...")
+    shutdown = stop_event or threading.Event()
 
     try:
         from services.coding_service import CodingService
@@ -414,11 +454,10 @@ def run_coding_service(workflow: ChatWorkflow):
         service.start()
         logger.info("✅ Coding service initialized and started successfully")
 
-        # Keep service running
         try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
+            while not shutdown.is_set():
+                shutdown.wait(1.0)
+        finally:
             logger.info("Stopping coding service...")
             service.stop()
 
@@ -428,6 +467,12 @@ def run_coding_service(workflow: ChatWorkflow):
 
 
 def run_coder_interactive():
+    if not _legacy_coding_tools_enabled():
+        print(
+            "Legacy interactive coder is disabled by default. "
+            "Set CURIE_ENABLE_LEGACY_CODING_TOOLS=true to explicitly opt in."
+        )
+        return
     print("Starting Coder skill (interactive mode)...")
     from agent.skills.coder import apply_code_change
 
@@ -479,6 +524,12 @@ def run_coder_interactive():
 
 
 def run_coder_batch(goal, files_to_edit, repo_path, branch_name):
+    if not _legacy_coding_tools_enabled():
+        print(
+            "Legacy batch coder is disabled by default. "
+            "Set CURIE_ENABLE_LEGACY_CODING_TOOLS=true to explicitly opt in."
+        )
+        return
     print("Starting Coder skill (batch mode)...")
     from agent.skills.coder import apply_code_change
 
@@ -563,7 +614,8 @@ def determine_what_to_run(args):
     run_discord_flag = args.all or args.discord or run_discord_env
     run_whatsapp_flag = args.all or args.whatsapp or run_whatsapp_env
     run_api_flag = args.all or args.api or run_api_env
-    run_coder_flag = args.all or args.coder or run_coder_env
+    # --all runs daemon connectors only; never trigger blocking interactive input()
+    run_coder_flag = args.coder or run_coder_env
     run_coder_batch_flag = args.coder_batch
     run_coding_service_flag = args.coding_service or run_coding_service_env
     run_slack_flag = args.all or args.slack or run_slack_env
@@ -773,10 +825,14 @@ def main():
         )
     )
     if not _anything_arg and not _anything_env:
+        api_host = os.getenv("CURIE_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        api_port = os.getenv("CURIE_API_PORT", "8000").strip() or "8000"
         logger.info(
-            "No connector specified — defaulting to REST API (http://0.0.0.0:8000).\n"
+            "No connector specified — defaulting to REST API (http://%s:%s).\n"
             "  Tip: pass --telegram, --discord, --all, etc. or set RUN_* in .env.\n"
-            "  Example: python main.py --api --telegram"
+            "  Example: python main.py --api --telegram",
+            api_host,
+            api_port,
         )
         args.api = True
 
@@ -889,7 +945,13 @@ def main():
     # Start Slack bot in thread
     if run_slack_flag:
         if SLACK_AVAILABLE:
-            connector = ConnectorApplication("slack", run_slack)
+            connector = ConnectorApplication(
+                "slack",
+                run_slack,
+                send_fn=send_slack_message,
+                stop_fn=stop_slack_bot,
+                queue_capacity=int(os.getenv("CONNECTOR_OUTBOUND_QUEUE_SIZE", "64")),
+            )
             connector_registry.register(connector)
             threads.append(connector.start(workflow))
         else:
@@ -898,7 +960,13 @@ def main():
     # Start Signal polling loop in thread
     if run_signal_flag:
         if SIGNAL_AVAILABLE:
-            connector = ConnectorApplication("signal", run_signal)
+            connector = ConnectorApplication(
+                "signal",
+                run_signal,
+                send_fn=send_signal_message,
+                stop_fn=stop_signal_bot,
+                queue_capacity=int(os.getenv("CONNECTOR_OUTBOUND_QUEUE_SIZE", "64")),
+            )
             connector_registry.register(connector)
             threads.append(connector.start(workflow))
         else:
@@ -911,11 +979,14 @@ def main():
         threads.append(connector.start(workflow))
 
     # Start Coding Service in thread
+    coding_stop_event = threading.Event()
     if run_coding_service_flag:
         try:
             logger.info("Initializing coding service thread...")
             t = threading.Thread(
-                target=run_coding_service, args=(workflow,), daemon=True
+                target=run_coding_service,
+                args=(workflow, coding_stop_event),
+                daemon=True,
             )
             threads.append(t)
             t.start()
@@ -990,6 +1061,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("Shutting down...")
     finally:
+        coding_stop_event.set()
         if x_autopost_service:
             x_autopost_service.stop()
         if proactive_service:

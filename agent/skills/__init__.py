@@ -29,14 +29,9 @@ try:
 except ImportError:
     _performance_analyzer_available = False
 
-# Import existing skills with error handling
-try:
-    from agent.skills.coding_assistant import handle_coding_query, get_coding_assistant
-
-    _coding_assistant_available = True
-except ImportError:
-    _coding_assistant_available = False
-
+# Safe utility skills only; legacy unconstrained network/security/coding skills
+# (http_interceptor, network_scanner, network_analyzer, coding_assistant, coder,
+# self_updater) are quarantined and no longer eagerly imported at startup.
 try:
     from agent.skills.conversions import handle_conversion
 
@@ -51,44 +46,8 @@ try:
 except ImportError:
     _find_info_available = False
 
-try:
-    from agent.skills.network_analyzer import (
-        get_network_analyzer,
-        handle_network_analyzer_query,
-        NetworkAnalyzer,
-    )
-
-    _network_analyzer_available = True
-except ImportError:
-    _network_analyzer_available = False
-
-try:
-    from agent.skills.network_scanner import (
-        get_network_scanner,
-        handle_network_scanner_query,
-        NetworkScanner,
-    )
-
-    _network_scanner_available = True
-except ImportError:
-    _network_scanner_available = False
-
-try:
-    from agent.skills.http_interceptor import (
-        get_http_interceptor,
-        handle_http_interceptor_query,
-        HttpInterceptor,
-    )
-
-    _http_interceptor_available = True
-except ImportError:
-    _http_interceptor_available = False
-
 # Build __all__ dynamically based on what's available
 __all__ = []
-
-if _coding_assistant_available:
-    __all__.extend(["handle_coding_query", "get_coding_assistant"])
 
 if _conversions_available:
     __all__.append("handle_conversion")
@@ -104,18 +63,3 @@ if _bug_detector_available:
 
 if _performance_analyzer_available:
     __all__.extend(["get_performance_analyzer", "PerformanceAnalyzer"])
-
-if _network_analyzer_available:
-    __all__.extend(
-        ["get_network_analyzer", "handle_network_analyzer_query", "NetworkAnalyzer"]
-    )
-
-if _network_scanner_available:
-    __all__.extend(
-        ["get_network_scanner", "handle_network_scanner_query", "NetworkScanner"]
-    )
-
-if _http_interceptor_available:
-    __all__.extend(
-        ["get_http_interceptor", "handle_http_interceptor_query", "HttpInterceptor"]
-    )

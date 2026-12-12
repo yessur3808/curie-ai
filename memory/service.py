@@ -407,16 +407,46 @@ class SQLiteMemoryRepository:
                     _iso(record.updated_at),
                 ),
             )
+            from memory.personal_graph import PersonalMemoryGraph
+
+            PersonalMemoryGraph().sync_record_fts(
+                connection,
+                owner_id=record.owner_id,
+                record_id=record.record_id,
+                subject=record.canonical_subject,
+                predicate=record.predicate,
+                value=record.value,
+                evidence=record.evidence,
+                active=record.active,
+            )
         # Existing memory controls still read adaptive_memories.  A temporary
-        # compatibility dual write keeps those controls correct during cutover.
-        store.upsert_adaptive_memory(document)
+        # compatibility dual write keeps those controls correct during cutover
+        # without artificially inflating confirmation_count on read/update.
+        store.upsert_adaptive_memory(dict(document), increment_confirmation=False)
+
+    def search_fts(
+        self, owner_id: str, query: str, *, limit: int = 32
+    ) -> list[tuple[MemoryRecord, float]]:
+        """Run BM25 full-text search across an owner's active SQLite memories."""
+        from memory.personal_graph import PersonalMemoryGraph
+
+        graph = PersonalMemoryGraph()
+        pairs = graph.search_fts_ids(str(owner_id), query, limit=limit)
+        if not pairs:
+            return []
+        results: list[tuple[MemoryRecord, float]] = []
+        for record_id, score in pairs:
+            record = self.get(str(owner_id), record_id)
+            if record is not None and record.active:
+                results.append((record, score))
+        return results
 
     def legacy_documents(self, owner_id: str) -> list[dict[str, Any]]:
         return self._local_store().list_adaptive_memories(str(owner_id))
 
     def list_owner(self, owner_id: str) -> list[MemoryRecord]:
         store = self._local_store()
-        with store._LOCK, store._managed_connection() as connection:
+        with store._LOCK, store._managed_read_connection() as connection:
             rows = connection.execute(
                 "SELECT document_json FROM memory_records WHERE owner_id=?",
                 (str(owner_id),),
@@ -435,6 +465,18 @@ class SQLiteMemoryRepository:
         return list(newest.values())
 
     def get(self, owner_id: str, record_id: str) -> MemoryRecord | None:
+        store = self._local_store()
+        with store._LOCK, store._managed_read_connection() as connection:
+            row = connection.execute(
+                "SELECT document_json FROM memory_records WHERE owner_id=? AND record_id=?",
+                (str(owner_id), str(record_id)),
+            ).fetchone()
+        if row is not None:
+            record = MemoryRecord.from_document(json.loads(row["document_json"]))
+            if record.owner_id == str(owner_id):
+                return record
+        if self.cutover_mode(str(owner_id)) == "unified":
+            return None
         return next(
             (item for item in self.list_owner(owner_id) if item.record_id == record_id),
             None,
@@ -492,7 +534,7 @@ class SQLiteMemoryRepository:
 
     def cutover_mode(self, owner_id: str) -> str:
         store = self._local_store()
-        with store._LOCK, store._managed_connection() as connection:
+        with store._LOCK, store._managed_read_connection() as connection:
             row = connection.execute(
                 "SELECT mode FROM memory_owner_cutovers WHERE owner_id=?",
                 (str(owner_id),),
@@ -533,9 +575,8 @@ class MongoMemoryRepository:
                 "$set": {
                     key: value
                     for key, value in document.items()
-                    if key not in {"_id", "created_at", "confirmation_count"}
+                    if key not in {"_id", "created_at"}
                 },
-                "$inc": {"confirmation_count": 1},
                 "$setOnInsert": {"created_at": document["created_at"]},
             },
             upsert=True,
@@ -573,6 +614,15 @@ class MongoMemoryRepository:
         return list(newest.values())
 
     def get(self, owner_id: str, record_id: str) -> MemoryRecord | None:
+        document = self._database().unified_memories.find_one(
+            {"owner_id": str(owner_id), "record_id": str(record_id)}
+        )
+        if document is not None:
+            record = MemoryRecord.from_document(document)
+            if record.owner_id == str(owner_id):
+                return record
+        if self.cutover_mode(str(owner_id)) == "unified":
+            return None
         return next(
             (item for item in self.list_owner(owner_id) if item.record_id == record_id),
             None,
@@ -1466,6 +1516,127 @@ class MemoryService:
             "owner_id": owner_id,
             "comparisons": comparisons,
             "match": all(item["match"] for item in comparisons),
+        }
+
+    # ── Muse/Dot-style FTS5 search, entity graph, and ongoing threads ─────
+
+    @staticmethod
+    def _personal_graph():
+        from memory.personal_graph import PersonalMemoryGraph
+
+        return PersonalMemoryGraph()
+
+    def search_fulltext(
+        self, owner_id: str, query: str, *, limit: int = 12
+    ) -> list[MemoryRecord]:
+        """Fast BM25 FTS5 recall with graceful fallback for non-SQLite repos."""
+        search_fn = getattr(self.repository, "search_fts", None)
+        if callable(search_fn):
+            hits = search_fn(str(owner_id), query, limit=limit)
+            if hits:
+                return [record for record, _score in hits]
+        return [
+            hit.record
+            for hit in self.retrieve(
+                str(owner_id), query, limit=limit, explicit_search=True
+            ).hits
+        ]
+
+    def upsert_entity(self, owner_id: str, **kwargs):
+        return self._personal_graph().upsert_entity(str(owner_id), **kwargs)
+
+    def link_entity(
+        self,
+        owner_id: str,
+        entity_id: str,
+        record_id: str,
+        *,
+        relation: str = "mentions",
+    ) -> None:
+        self._personal_graph().link_entity(
+            str(owner_id), entity_id, record_id, relation=relation
+        )
+
+    def list_entities(self, owner_id: str, *, kind: str | None = None, limit: int = 50):
+        return self._personal_graph().list_entities(
+            str(owner_id), kind=kind, limit=limit
+        )
+
+    def search_entities(self, owner_id: str, query: str, *, limit: int = 10):
+        return self._personal_graph().search_entities(str(owner_id), query, limit=limit)
+
+    def upsert_thread(self, owner_id: str, **kwargs):
+        return self._personal_graph().upsert_thread(str(owner_id), **kwargs)
+
+    def resolve_thread_loop(self, owner_id: str, thread_id: str, loop_text: str):
+        return self._personal_graph().resolve_thread_loop(
+            str(owner_id), thread_id, loop_text
+        )
+
+    def list_threads(
+        self, owner_id: str, *, status: str | None = "active", limit: int = 20
+    ):
+        return self._personal_graph().list_threads(
+            str(owner_id), status=status, limit=limit
+        )
+
+    def build_dossier(
+        self,
+        owner_id: str,
+        query: str = "",
+        *,
+        profile: Mapping[str, Any] | None = None,
+        limit: int = 6,
+    ) -> dict[str, Any]:
+        """Build a bounded, Muse/Dot-style personal context dossier for one turn."""
+        owner = str(owner_id)
+        graph = self._personal_graph()
+        core_records = [
+            rec
+            for rec in self.inspect(owner)
+            if rec.tier is MemoryTier.CORE and rec.active
+        ][:limit]
+        profile_facts = self.profile_records(owner, profile or {}) if profile else ()
+        hits = (
+            self.retrieve(
+                owner,
+                query,
+                limit=limit,
+                supplemental_records=profile_facts,
+            ).hits
+            if str(query or "").strip()
+            else ()
+        )
+        hit_ids = [item.record.record_id for item in hits]
+        entities_by_id = {
+            e.entity_id: e for e in graph.entities_for_records(owner, hit_ids)
+        }
+        if str(query or "").strip():
+            for entity in graph.search_entities(owner, query, limit=limit):
+                entities_by_id.setdefault(entity.entity_id, entity)
+        active_threads = graph.list_threads(owner, status="active", limit=limit)
+        return {
+            "owner_id": owner,
+            "core_facts": [
+                {
+                    "predicate": r.predicate,
+                    "value": r.value,
+                    "subject": r.canonical_subject,
+                }
+                for r in core_records
+            ],
+            "relevant_memories": [
+                {
+                    "record_id": item.record.record_id,
+                    "tier": item.record.tier.value,
+                    "predicate": item.record.predicate,
+                    "value": item.record.value,
+                    "score": round(item.score, 3),
+                }
+                for item in hits
+            ],
+            "mentioned_entities": [e.as_dict() for e in entities_by_id.values()],
+            "active_threads": [t.as_dict() for t in active_threads],
         }
 
 

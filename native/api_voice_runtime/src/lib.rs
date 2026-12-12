@@ -155,6 +155,7 @@ struct ActiveRequest {
 
 #[derive(Clone)]
 struct CachedResponse {
+    owner_id: String,
     response: Value,
     expires_at_ms: i64,
 }
@@ -264,10 +265,16 @@ impl ApiRequestCoordinator {
             .map_err(|_| runtime_error("api coordinator lock poisoned"))?;
         Self::prune(&mut state, now_ms, self.response_capacity);
         if let Some(cached) = state.responses.get(request_id).cloned() {
+            if cached.owner_id != owner_id {
+                return Err(permission_error("api_request_owner_mismatch"));
+            }
             state.metrics.replays = state.metrics.replays.saturating_add(1);
             return json_string(&json!({"outcome": "replay", "response": cached.response}));
         }
-        if state.active.contains_key(request_id) {
+        if let Some(active) = state.active.get(request_id) {
+            if active.owner_id != owner_id {
+                return Err(permission_error("api_request_owner_mismatch"));
+            }
             return json_string(&json!({"outcome": "in_progress"}));
         }
         if state.active.len() >= self.capacity {
@@ -317,10 +324,12 @@ impl ApiRequestCoordinator {
         if active.lease_token != lease_token {
             return Err(permission_error("api_request_lease_stale"));
         }
+        let owner_id = active.owner_id.clone();
         Self::remove_active(&mut state, request_id);
         state.responses.insert(
             request_id.to_owned(),
             CachedResponse {
+                owner_id,
                 response,
                 expires_at_ms: now_ms.saturating_add(cache_ttl_ms.clamp(1_000, 86_400_000)),
             },

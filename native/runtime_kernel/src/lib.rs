@@ -334,7 +334,7 @@ fn normalize_text_inner(value: &str) -> PyResult<String> {
     if value.contains('\0') {
         return Err(value_error("text_contains_nul"));
     }
-    let normalized: String = value.nfc().collect();
+    let normalized: String = value.replace("\r\n", "\n").nfc().collect();
     let mut output = String::with_capacity(normalized.len());
     for character in normalized.chars() {
         match character {
@@ -350,7 +350,7 @@ fn normalize_text_inner(value: &str) -> PyResult<String> {
     }
     let mut lines = Vec::new();
     let mut blank_count = 0;
-    for line in output.replace("\r\n", "\n").lines() {
+    for line in output.lines() {
         let clean = line.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean.is_empty() {
             blank_count += 1;
@@ -705,7 +705,16 @@ fn sensitive_patterns() -> &'static [Regex] {
 fn redact_string(value: &str) -> String {
     let mut clean = value.to_owned();
     for (index, pattern) in sensitive_patterns().iter().enumerate() {
-        clean = if !(2..=4).contains(&index) {
+        clean = if index == 4 {
+            pattern
+                .replace_all(&clean, |captures: &Captures<'_>| {
+                    format!(
+                        "{}[REDACTED]@",
+                        captures.get(1).map_or("", |item| item.as_str())
+                    )
+                })
+                .into_owned()
+        } else if !(2..=3).contains(&index) {
             pattern
                 .replace_all(&clean, |captures: &Captures<'_>| {
                     format!(

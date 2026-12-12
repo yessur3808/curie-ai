@@ -4,14 +4,36 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime as _dt, timedelta
 import json
 import os
 import re
-from typing import Any, Callable, Iterable, Mapping, Optional
-from zoneinfo import ZoneInfo
+from typing import Any, Callable, Iterable, Optional
 
+from agent.intents import calendar_intent as _calendar_intent
+from agent.intents import home_intent as _home_intent
+from agent.intents.calendar_intent import (
+    analytics_days as _analytics_days,
+    calendar_window as _calendar_window,
+    natural_calendar_create as _natural_calendar_create,
+)
+from agent.intents.home_intent import (
+    corrective_home_request as _corrective_home_request,
+    home_alias_request as _home_alias_request,
+    home_control_params as _home_control_params,
+    home_control_request as _home_control_request,
+    home_status_target as _home_status_target,
+    home_target as _home_target,
+    is_home_group_target as _is_home_group_target,
+    pronoun_kind as _pronoun_kind,
+    recent_explicit_home_targets as _recent_explicit_home_targets,
+    retry_home_request as _retry_home_request,
+)
 from agent.understanding.taxonomy import INTENT_TAXONOMY
+
+_calendar_timezone = _calendar_intent.calendar_timezone
+_split_home_targets = _home_intent.split_home_targets
+datetime = _dt
 
 
 @dataclass
@@ -218,6 +240,7 @@ TOOL_PARAMETER_SPECS: dict[str, ParameterSpec] = {
         + (("service_type", "1"),)
     ),
     "weather": ParameterSpec(required=("query",), validators=(("query", _NONEMPTY),)),
+    "schwab_portfolio": ParameterSpec(),
     "research": ParameterSpec(required=("query",), validators=(("query", _NONEMPTY),)),
     "inspect_project": ParameterSpec(
         defaults=(("path", "."),), validators=(("path", _PATH),)
@@ -419,453 +442,6 @@ def _project_name(text: str) -> Optional[str]:
         re.I,
     )
     return match.group(1) if match else None
-
-
-def _calendar_timezone(timezone_name=None):
-    for name in (timezone_name, os.getenv("DEFAULT_TIMEZONE"), "UTC"):
-        if not name:
-            continue
-        try:
-            return ZoneInfo(str(name))
-        except (ValueError, KeyError):
-            continue
-
-
-def _calendar_window(label: str, timezone_name=None) -> tuple[str, str]:
-    """Resolve local calendar windows; named weeks use ISO Monday boundaries."""
-    tz = _calendar_timezone(timezone_name)
-    now = datetime.now(tz)
-    folded = label.casefold()
-    if "tomorrow" in folded:
-        start = (now + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        end = start + timedelta(days=1)
-    elif re.search(r"\b(?:this|next)\s+week\b", folded):
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        start -= timedelta(days=start.weekday())
-        if re.search(r"\bnext\s+week\b", folded):
-            start += timedelta(days=7)
-        end = start + timedelta(days=7)
-    elif re.search(r"\b(?:week|seven days|next 7 days)\b", folded):
-        start = now
-        end = now + timedelta(days=7)
-    elif re.search(r"\b(?:this|next)\s+month\b", folded):
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if re.search(r"\bnext\s+month\b", folded):
-            start = (start + timedelta(days=32)).replace(day=1)
-        end = (start + timedelta(days=32)).replace(day=1)
-    elif re.search(r"\b(?:month|next 30 days)\b", folded):
-        start = now
-        end = now + timedelta(days=30)
-    elif "today" in folded:
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        end = start + timedelta(days=1)
-    else:
-        start = now
-        end = now + timedelta(days=7)
-    return start.isoformat(), end.isoformat()
-
-
-def _analytics_days(label: str) -> int:
-    if re.search(r"\b(?:7\s*days?|one\s+week|past\s+week|last\s+week)\b", label, re.I):
-        return 7
-    if re.search(
-        r"\b(?:90\s*days?|three\s+months?|past\s+quarter|last\s+quarter)\b", label, re.I
-    ):
-        return 90
-    return 30
-
-
-def _natural_calendar_create(command: str, timezone_name=None) -> ToolRequest | None:
-    """Parse common one-hour event phrasing; ambiguous writes remain clarifications."""
-    match = re.fullmatch(
-        r"(?:please\s+)?(?:add|schedule|create|put)\s+(?:an?\s+)?"
-        r"(?P<title>.+?)\s+"
-        r"(?P<day>today|tomorrow|on\s+\d{4}-\d{2}-\d{2})\s+"
-        r"at\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?"
-        r"(?:\s+(?:on|to|in)\s+(?:my\s+)?(?:google\s+)?calendar)?"
-        r"(?:\s+for\s+(?P<duration>\d{1,3})\s*(?P<unit>minutes?|hours?))?"
-        r"[.!?]?",
-        command.strip(),
-        re.I | re.S,
-    )
-    if not match or not re.search(
-        r"\b(?:calendar|event|appointment|meeting|call|consultation|reservation)\b",
-        command,
-        re.I,
-    ):
-        return None
-    tz = _calendar_timezone(timezone_name)
-    timezone_name = tz.key
-    now = datetime.now(tz)
-    day = match.group("day").casefold()
-    if day == "tomorrow":
-        event_date = (now + timedelta(days=1)).date()
-    elif day == "today":
-        event_date = now.date()
-    else:
-        try:
-            event_date = datetime.strptime(day.removeprefix("on "), "%Y-%m-%d").date()
-        except ValueError:
-            return ToolRequest(
-                "clarify", {"message": "What valid calendar date should I use?"}
-            )
-    hour = int(match.group("hour"))
-    minute = int(match.group("minute") or 0)
-    ampm = (match.group("ampm") or "").casefold()
-    if ampm and not 1 <= hour <= 12:
-        return ToolRequest("clarify", {"message": "What start time should I use?"})
-    if ampm == "pm" and hour != 12:
-        hour += 12
-    elif ampm == "am" and hour == 12:
-        hour = 0
-    if hour > 23 or minute > 59:
-        return ToolRequest("clarify", {"message": "What start time should I use?"})
-    start = datetime.combine(event_date, datetime.min.time(), tzinfo=tz).replace(
-        hour=hour, minute=minute
-    )
-    # Never silently pick a repeated time or normalize a nonexistent DST time.
-    utc = ZoneInfo("UTC")
-    if (
-        start.astimezone(utc).astimezone(tz).replace(tzinfo=None)
-        != start.replace(tzinfo=None)
-        or start.replace(fold=0).utcoffset() != start.replace(fold=1).utcoffset()
-    ):
-        return ToolRequest(
-            "clarify",
-            {
-                "message": "That local time is skipped or repeated by a daylight-saving change. Which unambiguous time should I use?"
-            },
-        )
-    duration = int(match.group("duration") or 1)
-    if match.group("unit") and match.group("unit").casefold().startswith("minute"):
-        delta = timedelta(minutes=duration)
-    else:
-        delta = timedelta(hours=duration)
-    if delta <= timedelta(0) or delta > timedelta(days=1):
-        return ToolRequest(
-            "clarify", {"message": "How long should the calendar event be?"}
-        )
-    title = re.sub(
-        r"\s+(?:on|to|in)\s+(?:my\s+)?(?:google\s+)?calendar\s*$",
-        "",
-        match.group("title"),
-        flags=re.I,
-    ).strip()
-    return ToolRequest(
-        "calendar_create",
-        {
-            "summary": title,
-            "start": start.isoformat(),
-            "end": (start.astimezone(utc) + delta).astimezone(tz).isoformat(),
-            "timezone": timezone_name,
-            "description": "",
-            "location": "",
-        },
-        needs_approval=True,
-        explanation=f"add {title!r} to Google Calendar at {start.isoformat()}",
-    )
-
-
-def _home_target(value: str) -> str:
-    target = re.sub(r"^[\s,]*(?:the\s+)?", "", value.strip(), flags=re.I)
-    target = re.sub(
-        r"[\s,]*(?:please|now|for me|at home|in the house|too|also|as well)[.!?\s]*$",
-        "",
-        target,
-        flags=re.I,
-    )
-    # Natural descriptions often put the actual product name at the end:
-    # "the stand light which is called the DreamView".
-    named = re.search(
-        r"\b(?:which\s+is\s+)?(?:called|named)\s+(?:the\s+)?(.+)$", target, re.I
-    )
-    if named:
-        target = named.group(1)
-    return target.strip(" \t.,!?\"'“”‘’")
-
-
-def _is_home_group_target(value: str) -> bool:
-    """Return whether a target names a bounded device category, not one device."""
-    words = [
-        word
-        for word in _home_target(value).casefold().split()
-        if word not in {"all", "every", "each", "both", "the", "my", "our"}
-    ]
-    return words in (["light"], ["lights"], ["lamp"], ["lamps"], ["bulb"], ["bulbs"])
-
-
-def _home_status_target(value: str) -> str:
-    """Normalize natural whole-light phrases for a live inventory read."""
-    target = _home_target(value)
-    if re.fullmatch(
-        r"(?:both(?:\s+of)?|all|every|each)\s+(?:(?:the|my|our)\s+)?"
-        r"(?:(?:controllable|connected|available|known|smart)\s+)?"
-        r"(?:lights?|lamps?|bulbs?)",
-        target,
-        re.I,
-    ):
-        return "all lights"
-    return target
-
-
-def _split_home_targets(value: str) -> list[str]:
-    """Split an explicit list while preserving the single-target API."""
-    target = _home_target(value)
-    parts = [
-        _home_target(part)
-        for part in re.split(r"\s*(?:,|\band\b|&)\s*", target, flags=re.I)
-        if part.strip()
-    ]
-    return [part for part in parts if part]
-
-
-def _home_control_params(target: str, state: str) -> dict[str, Any]:
-    targets = _split_home_targets(target)
-    if len(targets) > 1:
-        return {"target": "", "targets": targets, "state": state, "provider": ""}
-    return {
-        "target": targets[0] if targets else _home_target(target),
-        "state": state,
-        "provider": "",
-    }
-
-
-def _home_alias_request(command: str) -> ToolRequest | None:
-    """Recognize explicit owner instructions that teach Curie a device alias."""
-    patterns = (
-        r"^(?:please\s+)?call\s+(?P<device>.+?)\s+(?P<quote>[\"'])(?P<alias>(?:(?!(?P=quote)).)+)(?P=quote)[.!?]?$",
-        r"^(?P<device>.+?)\s+is\s+(?:the\s+)?(?P<alias>.+?)\s*,?\s*(?:please\s+)?(?:correlate|remember|associate|map)\b.+$",
-        r"^(?:please\s+)?(?:remember|correlate|associate|map)\s+(?:that\s+)?(?P<device>.+?)\s+(?:is|means|with|to)\s+(?:the\s+)?(?P<alias>.+?)[.!?]?$",
-    )
-    for pattern in patterns:
-        match = re.fullmatch(pattern, command.strip(), re.I | re.S)
-        if not match:
-            continue
-        device = _home_target(match.group("device"))
-        if match.groupdict().get("quote"):
-            # Explicit delimiters make the enclosed name literal, not request prose.
-            alias = match.group("alias").strip()
-        else:
-            alias = _home_target(match.group("alias"))
-            alias = re.sub(
-                r"\s+(?:when|from now on|in the future)\b.*$", "", alias, flags=re.I
-            ).strip(" \t.,!?")
-        params, error = validate_tool_request(
-            "home_alias", {"device": device, "alias": alias}
-        )
-        return (
-            ToolRequest("clarify", {"message": error})
-            if error
-            else ToolRequest(
-                "home_alias",
-                params or {},
-                explanation=f"remember {alias!r} as an alias for {device!r}",
-            )
-        )
-    # With no delimiter, neither the final word nor a capitalization heuristic
-    # can establish where an arbitrary device name ends. Never persist a guess.
-    if re.fullmatch(
-        r"(?:please\s+)?call\s+.+\s+[\w.\"'-]{2,64}[.!?]?", command.strip(), re.I
-    ):
-        return ToolRequest(
-            "clarify",
-            {
-                "message": (
-                    "Please put the new alias in matching quotes so I can distinguish it from "
-                    'the device name, for example: Call the desk lamp "Reading Light".'
-                )
-            },
-        )
-    return None
-
-
-def _home_control_request(command: str) -> ToolRequest | None:
-    polite = (
-        r"(?:(?:please|could you|can(?: you)?|would you)\s+)?"
-        r"(?:(?:go ahead and|go on and)\s+)?"
-    )
-    kill = re.fullmatch(
-        rf"^{polite}kill\s+(?:all\s+|the\s+)?(?P<target>.+?)(?:\s+please)?[.!?]?$",
-        command.strip(),
-        re.I | re.S,
-    )
-    if kill:
-        target = _home_target(kill.group("target"))
-        params, error = validate_tool_request(
-            "home_control", _home_control_params(target, "off")
-        )
-        return (
-            ToolRequest("clarify", {"message": error})
-            if error
-            else ToolRequest(
-                "home_control", params or {}, explanation=f"turn {target} off"
-            )
-        )
-    patterns = (
-        rf"^{polite}(?P<target>.+?)\s+(?:can\s+)?(?:stay|remain)\s+"
-        rf"(?P<state>on|off)(?:\s+please)?[.!?]?$",
-        rf"^{polite}(?:turn|switch|power)\s+(?P<state>on|off)\s+(?P<target>.+)$",
-        rf"^{polite}(?:turn|switch|power)\s+(?P<target>.+?)\s+(?P<state>on|off)(?:\s+please)?[.!?]?$",
-    )
-    for pattern in patterns:
-        match = re.fullmatch(pattern, command.strip(), re.I | re.S)
-        if not match:
-            continue
-        target = _home_target(match.group("target"))
-        if _pronoun_kind(target):
-            return ToolRequest(
-                "clarify",
-                {"message": "Which home device should I control? Please use its name."},
-            )
-        state = match.group("state").casefold()
-        params, error = validate_tool_request(
-            "home_control", _home_control_params(target, state)
-        )
-        return (
-            ToolRequest("clarify", {"message": error})
-            if error
-            else ToolRequest(
-                "home_control", params or {}, explanation=f"turn {target} {state}"
-            )
-        )
-    return None
-
-
-def _pronoun_kind(target: str) -> str | None:
-    normalized = _home_target(target).casefold()
-    if not normalized or normalized in {
-        "it",
-        "that",
-        "that one",
-        "this",
-        "this one",
-        "device",
-        "the device",
-    }:
-        return "singular"
-    if normalized in {
-        "them",
-        "those",
-        "those devices",
-        "these",
-        "these devices",
-        "both",
-        "both devices",
-        "both of them",
-        "all of them",
-        "those two",
-        "these two",
-    }:
-        return "plural"
-    return None
-
-
-def _recent_explicit_home_targets(history: Iterable[Any] | None) -> list[str]:
-    """Recover the most recent explicitly named device set from user turns."""
-    for item in reversed(list(history or [])[-8:]):
-        if isinstance(item, Mapping):
-            role, content = item.get("role"), item.get("content")
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            role, content = item[0], item[1]
-        else:
-            continue
-        if str(role).casefold() != "user" or not isinstance(content, str):
-            continue
-        previous = classify_request(content)
-        if previous and previous.action in {"home_status", "home_control"}:
-            targets = [
-                _home_target(str(value)) for value in previous.params.get("targets", ())
-            ]
-            target = _home_target(str(previous.params.get("target") or ""))
-            if target:
-                targets.insert(0, target)
-            targets = [value for value in targets if value and not _pronoun_kind(value)]
-            if targets:
-                return targets
-    return []
-
-
-def _retry_home_request(
-    command: str, history: Iterable[Any] | None
-) -> ToolRequest | None:
-    if not re.fullmatch(
-        r"(?:please\s+)?(?:try|do|send)(?:\s+(?:it|that|the command))?\s+again[.!?]?",
-        command.strip(),
-        re.I,
-    ):
-        return None
-    recent = list(history or [])[-8:]
-    assistant_messages: list[str] = []
-    for item in recent[-4:]:
-        if isinstance(item, Mapping):
-            role, content = item.get("role"), item.get("content")
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            role, content = item[0], item[1]
-        else:
-            continue
-        if str(role).casefold() == "assistant":
-            assistant_messages.append(str(content or ""))
-    assistant_text = " ".join(assistant_messages).casefold()
-    if not re.search(
-        r"didn.?t take effect|still reports|couldn.?t verify|couldn.?t find|can.?t reach|failed|not yet",
-        assistant_text,
-    ):
-        return None
-    for item in reversed(recent):
-        if isinstance(item, Mapping):
-            role, content = item.get("role"), item.get("content")
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            role, content = item[0], item[1]
-        else:
-            continue
-        if str(role).casefold() != "user" or not isinstance(content, str):
-            continue
-        previous = classify_request(content)
-        if previous and previous.action == "home_control":
-            return ToolRequest(
-                "home_control",
-                dict(previous.params),
-                explanation="retry the most recent failed smart-home command",
-            )
-    return None
-
-
-def _corrective_home_request(
-    command: str, history: Iterable[Any] | None
-) -> ToolRequest | None:
-    """Retry a recent device goal when the user reports the opposite state."""
-    report = re.fullmatch(
-        r"(?:the\s+)?(?P<target>.+?)\s+(?:is|stayed|remains?)\s+"
-        r"(?:still\s+)?(?P<state>on|off)[.!?]?",
-        command.strip(),
-        re.I | re.S,
-    )
-    if not report:
-        return None
-    reported_state = report.group("state").casefold()
-    for item in reversed(list(history or [])[-8:]):
-        if isinstance(item, Mapping):
-            role, content = item.get("role"), item.get("content")
-        elif isinstance(item, (tuple, list)) and len(item) >= 2:
-            role, content = item[0], item[1]
-        else:
-            continue
-        if str(role).casefold() != "user" or not isinstance(content, str):
-            continue
-        previous = classify_request(content)
-        if not previous or previous.action != "home_control":
-            continue
-        requested_state = str(previous.params.get("state") or "")
-        if requested_state and requested_state != reported_state:
-            return ToolRequest(
-                "home_control",
-                dict(previous.params),
-                explanation="retry the active smart-home goal after a contradictory state report",
-            )
-        return None
-    return None
 
 
 def _bus_arrivals_requested(text: str) -> bool:
@@ -1712,6 +1288,12 @@ def classify_request(
         candidates.append(ToolRequest("run_tests", {"path": "."}))
     if _bus_arrivals_requested(text):
         candidates.append(ToolRequest("bus_arrivals", {"query": text}))
+    if re.search(
+        r"\b(?:show|check|summarize|review|how is|how's|update me on)\b.{0,60}"
+        r"\b(?:my schwab|schwab portfolio|my stock portfolio|my investment portfolio)\b",
+        lowered,
+    ):
+        candidates.append(ToolRequest("schwab_portfolio", {}))
     if not re.search(
         r"\b(?:weather|storm|rain)\s+(?:metaphor|symbol|imagery)\b|"
         r"\brain(?:ing)?\b.{0,50}\bin (?:the )?"

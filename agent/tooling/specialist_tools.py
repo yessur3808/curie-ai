@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -28,7 +29,15 @@ class SpecialistTool:
         return ToolResult(text=str(result or ""), source=self.name)
 
 
+def _opt_in(env_name: str) -> bool:
+    return os.getenv(env_name, "").strip().casefold() in {"1", "true", "yes"}
+
+
 async def coding(text: str, _context: ToolContext):
+    if not _opt_in("CURIE_ENABLE_LEGACY_CODING_SKILLS"):
+        # Quarantined by default: return None so normal coding questions fall
+        # through cleanly to Curie's primary LLM without executing legacy repo/shell skills.
+        return None
     from agent.skills.coding_assistant import handle_coding_query
 
     return await handle_coding_query(text)
@@ -61,18 +70,24 @@ async def browser(text: str, _context: ToolContext):
 
 
 async def network_analyzer(text: str, _context: ToolContext):
+    if not _opt_in("CURIE_ENABLE_SECURITY_SKILLS"):
+        raise PermissionError("Legacy network_analyzer skill is disabled by default.")
     from agent.skills.network_analyzer import handle_network_analyzer_query
 
     return await handle_network_analyzer_query(text)
 
 
 async def network_scanner(text: str, _context: ToolContext):
+    if not _opt_in("CURIE_ENABLE_SECURITY_SKILLS"):
+        raise PermissionError("Legacy network_scanner skill is disabled by default.")
     from agent.skills.network_scanner import handle_network_scanner_query
 
     return await handle_network_scanner_query(text)
 
 
 async def http_interceptor(text: str, _context: ToolContext):
+    if not _opt_in("CURIE_ENABLE_SECURITY_SKILLS"):
+        raise PermissionError("Legacy http_interceptor skill is disabled by default.")
     from agent.skills.http_interceptor import handle_http_interceptor_query
 
     return await handle_http_interceptor_query(text)
