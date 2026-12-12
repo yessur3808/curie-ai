@@ -15,6 +15,7 @@ import socket
 import socketserver
 import stat
 import struct
+import threading
 
 from llm.chat_prompt import ChatPrompt, as_chat_prompt
 
@@ -228,7 +229,12 @@ class Handler(socketserver.BaseRequestHandler):
         try:
             payload = receive(self.request)
             streaming = isinstance(payload, dict) and payload.get("stream") is True
-            from llm.manager import ask_llm, llama_models_cache, MAX_MODELS_IN_CACHE
+            from llm.manager import (
+                MAX_MODELS_IN_CACHE,
+                ask_llm,
+                llama_models_cache,
+                memory_status,
+            )
 
             if isinstance(payload, dict) and payload.get("operation") == "status":
                 send(
@@ -244,6 +250,7 @@ class Handler(socketserver.BaseRequestHandler):
                             if getattr(model, "_curie_gpu_layers", 0) != 0
                         ],
                         "serialized": True,
+                        **memory_status(),
                     },
                 )
                 return
@@ -274,6 +281,45 @@ class Handler(socketserver.BaseRequestHandler):
                 pass
 
 
+def _apply_worker_niceness() -> None:
+    """Lower worker CPU priority slightly so OS, SSH, and UI stay responsive."""
+    raw = os.getenv("CURIE_INFERENCE_NICE", "5").strip()
+    if not raw:
+        return
+    try:
+        delta = max(0, min(19, int(raw)))
+        if delta > 0 and hasattr(os, "nice"):
+            os.nice(delta)
+    except (OSError, ValueError):
+        pass
+
+
+def _start_idle_reaper(stop_event: threading.Event) -> threading.Thread | None:
+    """Periodically unload idle GGUF/NPU models to return unified RAM to the host."""
+    try:
+        idle_seconds = float(os.getenv("LLM_IDLE_UNLOAD_SECONDS", "0"))
+    except (TypeError, ValueError):
+        idle_seconds = 0.0
+    if idle_seconds <= 0:
+        return None
+    interval = min(30.0, max(5.0, idle_seconds / 4.0))
+
+    def _reaper() -> None:
+        from llm.accelerators import unload_idle_npu
+        from llm.manager import unload_idle_models
+
+        while not stop_event.wait(interval):
+            try:
+                unload_idle_models(idle_seconds)
+                unload_idle_npu(idle_seconds)
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_reaper, daemon=True, name="llm-idle-reaper")
+    thread.start()
+    return thread
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", required=True)
@@ -296,11 +342,17 @@ def main():
     os.environ["CURIE_INFERENCE_WORKER"] = "1"
     os.environ["CURIE_INFERENCE_SOCKET"] = str(path)
     os.umask(0o077)
+    _apply_worker_niceness()
+    stop_reaper = threading.Event()
+    reaper = _start_idle_reaper(stop_reaper)
     with Gateway(str(path), Handler) as server:
         print("Curie private inference gateway ready", flush=True)
         try:
             server.serve_forever(poll_interval=0.2)
         finally:
+            stop_reaper.set()
+            if reaper is not None:
+                reaper.join(timeout=2)
             path.unlink(missing_ok=True)
             os.close(lock_fd)
 

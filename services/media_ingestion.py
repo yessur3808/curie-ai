@@ -42,6 +42,8 @@ _AUDIO_SUFFIXES = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".opus", ".oga", ".w
 _DOCUMENT_SUFFIXES = _TEXT_SUFFIXES | {".pdf", ".docx", ".odt"}
 _vision_model = None
 _vision_lock = threading.Lock()
+_vision_last_used = 0.0
+_vision_reaper_timer: threading.Timer | None = None
 _media_slots = threading.BoundedSemaphore(
     max(1, int(os.getenv("MEDIA_CONCURRENCY_LIMIT", "1")))
 )
@@ -173,9 +175,54 @@ async def _extract_scanned_pdf(path: str, request: str) -> str:
         )
 
 
+def _schedule_vision_unload() -> None:
+    global _vision_reaper_timer
+    try:
+        idle_secs = float(os.getenv("VISION_IDLE_UNLOAD_SECONDS", "300"))
+    except (TypeError, ValueError):
+        idle_secs = 0.0
+    if idle_secs <= 0:
+        return
+    if _vision_reaper_timer is not None:
+        _vision_reaper_timer.cancel()
+    timer = threading.Timer(idle_secs, unload_idle_vision_model, args=(idle_secs,))
+    timer.daemon = True
+    timer.start()
+    _vision_reaper_timer = timer
+
+
+def unload_idle_vision_model(idle_seconds: float | None = None) -> bool:
+    """Close the local vision model after inactivity to free ~3 GiB RAM."""
+    global _vision_model, _vision_last_used
+    if idle_seconds is None:
+        try:
+            idle_seconds = float(os.getenv("VISION_IDLE_UNLOAD_SECONDS", "300"))
+        except (TypeError, ValueError):
+            idle_seconds = 0.0
+    if idle_seconds <= 0:
+        return False
+    if not _vision_lock.acquire(blocking=False):
+        return False
+    try:
+        if _vision_model is None:
+            return False
+        if _vision_last_used and (time.monotonic() - _vision_last_used) < idle_seconds:
+            return False
+        model = _vision_model
+        _vision_model = None
+        _vision_last_used = 0.0
+        if hasattr(model, "close"):
+            model.close()
+        logger.info("Unloaded idle vision model to reclaim RAM")
+        return True
+    finally:
+        _vision_lock.release()
+
+
 def _load_vision_model():
-    global _vision_model
+    global _vision_model, _vision_last_used
     if _vision_model is not None:
+        _vision_last_used = time.monotonic()
         return _vision_model
     model_path = os.getenv("VISION_MODEL_PATH", "").strip()
     mmproj_path = os.getenv("VISION_MMPROJ_PATH", "").strip()
@@ -189,18 +236,25 @@ def _load_vision_model():
             from llama_cpp import Llama
             from llama_cpp.llama_chat_format import Qwen25VLChatHandler
 
+            vision_threads = max(1, int(os.getenv("VISION_THREADS", "4")))
             handler = Qwen25VLChatHandler(clip_model_path=mmproj_path, verbose=False)
             _vision_model = Llama(
                 model_path=model_path,
                 chat_handler=handler,
                 n_ctx=int(os.getenv("VISION_CONTEXT_SIZE", "4096")),
-                n_gpu_layers=int(os.getenv("VISION_N_GPU_LAYERS", "-1")),
+                n_threads=vision_threads,
+                n_threads_batch=vision_threads,
+                n_gpu_layers=int(os.getenv("VISION_N_GPU_LAYERS", "0")),
+                use_mmap=True,
+                use_mlock=False,
                 verbose=False,
             )
+        _vision_last_used = time.monotonic()
     return _vision_model
 
 
 def _analyze_image_sync(path: str, prompt: str) -> str:
+    global _vision_last_used
     model = _load_vision_model()
     if model is None:
         raise RuntimeError(
@@ -212,26 +266,29 @@ def _analyze_image_sync(path: str, prompt: str) -> str:
         raise ValueError("Image exceeds the configured size limit")
     mime = mimetypes.guess_type(source.name)[0] or "image/jpeg"
     encoded = base64.b64encode(source.read_bytes()).decode("ascii")
-    response = model.create_chat_completion(
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": prompt
-                        or "Describe this image accurately and concisely.",
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime};base64,{encoded}"},
-                    },
-                ],
-            }
-        ],
-        temperature=0.1,
-        max_tokens=512,
-    )
+    with _vision_lock:
+        response = model.create_chat_completion(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": prompt
+                            or "Describe this image accurately and concisely.",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                        },
+                    ],
+                }
+            ],
+            temperature=0.1,
+            max_tokens=512,
+        )
+        _vision_last_used = time.monotonic()
+    _schedule_vision_unload()
     return str(response["choices"][0]["message"]["content"]).strip()
 
 

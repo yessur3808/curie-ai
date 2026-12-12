@@ -8,6 +8,8 @@ import logging
 import hashlib
 import time
 import gc
+import ctypes
+import inspect
 from collections import OrderedDict
 from threading import Event, Lock, Thread
 from dotenv import load_dotenv
@@ -19,8 +21,10 @@ if TYPE_CHECKING:
     from llama_cpp import Llama
 
 try:
+    import llama_cpp as _llama_cpp
     from llama_cpp import Llama
 except ImportError:
+    _llama_cpp = None  # type: ignore
     Llama = None  # type: ignore
 
 # Load environment variables from .env
@@ -49,6 +53,7 @@ llm_config = {
 # Cache for loaded llama models
 llama_models_cache = OrderedDict()
 _model_inference_locks: dict[str, Lock] = {}
+_model_last_used: dict[str, float] = {}
 
 # Response cache: {prompt_hash: (response, timestamp)}
 # TTL: 300 seconds (5 minutes), max_size: 100 entries
@@ -75,6 +80,147 @@ _background_preload_started = False  # True only when start_background_preload()
 _PRELOAD_WAIT_TIMEOUT = 300  # seconds
 
 
+def _trim_process_memory() -> None:
+    """Run Python GC and return freed heap pages to the OS on glibc/Linux."""
+    gc.collect()
+    if os.name != "posix":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    except Exception:
+        pass
+
+
+def _available_ram_bytes() -> int | None:
+    """Return Linux MemAvailable in bytes, or None when unavailable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _min_free_ram_bytes() -> int:
+    return max(0, _get_int_env("LLM_MIN_FREE_RAM_MB", 0)) * 1024 * 1024
+
+
+def _estimated_model_ram_bytes(model_bytes: int) -> int:
+    """Estimate resident RAM needed for weights plus KV/compute overhead."""
+    if model_bytes <= 0:
+        return 0
+    return int(model_bytes * 1.15)
+
+
+def _has_ram_headroom(model_bytes: int) -> bool:
+    """Return False when loading *model_bytes* would breach LLM_MIN_FREE_RAM_MB."""
+    min_free = _min_free_ram_bytes()
+    if min_free <= 0 or model_bytes <= 0:
+        return True
+    avail = _available_ram_bytes()
+    if avail is None:
+        return True
+    return (avail - _estimated_model_ram_bytes(model_bytes)) >= min_free
+
+
+def _close_cached_model(model_name: str, model: object) -> None:
+    _model_last_used.pop(model_name, None)
+    lock = _model_inference_locks.pop(model_name, None)
+    if lock is not None:
+        with lock:
+            if hasattr(model, "close"):
+                model.close()
+    elif hasattr(model, "close"):
+        model.close()
+
+
+def unload_idle_models(idle_seconds: float | None = None) -> list[str]:
+    """Unload cached models that have been idle longer than *idle_seconds*.
+
+    Never blocks or interrupts a model currently executing inference.
+    """
+    if idle_seconds is None:
+        try:
+            idle_seconds = float(os.getenv("LLM_IDLE_UNLOAD_SECONDS", "0"))
+        except (TypeError, ValueError):
+            idle_seconds = 0.0
+    if idle_seconds <= 0:
+        return []
+
+    unloaded: list[str] = []
+    now = time.monotonic()
+    if not _model_lazy_lock.acquire(blocking=False):
+        return []
+    try:
+        for name in list(llama_models_cache):
+            last_used = _model_last_used.get(name)
+            if last_used is None:
+                _model_last_used[name] = now
+                continue
+            if now - last_used < idle_seconds:
+                continue
+            inf_lock = _model_inference_locks.get(name)
+            acquired = False
+            if inf_lock is not None:
+                acquired = inf_lock.acquire(blocking=False)
+                if not acquired:
+                    continue
+            try:
+                model = llama_models_cache.pop(name, None)
+                _model_last_used.pop(name, None)
+                _model_inference_locks.pop(name, None)
+                if model is not None and hasattr(model, "close"):
+                    model.close()
+                try:
+                    from services.runtime_kernel import model_supervisor
+
+                    supervisor = model_supervisor()
+                    if supervisor is not None:
+                        supervisor.remove(name, False)
+                except Exception:
+                    pass
+                unloaded.append(name)
+            finally:
+                if acquired and inf_lock is not None:
+                    inf_lock.release()
+    finally:
+        _model_lazy_lock.release()
+
+    if unloaded:
+        _trim_process_memory()
+        logger.info("Unloaded idle LLM model(s): %s", ", ".join(unloaded))
+    return unloaded
+
+
+def memory_status() -> dict:
+    """Return non-sensitive memory and tuning telemetry for diagnostics."""
+    avail = _available_ram_bytes()
+    try:
+        idle_secs = float(os.getenv("LLM_IDLE_UNLOAD_SECONDS", "0"))
+    except (TypeError, ValueError):
+        idle_secs = 0.0
+    n_batch, n_ubatch = _model_batch_sizes()
+    return {
+        "resident_model_bytes": _resident_model_bytes(),
+        "max_resident_model_bytes": MAX_RESIDENT_MODEL_BYTES,
+        "mem_available_mb": (
+            round(avail / (1024 * 1024), 1) if avail is not None else None
+        ),
+        "min_free_ram_mb": max(0, _get_int_env("LLM_MIN_FREE_RAM_MB", 0)),
+        "idle_unload_seconds": idle_secs,
+        "kv_cache_type": os.getenv("LLM_KV_CACHE_TYPE", "auto").strip().casefold(),
+        "batch_size": n_batch,
+        "ubatch_size": n_ubatch,
+    }
+
+
 def reset_runtime_state(*, unload_models: bool = False) -> None:
     """Reset mutable inference state for tests and controlled lifecycle restarts."""
     global _response_cache_hits, _response_cache_misses, _last_gc_time
@@ -82,9 +228,17 @@ def reset_runtime_state(*, unload_models: bool = False) -> None:
         _response_cache.clear()
         _response_cache_hits = 0
         _response_cache_misses = 0
-    _model_inference_locks.clear()
     if unload_models:
-        llama_models_cache.clear()
+        with _model_lazy_lock:
+            while llama_models_cache:
+                name, model = llama_models_cache.popitem(last=False)
+                _close_cached_model(name, model)
+            _model_inference_locks.clear()
+            _model_last_used.clear()
+        _trim_process_memory()
+    else:
+        _model_inference_locks.clear()
+        _model_last_used.clear()
     _last_gc_time = 0
 
 
@@ -107,9 +261,7 @@ def _cleanup_excess_models():
     if len(llama_models_cache) > MAX_MODELS_IN_CACHE:
         while len(llama_models_cache) > MAX_MODELS_IN_CACHE:
             model_name, model = llama_models_cache.popitem(last=False)
-            _model_inference_locks.pop(model_name, None)
-            if hasattr(model, "close"):
-                model.close()
+            _close_cached_model(model_name, model)
             try:
                 from services.runtime_kernel import model_supervisor
 
@@ -135,11 +287,12 @@ def _resident_model_bytes() -> int:
 
 
 def _evict_for_shared_worker(preferred_model):
-    """Bound GPU residency, model count, and aggregate checkpoint bytes."""
+    """Bound GPU residency, model count, aggregate bytes, and free-RAM floor."""
     from llm.accelerators import select_llama_gpu_layers
 
     wants_gpu = select_llama_gpu_layers(preferred_model) != 0
     preferred_bytes = _model_file_bytes(preferred_model)
+    evicted_any = False
     while llama_models_cache:
         gpu_names = [
             name
@@ -151,16 +304,22 @@ def _evict_for_shared_worker(preferred_model):
             and preferred_bytes
             and _resident_model_bytes() + preferred_bytes > MAX_RESIDENT_MODEL_BYTES
         )
+        needs_ram_headroom = bool(
+            preferred_bytes and not _has_ram_headroom(preferred_bytes)
+        )
         if wants_gpu and gpu_names:
             old_name = gpu_names[0]
-        elif len(llama_models_cache) >= MAX_MODELS_IN_CACHE or exceeds_byte_budget:
+        elif (
+            len(llama_models_cache) >= MAX_MODELS_IN_CACHE
+            or exceeds_byte_budget
+            or needs_ram_headroom
+        ):
             old_name = next(iter(llama_models_cache))
         else:
             break
         old_model = llama_models_cache.pop(old_name)
-        _model_inference_locks.pop(old_name, None)
-        if hasattr(old_model, "close"):
-            old_model.close()
+        _close_cached_model(old_name, old_model)
+        evicted_any = True
         from services.runtime_kernel import model_supervisor
 
         supervisor = model_supervisor()
@@ -174,7 +333,12 @@ def _evict_for_shared_worker(preferred_model):
             _resident_model_bytes(),
             MAX_RESIDENT_MODEL_BYTES,
         )
-    gc.collect()
+        if needs_ram_headroom:
+            _trim_process_memory()
+    if evicted_any:
+        _trim_process_memory()
+    else:
+        gc.collect()
 
 
 class ResponseCache:
@@ -200,6 +364,7 @@ class ResponseCache:
                 structured.messages,
                 structured.evidence,
                 structured.json_output,
+                structured.json_schema,
                 temperature,
                 max_tokens,
             ],
@@ -225,7 +390,7 @@ class ResponseCache:
         with _response_cache_lock:
             if key in _response_cache:
                 response, timestamp = _response_cache[key]
-                if time.time() - timestamp < _response_cache_ttl:
+                if time.monotonic() - timestamp < _response_cache_ttl:
                     _response_cache_hits += 1
                     logger.debug(f"Response cache hit (key={key[:8]}...)")
                     return response
@@ -249,7 +414,7 @@ class ResponseCache:
             prompt, temperature, max_tokens, model_name, owner_scope
         )
         with _response_cache_lock:
-            _response_cache[key] = (response, time.time())
+            _response_cache[key] = (response, time.monotonic())
             # FIFO eviction when exceeding max size
             while len(_response_cache) > _response_cache_max_size:
                 _response_cache.popitem(last=False)
@@ -257,13 +422,17 @@ class ResponseCache:
     @staticmethod
     def stats() -> dict:
         """Return cache statistics."""
-        total = _response_cache_hits + _response_cache_misses
-        hit_rate = (_response_cache_hits / total * 100) if total > 0 else 0
+        with _response_cache_lock:
+            hits = _response_cache_hits
+            misses = _response_cache_misses
+            size = len(_response_cache)
+        total = hits + misses
+        hit_rate = (hits / total * 100) if total > 0 else 0
         return {
-            "hits": _response_cache_hits,
-            "misses": _response_cache_misses,
+            "hits": hits,
+            "misses": misses,
             "hit_rate_percent": round(hit_rate, 1),
-            "size": len(_response_cache),
+            "size": size,
             "name": "model_responses",
             "owner_scope": "user for conversation; public only for explicitly shared calls",
             "ttl_seconds": _response_cache_ttl,
@@ -327,8 +496,43 @@ def _load_model_with_fallback(
             logger.warning(f"Model file not found: {model_path}")
             continue
 
+        model_bytes = _model_file_bytes(model_name)
+        if model_bytes and not _has_ram_headroom(model_bytes):
+            while llama_models_cache and not _has_ram_headroom(model_bytes):
+                evicted_name, evicted_model = llama_models_cache.popitem(last=False)
+                _close_cached_model(evicted_name, evicted_model)
+                _trim_process_memory()
+                logger.info(
+                    "Evicted %s to reclaim RAM headroom before loading %s",
+                    evicted_name,
+                    model_name,
+                )
+            if not _has_ram_headroom(model_bytes):
+                avail = _available_ram_bytes()
+                logger.warning(
+                    "Skipping %s: insufficient available RAM (%s MiB free, need ~%d MiB + %d MiB headroom)",
+                    model_name,
+                    round(avail / (1024 * 1024), 1) if avail is not None else "unknown",
+                    round(_estimated_model_ram_bytes(model_bytes) / (1024 * 1024)),
+                    round(_min_free_ram_bytes() / (1024 * 1024)),
+                )
+                continue
+
         n_gpu_layers = select_llama_gpu_layers(model_name)
         n_threads = _model_threads(model_name)
+        n_batch, n_ubatch = _model_batch_sizes()
+        use_mmap = os.getenv("LLM_USE_MMAP", "true").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        use_mlock = os.getenv("LLM_USE_MLOCK", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
 
         supervisor = None
         try:
@@ -351,8 +555,11 @@ def _load_model_with_fallback(
                     )
                     continue
                 for evicted in decision.get("evict", []):
-                    llama_models_cache.pop(str(evicted), None)
-                    _model_inference_locks.pop(str(evicted), None)
+                    evicted_model = llama_models_cache.pop(str(evicted), None)
+                    if evicted_model is not None:
+                        _close_cached_model(str(evicted), evicted_model)
+                    else:
+                        _model_inference_locks.pop(str(evicted), None)
         except RuntimeError:
             raise
         except Exception as exc:
@@ -362,23 +569,39 @@ def _load_model_with_fallback(
             layer_attempts.append(0)
         for layers in layer_attempts:
             backend = "GPU/hybrid" if layers != 0 else "CPU"
+            flash_attn = _flash_attention_enabled(layers)
+            kv_kwargs = _kv_cache_kwargs(flash_attn)
             logger.info("Attempting to load model %s using %s", model_name, backend)
             try:
-                model = Llama(
-                    model_path=model_path,
-                    n_ctx=MODEL_CONTEXT_SIZE,
-                    n_threads=n_threads,
-                    n_threads_batch=n_threads,
-                    n_gpu_layers=layers,
-                    flash_attn=_flash_attention_enabled(layers),
-                    offload_kqv=True,
-                    op_offload=True,
-                    verbose=verbose,
-                )
+                llama_kwargs = {
+                    "model_path": model_path,
+                    "n_ctx": MODEL_CONTEXT_SIZE,
+                    "n_batch": n_batch,
+                    "n_ubatch": n_ubatch,
+                    "n_threads": n_threads,
+                    "n_threads_batch": n_threads,
+                    "n_gpu_layers": layers,
+                    "flash_attn": flash_attn,
+                    "offload_kqv": True,
+                    "op_offload": True,
+                    "use_mmap": use_mmap,
+                    "use_mlock": use_mlock,
+                    "verbose": verbose,
+                    **kv_kwargs,
+                }
+                model = Llama(**_filter_llama_kwargs(llama_kwargs))
                 _configure_thinking_template(model)
                 model._curie_gpu_layers = layers
+                _model_last_used[model_name] = time.monotonic()
                 logger.info(
-                    "Successfully loaded model %s using %s", model_name, backend
+                    "Successfully loaded model %s using %s (ctx=%d, threads=%d, batch=%d/%d, kv=%s)",
+                    model_name,
+                    backend,
+                    MODEL_CONTEXT_SIZE,
+                    n_threads,
+                    n_batch,
+                    n_ubatch,
+                    "q8_0" if kv_kwargs else "f16",
                 )
                 if supervisor is not None:
                     supervisor.loaded(
@@ -438,6 +661,57 @@ def _flash_attention_enabled(gpu_layers: int) -> bool:
     if configured in {"0", "false", "no", "off"}:
         return False
     return gpu_layers != 0
+
+
+def _model_batch_sizes() -> tuple[int, int]:
+    """Return bounded prompt batch and micro-batch sizes to prevent prefill stalls."""
+    n_batch = max(32, min(4096, _get_int_env("LLM_BATCH_SIZE", 512)))
+    n_ubatch = max(32, min(n_batch, _get_int_env("LLM_UBATCH_SIZE", 256)))
+    return n_batch, n_ubatch
+
+
+def _kv_cache_kwargs(flash_attn: bool) -> dict[str, int]:
+    """Return quantized KV-cache kwargs when enabled and supported by llama.cpp.
+
+    Quantizing the K/V cache to Q8_0 cuts KV RAM in half with negligible
+    quality impact. In llama.cpp, quantized V cache requires flash attention;
+    without flash attention we only quantize K (or keep F16 in auto mode).
+    """
+    configured = os.getenv("LLM_KV_CACHE_TYPE", "auto").strip().casefold()
+    if configured in {"", "off", "none", "f16", "fp16"}:
+        return {}
+    if _llama_cpp is None:
+        return {}
+    if configured == "auto":
+        if not flash_attn:
+            return {}
+        q8 = getattr(_llama_cpp, "GGML_TYPE_Q8_0", None)
+        return {"type_k": q8, "type_v": q8} if isinstance(q8, int) else {}
+    if configured in {"q8", "q8_0"}:
+        q8 = getattr(_llama_cpp, "GGML_TYPE_Q8_0", None)
+        if not isinstance(q8, int):
+            return {}
+        return {"type_k": q8, "type_v": q8} if flash_attn else {"type_k": q8}
+    if configured in {"q4", "q4_0"}:
+        q4 = getattr(_llama_cpp, "GGML_TYPE_Q4_0", None)
+        if not isinstance(q4, int):
+            return {}
+        return {"type_k": q4, "type_v": q4} if flash_attn else {"type_k": q4}
+    logger.warning("Unknown LLM_KV_CACHE_TYPE=%r; using default F16", configured)
+    return {}
+
+
+def _filter_llama_kwargs(kwargs: dict) -> dict:
+    """Drop kwargs unsupported by the active Llama constructor (or test double)."""
+    if Llama is None:
+        return kwargs
+    try:
+        sig = inspect.signature(Llama)
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
 
 
 MODEL_CONTEXT_SIZE = _get_int_env(
@@ -759,15 +1033,21 @@ def ask_llm(
         from services.runtime_kernel import model_supervisor
 
         supervisor = model_supervisor()
-        while llama_models_cache:
-            name, model = llama_models_cache.popitem(last=False)
-            if hasattr(model, "close"):
-                model.close()
-            _model_inference_locks.pop(name, None)
-            if supervisor is not None:
-                supervisor.remove(name, False)
+        with _model_lazy_lock:
+            while llama_models_cache:
+                name, model = llama_models_cache.popitem(last=False)
+                _close_cached_model(name, model)
+                if supervisor is not None:
+                    supervisor.remove(name, False)
         gc.collect()
-        return ask_ollama(prompt, temperature=temperature, max_tokens=max_tokens)
+        alt_response = ask_ollama(
+            prompt, temperature=temperature, max_tokens=max_tokens
+        )
+        return (
+            alt_response
+            if getattr(prompt, "json_output", False)
+            else _sanity_filter_response(alt_response)
+        )
 
     # Periodically trigger garbage collection
     _trigger_garbage_collection()
@@ -775,7 +1055,7 @@ def ask_llm(
     provider = llm_config.get("provider", "llama.cpp")
 
     if provider == "openai":
-        return f"[OpenAI simulated response to]: {prompt}"
+        return "[Error: use llm.providers.ask_best_provider for cloud providers]"
 
     elif provider == "llama.cpp":
 
@@ -791,6 +1071,8 @@ def ask_llm(
                 and (str(role).lower() == "npu" or should_use_npu(prompt))
             ):
                 npu_response = ask_npu(prompt, temperature, max_tokens)
+                if npu_response:
+                    npu_response = _sanity_filter_response(npu_response)
                 if npu_response and _response_quality_ok(npu_response):
                     return npu_response
                 if npu_response:
@@ -848,23 +1130,26 @@ def ask_llm(
             logger.info("Waiting for background LLM preload to complete…")
             _model_load_event.wait(timeout=_PRELOAD_WAIT_TIMEOUT)
 
-        # Check if preferred model is already cached
-        if preferred_model in llama_models_cache:
-            selected_model = preferred_model
-            llama_model = llama_models_cache[preferred_model]
-            llama_models_cache.move_to_end(preferred_model)
-        else:
-            # Only fall back to a cached model if the requested model file
-            # does not exist on disk; otherwise we must load the right model.
-            preferred_path = os.path.join("models", preferred_model)
-            if not os.path.exists(preferred_path):
-                for cached_name in llama_models_cache:
-                    selected_model = cached_name
-                    llama_model = llama_models_cache[cached_name]
-                    logger.info(
-                        f"Preferred model not found on disk; using cached model: {cached_name}"
-                    )
-                    break
+        # Check if preferred model is already cached (protected by _model_lazy_lock)
+        with _model_lazy_lock:
+            if preferred_model in llama_models_cache:
+                selected_model = preferred_model
+                llama_model = llama_models_cache[preferred_model]
+                llama_models_cache.move_to_end(preferred_model)
+                _model_last_used[selected_model] = time.monotonic()
+            else:
+                # Only fall back to a cached model if the requested model file
+                # does not exist on disk; otherwise we must load the right model.
+                preferred_path = os.path.join("models", preferred_model)
+                if not os.path.exists(preferred_path):
+                    for cached_name in llama_models_cache:
+                        selected_model = cached_name
+                        llama_model = llama_models_cache[cached_name]
+                        _model_last_used[selected_model] = time.monotonic()
+                        logger.info(
+                            f"Preferred model not found on disk; using cached model: {cached_name}"
+                        )
+                        break
 
         # Lazy-load with fallback if no cached model available.
         # The lock prevents multiple concurrent callers from each trying to
@@ -905,12 +1190,15 @@ def ask_llm(
                     # Clean up excess models to prevent memory bloat
                     _cleanup_excess_models()
 
-        # Compute the effective token budget:
+        inference_lock = _model_inference_locks.setdefault(selected_model, Lock())
+
+        # Compute the effective token budget under the model's inference lock:
         # - Tokenise the prompt precisely using the loaded model's tokeniser.
         # - When max_tokens is None, use ALL available context-window space so
         #   the response is never artificially truncated.
         try:
-            prompt_tokens = len(llama_model.tokenize(prompt.encode("utf-8")))
+            with inference_lock:
+                prompt_tokens = len(llama_model.tokenize(prompt.encode("utf-8")))
             available_tokens = (
                 MODEL_CONTEXT_SIZE - prompt_tokens - CONTEXT_BUFFER_TOKENS
             )
@@ -1033,7 +1321,6 @@ def ask_llm(
             logger.debug("Model supervisor lease failed: %s", exc)
 
         try:
-            inference_lock = _model_inference_locks.setdefault(selected_model, Lock())
             with inference_lock:
                 response = _run_inference(temperature)
 
@@ -1051,16 +1338,33 @@ def ask_llm(
                 if _response_quality_ok(response2) or len(response2) > len(response):
                     response = response2
 
-            # Cache the final response
-            if owner_scope is not None:
+            # Cache only non-empty, non-error responses under consistent keys
+            if (
+                owner_scope is not None
+                and response
+                and not response.startswith("[Error")
+                and (
+                    getattr(prompt, "json_output", False)
+                    or _response_quality_ok(response)
+                )
+            ):
                 ResponseCache.set(
                     prompt,
                     temperature,
                     _cache_key_tokens,
                     response,
-                    selected_model,
+                    preferred_model,
                     str(owner_scope),
                 )
+                if selected_model != preferred_model:
+                    ResponseCache.set(
+                        prompt,
+                        temperature,
+                        _cache_key_tokens,
+                        response,
+                        selected_model,
+                        str(owner_scope),
+                    )
 
             return response
         except Exception as e:
@@ -1068,6 +1372,8 @@ def ask_llm(
                 raise  # Preserve cancellation; never replace an emitted draft.
             return f"[Error during inference: {e}]"
         finally:
+            if selected_model:
+                _model_last_used[selected_model] = time.monotonic()
             if supervisor is not None and supervisor_acquired and selected_model:
                 try:
                     supervisor.release(selected_model, int(time.time() * 1000))

@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _FLM_DEFAULT = Path.home() / ".cache/lemonade-npu/bin/flm/npu/flm"
 _flm_process: Optional[subprocess.Popen] = None
 _flm_lock = threading.Lock()
+_flm_last_used: float = 0.0
 
 
 def _env(name: str, default: str = "") -> str:
@@ -157,7 +158,7 @@ def _npu_owned_by_another_server() -> bool:
 
 
 def _stop_fastflow() -> None:
-    global _flm_process
+    global _flm_process, _flm_last_used
     if _flm_process and _flm_process.poll() is None:
         _flm_process.terminate()
         try:
@@ -165,6 +166,25 @@ def _stop_fastflow() -> None:
         except subprocess.TimeoutExpired:
             _flm_process.kill()
     _flm_process = None
+    _flm_last_used = 0.0
+
+
+def unload_idle_npu(idle_seconds: float) -> bool:
+    """Stop the managed FastFlowLM NPU subprocess after *idle_seconds* of inactivity."""
+    if idle_seconds <= 0:
+        return False
+    if not _flm_lock.acquire(blocking=False):
+        return False
+    try:
+        if _flm_process is None or _flm_process.poll() is not None:
+            return False
+        if _flm_last_used and (time.monotonic() - _flm_last_used) >= idle_seconds:
+            _stop_fastflow()
+            logger.info("Stopped idle FastFlowLM NPU runtime to reclaim unified RAM")
+            return True
+        return False
+    finally:
+        _flm_lock.release()
 
 
 atexit.register(_stop_fastflow)
@@ -172,10 +192,11 @@ atexit.register(_stop_fastflow)
 
 def ensure_fastflow_server() -> bool:
     """Start the direct NPU runtime lazily, without Lemonade Server."""
-    global _flm_process
+    global _flm_process, _flm_last_used
     if not npu_available():
         return False
     if _server_ready():
+        _flm_last_used = time.monotonic()
         return True
     if _npu_owned_by_another_server():
         logger.warning(
@@ -221,6 +242,7 @@ def ensure_fastflow_server() -> bool:
                 logger.warning("Direct NPU runtime exited during startup")
                 return False
             if _server_ready():
+                _flm_last_used = time.monotonic()
                 logger.info("Direct FastFlowLM NPU runtime is ready")
                 return True
             time.sleep(0.5)
@@ -231,8 +253,10 @@ def ask_npu(
     prompt: str, temperature: float, max_tokens: Optional[int]
 ) -> Optional[str]:
     """Generate through FastFlowLM's OpenAI-compatible local endpoint."""
+    global _flm_last_used
     if not ensure_fastflow_server():
         return None
+    _flm_last_used = time.monotonic()
     payload = {
         "model": _env("LLM_NPU_MODEL", "qwen3-it:4b"),
         "messages": [{"role": "user", "content": prompt}],

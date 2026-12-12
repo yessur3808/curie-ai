@@ -87,7 +87,15 @@ const app = (name, port) => ({
   max_restarts: 3,
   min_uptime: 30000,
   restart_delay: 10000,
-  env: {...baseEnv, CURIE_API_PORT: String(port)},
+  max_memory_restart: '2G',
+  env: {
+    ...baseEnv,
+    CURIE_API_PORT: String(port),
+    OMP_NUM_THREADS: '4',
+    OPENBLAS_NUM_THREADS: '4',
+    MKL_NUM_THREADS: '4',
+    TOKENIZERS_PARALLELISM: 'false',
+  },
 });
 
 module.exports = {
