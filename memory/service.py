@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -19,6 +20,8 @@ from typing import Any, Iterable, Mapping, Protocol
 import uuid
 
 from memory.hierarchy import default_importance, rank_memories
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryTier(str, Enum):
@@ -409,7 +412,8 @@ class SQLiteMemoryRepository:
             )
             from memory.personal_graph import PersonalMemoryGraph
 
-            PersonalMemoryGraph().sync_record_fts(
+            graph = PersonalMemoryGraph()
+            graph.sync_record_fts(
                 connection,
                 owner_id=record.owner_id,
                 record_id=record.record_id,
@@ -419,23 +423,67 @@ class SQLiteMemoryRepository:
                 evidence=record.evidence,
                 active=record.active,
             )
+            if not record.active:
+                graph.delete_embedding(
+                    record.owner_id, record.record_id, connection=connection
+                )
+            else:
+                self._maybe_sync_embedding(connection, graph, record)
         # Existing memory controls still read adaptive_memories.  A temporary
         # compatibility dual write keeps those controls correct during cutover
         # without artificially inflating confirmation_count on read/update.
         store.upsert_adaptive_memory(dict(document), increment_confirmation=False)
 
+    @staticmethod
+    def _maybe_sync_embedding(
+        connection: Any, graph: Any, record: MemoryRecord
+    ) -> None:
+        from memory.embeddings import (
+            active_embedding_model,
+            embed_text,
+            embeddings_enabled,
+            text_digest,
+        )
+
+        if not embeddings_enabled():
+            return
+        body = (
+            f"{record.canonical_subject} {record.predicate}: "
+            f"{record.value} {record.evidence}"
+        ).strip()
+        digest = text_digest(body)
+        try:
+            existing = connection.execute(
+                "SELECT text_hash FROM memory_embeddings WHERE owner_id=? AND record_id=?",
+                (record.owner_id, record.record_id),
+            ).fetchone()
+            if existing and str(existing["text_hash"]) == digest:
+                return
+        except Exception:
+            pass
+        vector = embed_text(body)
+        if vector:
+            graph.upsert_embedding(
+                record.owner_id,
+                record.record_id,
+                vector,
+                model=active_embedding_model(),
+                text_hash=digest,
+                connection=connection,
+            )
+
     def search_fts(
         self, owner_id: str, query: str, *, limit: int = 32
     ) -> list[tuple[MemoryRecord, float]]:
-        """Run BM25 full-text search across an owner's active SQLite memories."""
+        """Run BM25 full-text + semantic hybrid search across active SQLite memories."""
         from memory.personal_graph import PersonalMemoryGraph
 
         graph = PersonalMemoryGraph()
-        pairs = graph.search_fts_ids(str(owner_id), query, limit=limit)
-        if not pairs:
+        triples = graph.hybrid_search_ids(str(owner_id), query, limit=limit)
+        if not triples:
             return []
         results: list[tuple[MemoryRecord, float]] = []
-        for record_id, score in pairs:
+        for record_id, score, _source in triples:
             record = self.get(str(owner_id), record_id)
             if record is not None and record.active:
                 results.append((record, score))
@@ -1036,11 +1084,15 @@ class MemoryService:
         )
         by_id = {record.record_id: record for record in eligible}
         hits: list[RetrievalHit] = []
+        seen_ids: set[str] = set()
+        used_chars = 0
         for document in ranked:
             record_id = str(document.get("record_id") or document.get("id") or "")
             record = by_id.get(record_id)
-            if record is None:
+            if record is None or record_id in seen_ids:
                 continue
+            seen_ids.add(record_id)
+            used_chars += len(f"{record.predicate}: {record.value}")
             retrieved = replace(
                 record,
                 last_retrieved_at=now,
@@ -1054,6 +1106,49 @@ class MemoryService:
                     str(document.get("_retrieval_reason") or "ranked relevance"),
                 )
             )
+        # Supplement with dense semantic matches (zero keyword overlap) via hybrid RRF.
+        max_hits = max(1, int(limit))
+        if len(hits) < max_hits and callable(
+            getattr(self.repository, "search_fts", None)
+        ):
+            try:
+                from memory.embeddings import embeddings_enabled
+
+                if embeddings_enabled():
+                    hybrid = self._personal_graph().hybrid_search_ids(
+                        owner_id, query, limit=max_hits * 2
+                    )
+                    for record_id, rrf_score, match_source in hybrid:
+                        if len(hits) >= max_hits:
+                            break
+                        if record_id in seen_ids or "semantic" not in match_source:
+                            continue
+                        record = by_id.get(record_id)
+                        if record is None:
+                            continue
+                        item_chars = len(f"{record.predicate}: {record.value}")
+                        if (
+                            char_budget is not None
+                            and used_chars + item_chars > char_budget
+                        ):
+                            continue
+                        seen_ids.add(record_id)
+                        used_chars += item_chars
+                        retrieved = replace(
+                            record,
+                            last_retrieved_at=now,
+                            retrieval_count=record.retrieval_count + 1,
+                        )
+                        self.repository.upsert(retrieved)
+                        hits.append(
+                            RetrievalHit(
+                                retrieved,
+                                max(0.55, min(0.99, rrf_score * 40.0)),
+                                f"hybrid {match_source} match",
+                            )
+                        )
+            except Exception as exc:
+                logger.debug("Hybrid semantic retrieval skipped: %s", exc)
         outcome = (
             "selected"
             if hits
@@ -1615,6 +1710,7 @@ class MemoryService:
             for entity in graph.search_entities(owner, query, limit=limit):
                 entities_by_id.setdefault(entity.entity_id, entity)
         active_threads = graph.list_threads(owner, status="active", limit=limit)
+        recent_reflections = graph.list_reflections(owner, limit=2)
         return {
             "owner_id": owner,
             "core_facts": [
@@ -1637,6 +1733,7 @@ class MemoryService:
             ],
             "mentioned_entities": [e.as_dict() for e in entities_by_id.values()],
             "active_threads": [t.as_dict() for t in active_threads],
+            "recent_reflections": [r.as_dict() for r in recent_reflections],
         }
 
 

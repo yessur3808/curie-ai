@@ -112,6 +112,30 @@ class MemoryThread:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryReflection:
+    reflection_id: str
+    owner_id: str
+    period: str
+    summary: str
+    themes: tuple[str, ...]
+    open_loops: tuple[str, ...]
+    source_count: int
+    created_at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "reflection_id": self.reflection_id,
+            "owner_id": self.owner_id,
+            "period": self.period,
+            "summary": self.summary,
+            "themes": list(self.themes),
+            "open_loops": list(self.open_loops),
+            "source_count": self.source_count,
+            "created_at": self.created_at,
+        }
+
+
 class PersonalMemoryGraph:
     """Owner-scoped SQLite FTS5 index, entity graph, and ongoing threads."""
 
@@ -209,6 +233,149 @@ class PersonalMemoryGraph:
         except (sqlite3.Error, RuntimeError):
             return []
         return [(str(row["record_id"]), float(row["score"])) for row in rows]
+
+    # ── Dense semantic embeddings & hybrid RRF search ─────────────────────
+
+    def upsert_embedding(
+        self,
+        owner_id: str,
+        record_id: str,
+        vector: Iterable[float],
+        *,
+        model: str,
+        text_hash: str,
+        connection: Any = None,
+    ) -> bool:
+        from memory.embeddings import normalize_vector, pack_vector
+
+        norm = normalize_vector(list(vector))
+        if not norm:
+            return False
+        blob = pack_vector(norm)
+        now = _now_iso()
+        params = (
+            str(owner_id),
+            str(record_id),
+            str(model or "local")[:80],
+            len(norm),
+            blob,
+            str(text_hash or "")[:64],
+            now,
+        )
+        sql = (
+            "INSERT INTO memory_embeddings"
+            "(owner_id, record_id, model, dimensions, vector_blob, text_hash, updated_at) "
+            "VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(owner_id, record_id) DO UPDATE SET "
+            "model=excluded.model, dimensions=excluded.dimensions, "
+            "vector_blob=excluded.vector_blob, text_hash=excluded.text_hash, "
+            "updated_at=excluded.updated_at"
+        )
+        try:
+            if connection is not None:
+                connection.execute(sql, params)
+            else:
+                store = self._local_store()
+                with store._LOCK, store._managed_connection() as conn:
+                    conn.execute(sql, params)
+            return True
+        except (sqlite3.Error, RuntimeError):
+            return False
+
+    def delete_embedding(
+        self, owner_id: str, record_id: str, *, connection: Any = None
+    ) -> None:
+        sql = "DELETE FROM memory_embeddings WHERE owner_id=? AND record_id=?"
+        params = (str(owner_id), str(record_id))
+        try:
+            if connection is not None:
+                connection.execute(sql, params)
+            else:
+                store = self._local_store()
+                with store._LOCK, store._managed_connection() as conn:
+                    conn.execute(sql, params)
+        except (sqlite3.Error, RuntimeError):
+            pass
+
+    def search_vector_ids(
+        self,
+        owner_id: str,
+        query_vector: Iterable[float],
+        *,
+        limit: int = 24,
+        min_score: float = 0.25,
+    ) -> list[tuple[str, float]]:
+        """Return owner-scoped (record_id, cosine_similarity) pairs."""
+        from memory.embeddings import (
+            cosine_similarity,
+            normalize_vector,
+            unpack_vector,
+        )
+
+        qvec = normalize_vector(list(query_vector))
+        if not qvec:
+            return []
+        qdims = len(qvec)
+        store = self._local_store()
+        try:
+            with store._LOCK, store._managed_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT record_id, dimensions, vector_blob FROM memory_embeddings "
+                    "WHERE owner_id=? AND dimensions=?",
+                    (str(owner_id), qdims),
+                ).fetchall()
+        except (sqlite3.Error, RuntimeError):
+            return []
+        scored: list[tuple[str, float]] = []
+        for row in rows:
+            raw_blob = row["vector_blob"]
+            if not isinstance(raw_blob, (bytes, bytearray, memoryview, str)):
+                continue
+            vec = unpack_vector(raw_blob, int(row["dimensions"]))
+            if not vec:
+                continue
+            sim = cosine_similarity(qvec, vec)
+            if sim >= min_score:
+                scored.append((str(row["record_id"]), float(sim)))
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return scored[: max(1, min(int(limit), 200))]
+
+    def hybrid_search_ids(
+        self,
+        owner_id: str,
+        query: str,
+        *,
+        query_vector: Iterable[float] | None = None,
+        limit: int = 24,
+        rrf_k: int = 60,
+    ) -> list[tuple[str, float, str]]:
+        """Combine FTS5 BM25 + semantic cosine hits with Reciprocal Rank Fusion."""
+        fts_hits = self.search_fts_ids(owner_id, query, limit=max(limit, 32))
+        if query_vector is None:
+            from memory.embeddings import embed_text, embeddings_enabled
+
+            if embeddings_enabled():
+                query_vector = embed_text(query)
+        vec_hits = (
+            self.search_vector_ids(owner_id, query_vector, limit=max(limit, 32))
+            if query_vector is not None
+            else []
+        )
+        scores: dict[str, float] = {}
+        sources: dict[str, set[str]] = {}
+        for rank, (rid, _bm25) in enumerate(fts_hits, start=1):
+            scores[rid] = scores.get(rid, 0.0) + 1.0 / (rrf_k + rank)
+            sources.setdefault(rid, set()).add("fts")
+        for rank, (rid, sim) in enumerate(vec_hits, start=1):
+            # Weight semantic rank slightly higher when similarity is strong.
+            weight = 1.25 if sim >= 0.65 else 1.0
+            scores[rid] = scores.get(rid, 0.0) + weight / (rrf_k + rank)
+            sources.setdefault(rid, set()).add("semantic")
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        return [
+            (rid, round(score, 6), "+".join(sorted(sources.get(rid, {"fts"}))))
+            for rid, score in ranked[: max(1, int(limit))]
+        ]
 
     # ── Entity knowledge graph ────────────────────────────────────────────
 
@@ -557,5 +724,121 @@ class PersonalMemoryGraph:
             for row in rows
         ]
 
+    def set_thread_status(
+        self, owner_id: str, thread_id: str, status: str
+    ) -> MemoryThread | None:
+        clean_status = str(status or "").strip().casefold()
+        if clean_status not in _ALLOWED_THREAD_STATUSES:
+            return None
+        owner = str(owner_id).strip()
+        now = _now_iso()
+        store = self._local_store()
+        with store._LOCK, store._managed_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM memory_threads WHERE owner_id=? AND thread_id=?",
+                (owner, str(thread_id)),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE memory_threads SET status=?, last_active_at=?, updated_at=? "
+                "WHERE owner_id=? AND thread_id=?",
+                (clean_status, now, now, owner, str(thread_id)),
+            )
+            return MemoryThread(
+                thread_id=str(row["thread_id"]),
+                owner_id=owner,
+                title=str(row["title"]),
+                status=clean_status,
+                summary=str(row["summary"] or ""),
+                open_loops=tuple(json.loads(row["open_loops_json"] or "[]")),
+                last_active_at=now,
+                updated_at=now,
+            )
 
-__all__ = ["MemoryEntity", "MemoryThread", "PersonalMemoryGraph"]
+    # ── Episodic reflections ──────────────────────────────────────────────
+
+    def save_reflection(
+        self,
+        owner_id: str,
+        *,
+        period: str,
+        summary: str,
+        themes: Iterable[str] = (),
+        open_loops: Iterable[str] = (),
+        source_count: int = 0,
+    ) -> MemoryReflection | None:
+        owner = str(owner_id).strip()
+        clean_summary = str(summary or "").strip()[:1200]
+        if not owner or not clean_summary:
+            return None
+        clean_themes = [str(t).strip()[:80] for t in themes if str(t).strip()][:10]
+        clean_loops = [str(lp).strip()[:200] for lp in open_loops if str(lp).strip()][
+            :10
+        ]
+        if _SECRET_PATTERN.search(
+            f"{clean_summary} {' '.join(clean_themes)} {' '.join(clean_loops)}"
+        ):
+            return None
+        now = _now_iso()
+        reflection_id = (
+            f"ref-{hashlib.sha256(f'{owner}:{period}:{now}'.encode()).hexdigest()[:16]}"
+        )
+        store = self._local_store()
+        with store._LOCK, store._managed_connection() as conn:
+            conn.execute(
+                "INSERT INTO memory_reflections"
+                "(owner_id, reflection_id, period, summary, themes_json, open_loops_json, "
+                "source_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    owner,
+                    reflection_id,
+                    str(period or "daily")[:40],
+                    clean_summary,
+                    json.dumps(clean_themes),
+                    json.dumps(clean_loops),
+                    max(0, int(source_count)),
+                    now,
+                ),
+            )
+        return MemoryReflection(
+            reflection_id=reflection_id,
+            owner_id=owner,
+            period=str(period or "daily")[:40],
+            summary=clean_summary,
+            themes=tuple(clean_themes),
+            open_loops=tuple(clean_loops),
+            source_count=max(0, int(source_count)),
+            created_at=now,
+        )
+
+    def list_reflections(
+        self, owner_id: str, *, limit: int = 5
+    ) -> list[MemoryReflection]:
+        store = self._local_store()
+        bounded = max(1, min(int(limit), 50))
+        try:
+            with store._LOCK, store._managed_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM memory_reflections WHERE owner_id=? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (str(owner_id), bounded),
+                ).fetchall()
+        except (sqlite3.Error, RuntimeError):
+            return []
+        return [
+            MemoryReflection(
+                reflection_id=str(row["reflection_id"]),
+                owner_id=str(row["owner_id"]),
+                period=str(row["period"]),
+                summary=str(row["summary"]),
+                themes=tuple(json.loads(row["themes_json"] or "[]")),
+                open_loops=tuple(json.loads(row["open_loops_json"] or "[]")),
+                source_count=int(row["source_count"] or 0),
+                created_at=str(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+
+__all__ = ["MemoryEntity", "MemoryReflection", "MemoryThread", "PersonalMemoryGraph"]

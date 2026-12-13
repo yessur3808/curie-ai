@@ -187,6 +187,36 @@ MIGRATIONS = (
             "DROP TABLE IF EXISTS memory_records_fts",
         ),
     ),
+    Migration(
+        8,
+        "memory_embeddings_and_reflections",
+        (
+            "CREATE TABLE IF NOT EXISTS memory_embeddings ("
+            "owner_id TEXT NOT NULL, record_id TEXT NOT NULL, "
+            "model TEXT NOT NULL, dimensions INTEGER NOT NULL, "
+            "vector_blob BLOB NOT NULL, text_hash TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, record_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_owner "
+            "ON memory_embeddings(owner_id, updated_at)",
+            "CREATE TABLE IF NOT EXISTS memory_reflections ("
+            "owner_id TEXT NOT NULL, reflection_id TEXT NOT NULL, "
+            "period TEXT NOT NULL, summary TEXT NOT NULL, "
+            "themes_json TEXT NOT NULL DEFAULT '[]', "
+            "open_loops_json TEXT NOT NULL DEFAULT '[]', "
+            "source_count INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, reflection_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_reflections_owner_created "
+            "ON memory_reflections(owner_id, created_at)",
+        ),
+        (
+            "DROP INDEX IF EXISTS idx_memory_reflections_owner_created",
+            "DROP TABLE IF EXISTS memory_reflections",
+            "DROP INDEX IF EXISTS idx_memory_embeddings_owner",
+            "DROP TABLE IF EXISTS memory_embeddings",
+        ),
+    ),
 )
 
 

@@ -71,8 +71,8 @@ def test_sqlite_migrations_support_forward_and_rollback():
         "CREATE TABLE adaptive_memories(id TEXT PRIMARY KEY, internal_id TEXT, document_json TEXT);"
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT);"
     )
-    assert apply_migrations(connection) == 7
-    assert current_version(connection) == 7
+    assert apply_migrations(connection) == 8
+    assert current_version(connection) == 8
     indexes = {
         row[0]
         for row in connection.execute(
@@ -84,6 +84,8 @@ def test_sqlite_migrations_support_forward_and_rollback():
     assert "idx_session_metadata_owner" in indexes
     assert "idx_memory_entities_owner_canonical" in indexes
     assert "idx_memory_threads_owner_status" in indexes
+    assert "idx_memory_embeddings_owner" in indexes
+    assert "idx_memory_reflections_owner_created" in indexes
     assert connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='session_metadata'"
     ).fetchone()
@@ -105,6 +107,14 @@ def test_sqlite_migrations_support_forward_and_rollback():
     assert connection.execute(
         "SELECT name FROM sqlite_master " "WHERE type='table' AND name='memory_threads'"
     ).fetchone()
+    assert connection.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='memory_embeddings'"
+    ).fetchone()
+    assert connection.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='memory_reflections'"
+    ).fetchone()
     assert rollback_migrations(connection, 0) == 0
     assert not connection.execute(
         "SELECT name FROM sqlite_master "
@@ -113,6 +123,10 @@ def test_sqlite_migrations_support_forward_and_rollback():
     assert not connection.execute(
         "SELECT name FROM sqlite_master "
         "WHERE type='table' AND name='memory_entities'"
+    ).fetchone()
+    assert not connection.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='memory_embeddings'"
     ).fetchone()
     assert apply_migrations(connection, 1) == 1
 

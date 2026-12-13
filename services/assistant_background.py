@@ -40,6 +40,7 @@ class AssistantBackgroundService:
             (self.research.run_once, "research-followup"),
             (self.x_research.run_once, "x-browser-research"),
             (self.personal_briefs.run_once, "personal-briefs"),
+            (self._reflection_tick, "memory-reflection"),
         ):
             thread = threading.Thread(
                 target=self._loop,
@@ -84,3 +85,19 @@ class AssistantBackgroundService:
             profile = UserManager.get_user_profile(owner) or {}
             if profile.get("hourly_awareness_enabled"):
                 await self.awareness.refresh(owner, profile)
+
+    async def _reflection_tick(self):
+        from memory import UserManager
+        from memory.reflection import run_owner_reflection
+        from memory.repositories import get_repositories
+
+        seen = set()
+        for user in get_repositories().profiles.list_with_identities():
+            owner = str(user.get("internal_id") or "")
+            if not owner or owner in seen:
+                continue
+            seen.add(owner)
+            profile = UserManager.get_user_profile(owner) or {}
+            if profile.get("memory_enabled") is False:
+                continue
+            await asyncio.to_thread(run_owner_reflection, owner)
