@@ -1019,6 +1019,28 @@ async def _process_and_reply(
 
     voice_cues = getattr(user_message, "voice_cues", {})
     cue_token = current_cues.set(voice_cues)
+    stream_editor = None
+    stream_enabled = os.getenv("CURIE_TELEGRAM_STREAMING", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if stream_enabled and not force_voice:
+        from llm.streaming import ThrottledStreamEditor
+
+        async def _send_preview(preview_text: str):
+            return await update.message.reply_text(preview_text)
+
+        async def _edit_preview(handle, preview_text: str) -> None:
+            try:
+                await handle.edit_text(preview_text)
+            except Exception:
+                pass
+
+        stream_editor = ThrottledStreamEditor(_send_preview, _edit_preview)
+        normalized_input["on_token"] = stream_editor.on_token
+
     typing_task = asyncio.create_task(_typing_heartbeat(update.message))
     try:
         result = await _runtime.workflow.process_message(normalized_input)
@@ -1059,6 +1081,8 @@ async def _process_and_reply(
                     Path(voice_path).unlink(missing_ok=True)
     except Exception as exc:
         logger.warning("Telegram voice reply failed; sending text: %s", exc)
+    if stream_editor is not None and await stream_editor.finalize(response_text):
+        return
     await reply_with_result(update.message, result, "[Error: No response]")
 
 

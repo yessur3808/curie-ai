@@ -428,7 +428,48 @@ def add_message(platform: str, internal_id: str, role: str, content: str) -> Non
         )
 
 
+def get_cross_channel_history(
+    internal_id: str,
+    limit: int = 100,
+    *,
+    current_platform: str | None = None,
+) -> list[dict]:
+    """Return recent turns for *internal_id* across every channel in chronological order."""
+    with _LOCK, _managed_read_connection() as conn:
+        rows = conn.execute(
+            "SELECT platform, role, content, created_at FROM messages "
+            "WHERE internal_id=? ORDER BY id DESC LIMIT ?",
+            (str(internal_id), int(limit)),
+        ).fetchall()
+    cur = str(current_platform or "").strip().casefold()
+    history: list[dict] = []
+    for row in reversed(rows):
+        item = dict(row)
+        src_platform = str(item.get("platform") or "").strip().casefold()
+        if (
+            cur
+            and src_platform
+            and src_platform != cur
+            and str(item.get("role") or "").casefold() == "user"
+            and not str(item.get("content") or "").startswith("[via ")
+        ):
+            item["content"] = f"[via {src_platform}] {item['content']}"
+        history.append(item)
+    return history
+
+
 def get_history(platform: str, internal_id: str, limit: int = 100) -> list[dict]:
+    scope = os.getenv("SESSION_SCOPE", "per_channel_user").strip().lower()
+    unified = os.getenv("CURIE_UNIFIED_HISTORY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if scope == "per_user" or unified:
+        return get_cross_channel_history(
+            internal_id, limit=limit, current_platform=platform
+        )
     with _LOCK, _managed_read_connection() as conn:
         rows = conn.execute(
             "SELECT role,content,created_at FROM messages WHERE platform=? AND internal_id=? "

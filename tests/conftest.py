@@ -57,6 +57,19 @@ def isolated_runtime(monkeypatch, tmp_path):
 
     monkeypatch.delenv("POSTGRES_HOST", raising=False)
     monkeypatch.delenv("MONGODB_URI", raising=False)
+    for _host_tuning_var in (
+        "SESSION_SCOPE",
+        "CURIE_UNIFIED_HISTORY",
+        "CURIE_CASUAL_TEMPERATURE",
+        "CURIE_GENERAL_MAX_TOKENS",
+        "CURIE_COMPACT_VOICE_PROMPT",
+        "CURIE_TELEGRAM_STREAMING",
+        "CURIE_REACT_READ_LOOP",
+        "CURIE_EMBEDDINGS_ENABLED",
+        "CURIE_NARRATIVE_LLM_EXTRACTION",
+        "CURIE_REFLECTION_USE_LLM",
+    ):
+        monkeypatch.delenv(_host_tuning_var, raising=False)
     # The production circuit breaker defaults to ~/.curie so it survives
     # process restarts. Tests must never read from or write to that live state:
     # a deliberately secret-shaped fixture once tripped the real pipeline and
@@ -88,6 +101,12 @@ def isolated_runtime(monkeypatch, tmp_path):
     except ImportError:
         pass
     try:
+        from memory.embeddings import set_embedder
+
+        set_embedder(None)
+    except ImportError:
+        pass
+    try:
         from agent.task_runtime import reset_task_runtime
 
         reset_task_runtime()
@@ -105,6 +124,12 @@ def isolated_runtime(monkeypatch, tmp_path):
     conversions.reset_cache()
     weather.reset_cache()
     reset_telemetry(path=tmp_path / "telemetry.json")
+    try:
+        from memory.embeddings import set_embedder
+
+        set_embedder(None)
+    except ImportError:
+        pass
     try:
         from agent.task_runtime import reset_task_runtime
 

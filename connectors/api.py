@@ -1,3 +1,4 @@
+import asyncio
 import os
 import datetime
 import uuid
@@ -191,7 +192,7 @@ class MessageRequest(BaseModel):
     idempotency_key: Optional[str] = None  # Optional: for idempotency
     voice_response: bool = False  # Optional: request voice response
     username: Optional[str] = None  # Optional: username for memory management
-    # Note: streaming not yet implemented
+    stream: bool = False  # Optional: stream SSE deltas when True
     # Pattern ensures no leading/trailing whitespace and non-empty content
 
 
@@ -268,6 +269,9 @@ async def chat_api(req: MessageRequest):
             )
         lease_token = int(admission["lease_token"])
 
+    if req.stream:
+        return await chat_stream_api(req)
+
     # Normalize to standard ChatWorkflow format
     # Compute internal_id upfront using the same helper as /clear_memory so
     # all API endpoints resolve to the same profile for a given user_id.
@@ -321,6 +325,95 @@ async def chat_api(req: MessageRequest):
         if lease_token is not None:
             fail_request(message_id, lease_token)
         raise
+
+
+@app.post("/chat/stream")
+async def chat_stream_api(req: MessageRequest):
+    """Stream Server-Sent Events (SSE) deltas and final verified reply."""
+    if not _workflow:
+        raise HTTPException(status_code=500, detail="System not initialized")
+    try:
+        validated = validate_message(req.user_id, req.message, req.idempotency_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    message_id = (
+        validated["request_id"]
+        if validated is not None
+        else (req.idempotency_key or str(uuid.uuid4()))
+    )
+    internal_id = get_internal_id(req.user_id, req.username)
+    event_queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+    emitted_any = False
+
+    async def _on_token(delta: str) -> None:
+        nonlocal emitted_any
+        if delta:
+            emitted_any = True
+            await event_queue.put(("delta", {"text": delta}))
+
+    normalized_input = {
+        "platform": "api",
+        "external_user_id": req.user_id,
+        "external_chat_id": req.user_id,
+        "message_id": message_id,
+        "text": req.message,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
+        "internal_id": internal_id,
+        "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
+        "attachments": [],
+        "on_token": _on_token,
+    }
+
+    async def _run_turn() -> None:
+        try:
+            result = await _workflow.process_message(normalized_input)
+            final_text = str(result.get("text") or "")
+            if not emitted_any and final_text:
+                await event_queue.put(("delta", {"text": final_text}))
+            await event_queue.put(
+                (
+                    "done",
+                    {
+                        "text": final_text,
+                        "timestamp": (
+                            result["timestamp"].isoformat()
+                            if hasattr(result.get("timestamp"), "isoformat")
+                            else str(result.get("timestamp") or "")
+                        ),
+                        "model_used": str(result.get("model_used") or ""),
+                        "processing_time_ms": float(
+                            result.get("processing_time_ms") or 0.0
+                        ),
+                    },
+                )
+            )
+        except Exception as exc:
+            await event_queue.put(("error", {"detail": str(exc)[:200]}))
+        finally:
+            await event_queue.put(None)
+
+    async def _sse_generator():
+        worker = asyncio.create_task(_run_turn())
+        try:
+            while True:
+                item = await event_queue.get()
+                if item is None:
+                    break
+                event_name, payload = item
+                yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            if not worker.done():
+                worker.cancel()
+                try:
+                    await worker
+                except BaseException:
+                    pass
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/health")

@@ -586,6 +586,147 @@ async def speak_stream(req: Speech):
     )
 
 
+@app.post("/chat-voice-stream")
+async def chat_voice_stream(req: Message):
+    """Stream LLM tokens into sentence-pipelined TTS audio chunks (NDJSON)."""
+
+    async def events():
+        started = time.perf_counter()
+        first_token_ms: float | None = None
+        first_audio_ms: float | None = None
+        from llm.chat_prompt import conversation_prompt
+        from llm.streaming import SentenceBuffer
+
+        out_queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        sentence_buf = SentenceBuffer(min_chars=18)
+
+        async with _voice_operation(req.user_id, "chat", session_id=req.session_id) as (
+            session_id,
+            session_token,
+        ):
+            yield json.dumps({"type": "ready", "session_id": session_id}) + "\n"
+            active = refresh_persona()
+            personality = PersonalityContext(active)
+            user = req.message.strip()
+            directives = personality.build_live_prompt_directives(user)
+            system_prompt = (
+                "System: "
+                + persona_prompt(active, directives, compact=True)
+                + "\n"
+                + live_conversation_prompt()
+            )
+            prompt = conversation_prompt(system_prompt, [], user)
+            request_id = (
+                f"voice-stream:{session_id}:{session_token}"
+                if session_id is not None
+                else str(uuid.uuid4())
+            )
+
+            async def _on_token(delta: str) -> None:
+                nonlocal first_token_ms
+                if not delta:
+                    return
+                if first_token_ms is None:
+                    first_token_ms = round((time.perf_counter() - started) * 1000, 1)
+                await out_queue.put({"type": "text_delta", "text": delta})
+                for sentence in sentence_buf.feed(delta):
+                    await sentence_queue.put(sentence)
+
+            async def _tts_worker() -> None:
+                nonlocal first_audio_ms
+                while True:
+                    sentence = await sentence_queue.get()
+                    if sentence is None:
+                        break
+                    try:
+                        url = await make_voice(sentence, req.voice_profile, "casual")
+                        if first_audio_ms is None:
+                            first_audio_ms = round(
+                                (time.perf_counter() - started) * 1000, 1
+                            )
+                        await out_queue.put(
+                            {"type": "audio", "url": url, "sentence": sentence}
+                        )
+                    except Exception:
+                        await out_queue.put(
+                            {
+                                "type": "audio_error",
+                                "sentence": sentence,
+                            }
+                        )
+
+            async def _gen_worker() -> None:
+                try:
+                    candidate = await model.generate(
+                        prompt,
+                        user,
+                        0.45,
+                        owner_id="dashboard:" + req.user_id,
+                        request_id=request_id,
+                        capability_scope="conversation_only",
+                        on_token=_on_token,
+                    )
+                    final_text = re.sub(
+                        r"<think>[\s\S]*?</think>", "", candidate.text or ""
+                    ).strip()
+                    if first_token_ms is None and final_text:
+                        await _on_token(final_text)
+                    for tail in sentence_buf.flush():
+                        await sentence_queue.put(tail)
+                    await sentence_queue.put(None)
+                    await tts_task
+                    await out_queue.put(
+                        {
+                            "type": "done",
+                            "text": final_text,
+                            "session_id": session_id,
+                            "timings": {
+                                "first_token_ms": first_token_ms,
+                                "first_audio_ms": first_audio_ms,
+                                "total_ms": round(
+                                    (time.perf_counter() - started) * 1000, 1
+                                ),
+                            },
+                        }
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    await sentence_queue.put(None)
+                    await out_queue.put(
+                        {
+                            "type": "error",
+                            "error": "Live voice generation failed.",
+                        }
+                    )
+                finally:
+                    await out_queue.put(None)
+
+            tts_task = asyncio.create_task(_tts_worker())
+            gen_task = asyncio.create_task(_gen_worker())
+            try:
+                while True:
+                    event = await out_queue.get()
+                    if event is None:
+                        break
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            finally:
+                for task in (gen_task, tts_task):
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/chat")
 async def chat(req: Message, request: Request):
     started = time.perf_counter()

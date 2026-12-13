@@ -136,7 +136,11 @@ class ModelConversationService:
             return 192
         if ModelConversationService.is_lightweight_opinion(user_text):
             return 224
-        return 256
+        try:
+            general_cap = int(os.getenv("CURIE_GENERAL_MAX_TOKENS", "256"))
+        except (TypeError, ValueError):
+            general_cap = 256
+        return max(128, min(2048, general_cap))
 
     @staticmethod
     def model_role(user_text: str) -> str:
@@ -231,8 +235,10 @@ class ModelConversationService:
         return role
 
     @staticmethod
-    def reasoning_temperature(role: str, requested: float) -> float:
-        """Keep analytical work stable while preserving personality in casual chat."""
+    def reasoning_temperature(
+        role: str, requested: float, *, has_evidence: bool = False
+    ) -> float:
+        """Keep analytical/tool-grounded work tight while allowing warm casual chat."""
         if role in {"reasoning", "deep_reasoning"}:
             return min(requested, 0.25)
         if role == "coding":
@@ -240,9 +246,14 @@ class ModelConversationService:
         if role == "fast":
             return min(requested, 0.15)
         if role == "general":
-            # Higher sampling produced invented context and arithmetic in live
-            # multi-turn probes. Voice comes from the persona, not randomness.
-            return min(requested, 0.3)
+            if has_evidence:
+                return min(requested, 0.3)
+            try:
+                casual_cap = float(os.getenv("CURIE_CASUAL_TEMPERATURE", "0.3"))
+            except (TypeError, ValueError):
+                casual_cap = 0.3
+            casual_cap = max(0.1, min(0.85, casual_cap))
+            return min(requested, casual_cap)
         return requested
 
     @staticmethod
@@ -342,6 +353,7 @@ class ModelConversationService:
         request_id: str | None = None,
         priority: str = "active",
         capability_scope: str = "full",
+        on_token=None,
     ) -> ResponseCandidate:
         role = self.contextual_role(user_text, prompt)
         max_tokens = self.token_budget(user_text, role)
@@ -374,7 +386,9 @@ class ModelConversationService:
             )
         role = decision.model or role
         max_tokens = decision.max_tokens
-        effective_temperature = self.reasoning_temperature(role, temperature)
+        effective_temperature = self.reasoning_temperature(
+            role, temperature, has_evidence=bool(getattr(prompt, "evidence", ()))
+        )
         effective_prompt = self.capability_aware_prompt(
             prompt, user_text, scope=capability_scope
         )
@@ -494,9 +508,34 @@ class ModelConversationService:
                     draft_metrics = {}
                     provider_call = ask_best_provider
                     provider_options = {}
-                    if self.local_draft_stream_enabled(capability_scope, role):
+                    streamed_live = False
+                    from llm.streaming import (
+                        ThinkTagStripper,
+                        invoke_token_callback,
+                        stream_safe_for_direct_release,
+                    )
+
+                    live_stream_allowed = (
+                        on_token is not None
+                        and callable(on_token)
+                        and stream_safe_for_direct_release(
+                            effective_prompt, user_text, role
+                        )
+                        and os.getenv("LLM_PROVIDER_PRIORITY", "llama.cpp")
+                        .strip()
+                        .lower()
+                        == "llama.cpp"
+                        and os.getenv(f"LLM_{role.upper()}_PROVIDER", "local").lower()
+                        == "local"
+                    )
+                    if live_stream_allowed or self.local_draft_stream_enabled(
+                        capability_scope, role
+                    ):
+                        stripper = ThinkTagStripper()
+                        running_loop = asyncio.get_running_loop()
 
                         def observe_draft(delta):
+                            nonlocal streamed_live
                             if cancelled.is_set():
                                 raise RuntimeError("coordination_cancelled")
                             if "first_draft_ms" not in draft_metrics:
@@ -506,8 +545,14 @@ class ModelConversationService:
                             draft_metrics["draft_characters"] = draft_metrics.get(
                                 "draft_characters", 0
                             ) + len(delta)
-                            # Never emit raw model drafts to users or speech.
-                            # Verification and live finalization still run below.
+                            if live_stream_allowed and on_token is not None:
+                                visible = stripper.feed(delta)
+                                if visible:
+                                    streamed_live = True
+                                    running_loop.call_soon_threadsafe(
+                                        asyncio.create_task,
+                                        invoke_token_callback(on_token, visible),
+                                    )
 
                         provider_call = self.local_manager.ask_llm
                         provider_options["on_delta"] = observe_draft
@@ -520,6 +565,12 @@ class ModelConversationService:
                         owner_scope=owner_id,
                         **provider_options,
                     )
+                    if live_stream_allowed:
+                        tail = stripper.flush()
+                        if tail and on_token is not None:
+                            streamed_live = True
+                            await invoke_token_callback(on_token, tail)
+                    outcome["streamed_live"] = streamed_live
                     coordination["usage_estimate"] += max(
                         0, len(str(response or "")) // 4
                     )
@@ -687,7 +738,13 @@ class ModelConversationService:
                 "output_tokens": managed.output_tokens,
                 "tokens_per_second": managed.tokens_per_second,
                 "coordination": coordination,
-                "delivery_mode": "verified_complete_answer",
-                "first_token_is_complete_answer": True,
+                "delivery_mode": (
+                    "streamed_verified"
+                    if outcome.get("streamed_live")
+                    else "verified_complete_answer"
+                ),
+                "first_token_is_complete_answer": not bool(
+                    outcome.get("streamed_live")
+                ),
             },
         )
