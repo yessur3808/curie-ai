@@ -1511,6 +1511,7 @@ class ChatWorkflow:
                     adaptive_memories=adaptive_memories,
                     matching_abilities=matching_abilities,
                     memory_conflicts=memory_conflicts,
+                    platform=platform,
                 )
                 # Attach only application-selected, live, owner-scoped evidence.
                 # Specialists must not try to reconstruct it from transcript text.
@@ -1551,12 +1552,62 @@ class ChatWorkflow:
             async def generate_measured():
                 trace.mark("model_queue", queued_at)
                 with trace.stage("model_response"):
+                    react_enabled = os.getenv(
+                        "CURIE_REACT_READ_LOOP", "false"
+                    ).strip().lower() in {"1", "true", "yes", "on"}
+                    if react_enabled:
+                        try:
+                            from agent.react_loop import (
+                                BoundedReadAgent,
+                                should_invoke_read_loop,
+                            )
+                            from agent.tooling.contracts import ToolContext
+                            from agent.tooling.registry import get_runtime_registry
+
+                            if should_invoke_read_loop(user_text):
+                                react_ctx = ToolContext(
+                                    internal_id=str(internal_id),
+                                    profile=dict(user_profile or {}),
+                                    platform=str(platform),
+                                    approved=False,
+                                )
+                                loop_res = await BoundedReadAgent(
+                                    get_runtime_registry()
+                                ).run(user_text, react_ctx)
+                                if loop_res.handled and loop_res.answer:
+                                    from agent.orchestration.contracts import (
+                                        ResponseCandidate,
+                                    )
+
+                                    return ResponseCandidate(
+                                        loop_res.answer,
+                                        "bounded_read_react",
+                                        {
+                                            "role": "reasoning",
+                                            "fallback": False,
+                                            "coordination": {
+                                                "mode": "bounded_read_react",
+                                                "steps": len(loop_res.steps),
+                                                "tools": [
+                                                    s.tool for s in loop_res.steps
+                                                ],
+                                            },
+                                        },
+                                    )
+                        except Exception as exc:
+                            logger.debug("Bounded read loop skipped: %s", exc)
+                    token_callback = normalized_input.get("on_token")
                     return await self.model_service.generate(
                         prompt,
                         user_text,
                         temperature,
                         owner_id=str(internal_id),
                         request_id=str(message_id),
+                        **(
+                            {"on_token": token_callback}
+                            if callable(token_callback)
+                            else {}
+                        ),
                     )
 
             model_candidate = await generate_measured()
@@ -1632,6 +1683,21 @@ class ChatWorkflow:
                 source_channel=platform,
                 history=history,
             )
+            try:
+                from services.proactive_loops import record_engagement_hour
+
+                user_tz_name = str(
+                    (user_profile or {}).get("timezone") or _DEFAULT_TIMEZONE or "UTC"
+                )
+                try:
+                    local_now = datetime.now(pytz.timezone(user_tz_name))
+                except Exception:
+                    local_now = datetime.now(timezone.utc)
+                self._learning_executor.submit(
+                    record_engagement_hour, str(internal_id), local_now.hour
+                )
+            except Exception:
+                pass
 
             self.dedupe_cache.set(
                 platform, str(external_chat_id), dedupe_message_id, response
@@ -2029,6 +2095,7 @@ class ChatWorkflow:
         adaptive_memories: list[dict] = []
         matching_abilities: list[dict] = []
         memory_conflicts: list[dict] = []
+        personal_dossier: dict = {}
         memory_policy = (
             turn_analysis.state.memory_policy
             if isinstance(turn_analysis, TurnAnalysis)
@@ -2059,6 +2126,17 @@ class ChatWorkflow:
                 memory_conflicts = get_pending_memory_conflicts(internal_id)
             except Exception as exc:
                 logger.debug("Adaptive context unavailable: %s", exc)
+            try:
+                from memory.service import get_memory_service
+
+                personal_dossier = get_memory_service().build_dossier(
+                    internal_id,
+                    user_text,
+                    profile=dict(user_profile or {}),
+                    limit=4,
+                )
+            except Exception as exc:
+                logger.debug("Personal memory dossier unavailable: %s", exc)
 
         conflict_keys = {
             str(item.get("key") or "").casefold()
@@ -2152,6 +2230,101 @@ class ChatWorkflow:
                     )
                 )
 
+        for index, entity in enumerate(
+            (personal_dossier.get("mentioned_entities") or ())[:4]
+        ):
+            if not isinstance(entity, Mapping):
+                continue
+            ent_name = str(entity.get("name") or "").strip()
+            ent_kind = str(entity.get("kind") or "entity").strip()
+            ent_summary = str(entity.get("summary") or "").strip()
+            if not ent_name:
+                continue
+            rendered_ent = (
+                f"{ent_name} ({ent_kind}): {ent_summary}"
+                if ent_summary
+                else f"{ent_name} ({ent_kind})"
+            )
+            candidates.append(
+                ContextCandidate(
+                    f"entity-{index}",
+                    ContextSection.DURABLE_MEMORY,
+                    rendered_ent,
+                    "personal memory entity relevant to this turn",
+                    confidence=0.9,
+                    rejected=self._context_mentions_rejected_topic(
+                        rendered_ent, rejected_topics
+                    ),
+                    payload={
+                        "kind": "personal_graph",
+                        "subtype": "entity",
+                        "index": index,
+                    },
+                )
+            )
+        for index, thread in enumerate(
+            (personal_dossier.get("active_threads") or ())[:3]
+        ):
+            if not isinstance(thread, Mapping):
+                continue
+            title = str(thread.get("title") or "").strip()
+            summary = str(thread.get("summary") or "").strip()
+            loops = [
+                str(lp).strip()
+                for lp in (thread.get("open_loops") or ())
+                if str(lp).strip()
+            ]
+            if not title:
+                continue
+            loop_text = f" | open loops: {'; '.join(loops[:3])}" if loops else ""
+            rendered_thr = (
+                f"Ongoing thread '{title}': {summary}{loop_text}"
+                if summary
+                else f"Ongoing thread '{title}'{loop_text}"
+            )
+            candidates.append(
+                ContextCandidate(
+                    f"thread-{index}",
+                    ContextSection.DURABLE_MEMORY,
+                    rendered_thr,
+                    "active ongoing personal thread",
+                    confidence=0.88,
+                    rejected=self._context_mentions_rejected_topic(
+                        rendered_thr, rejected_topics
+                    ),
+                    payload={
+                        "kind": "personal_graph",
+                        "subtype": "thread",
+                        "index": index,
+                    },
+                )
+            )
+        for index, reflection in enumerate(
+            (personal_dossier.get("recent_reflections") or ())[:1]
+        ):
+            if not isinstance(reflection, Mapping):
+                continue
+            ref_summary = str(reflection.get("summary") or "").strip()
+            if not ref_summary:
+                continue
+            candidates.append(
+                ContextCandidate(
+                    f"reflection-{index}",
+                    ContextSection.DURABLE_MEMORY,
+                    f"Recent reflection: {ref_summary}",
+                    "recent episodic memory reflection",
+                    confidence=0.85,
+                    rejected=self._context_mentions_rejected_topic(
+                        ref_summary, rejected_topics
+                    ),
+                    payload={
+                        "kind": "personal_graph",
+                        "subtype": "reflection",
+                        "index": index,
+                    },
+                )
+            )
+
         envelope = self.context_budgeter.assemble(candidates)
         selected_history: list[tuple[int, str, str]] = []
         selected_memories: list[dict] = []
@@ -2240,6 +2413,7 @@ class ChatWorkflow:
         adaptive_memories: list[dict] | None = None,
         matching_abilities: list[dict] | None = None,
         memory_conflicts: list[dict] | None = None,
+        platform: str = "",
     ) -> str:
         """
         Build prompt using structured chat format.
@@ -2441,67 +2615,92 @@ class ChatWorkflow:
                     )
 
             lines.append("\n[IMPORTANT RULES]")
-            lines.append(
-                "- Respond to the newest message using the relevant conversation. "
-                "Keep complete meaning, not an arbitrary sentence count."
-            )
-            lines.append(
-                "- For a short draft or revision, return the requested draft, not a cover letter "
-                "about it. Preserve who did what, names, intent, and unaffected alternatives. "
-                "If the user says not to send it, do not offer to send it immediately afterward."
-            )
-            lines.append(
-                "- For commands, lead with the verified result or blocker. Successful command "
-                "replies are usually one or two crisp sentences. Do not begin with 'Certainly', "
-                "'Absolutely', 'As requested', or a recap of what the user just asked."
-            )
-            lines.append(
-                "- Missing connection evidence means unknown, not disconnected. Do not claim "
-                "an account exists, does not exist, is logged in, or is logged out without "
-                "current evidence. Explain the recorded failure, not an imagined cause."
-            )
-            lines.append(
-                "- Do not invent your own human experiences, surroundings, activities or live observations."
-            )
-            lines.append(
-                "- A saved user-context location is only the default. Any place named in the "
-                "current request or established as the recent subject overrides it. Never blend "
-                "home and destination weather."
-            )
-            lines.append(
-                "- Never claim that a tool is running, promise a later result, or say an action "
-                "was started unless the registered tool executor actually ran in this request. "
-                "Tool completion or failure must be reported in the current response."
-            )
-            lines.append(
-                "- Presentation policy: lead with the answer or outcome. Keep a simple casual "
-                "reply as plain prose. For reports, comparisons, instructions, status updates, "
-                "or multiple results, use short paragraphs, one descriptive heading when useful, "
-                "clear section labels, and compact bullets. Do not over-format casual chat."
-            )
-            lines.append(
-                "- When formatting improves clarity, use portable Markdown: **bold**, *italic*, "
-                "~~strikethrough~~, ++underline++, `inline code`, [label](https://example.com), "
-                "bullets, numbered lists, and compact Markdown tables. Split distinct sections "
-                "with a blank line so chat connectors can deliver them as readable messages."
-            )
-            lines.append(
-                "- Keep formatting clean and professional; preserve numbers, ranges, code and exact output."
-            )
-            if str(self.persona.get("name", "")).casefold() == "curie":
+            compact_voice = os.getenv(
+                "CURIE_COMPACT_VOICE_PROMPT", ""
+            ).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if compact_voice:
                 lines.append(
-                    "- Keep Curie's warmth like a good, trusted friend: relaxed, attentive, candid, "
-                    "and occasionally playful. Do not perform intimacy, overuse pet names, or imply "
-                    "human embodiment, exclusivity, dependency, jealousy, guilt, or a need for the "
-                    "user to keep responding."
+                    "- Speak naturally like a perceptive, grounded friend: answer the newest "
+                    "message directly, keep truth tied to verified evidence, never invent "
+                    "actions or experiences, and format cleanly only when helpful."
                 )
-            lines.append(
-                "- Be candid and proportionate. Avoid ceremonial apologies, generic disclaimers, "
-                "and formal customer-service language."
-            )
-            lines.append(
-                "- Skip 'As an AI' preambles and roleplay stage directions such as *nods*."
-            )
+            else:
+                lines.append(
+                    "- Respond to the newest message using the relevant conversation. "
+                    "Keep complete meaning, not an arbitrary sentence count."
+                )
+                lines.append(
+                    "- For a short draft or revision, return the requested draft, not a cover letter "
+                    "about it. Preserve who did what, names, intent, and unaffected alternatives. "
+                    "If the user says not to send it, do not offer to send it immediately afterward."
+                )
+                lines.append(
+                    "- For commands, lead with the verified result or blocker. Successful command "
+                    "replies are usually one or two crisp sentences. Do not begin with 'Certainly', "
+                    "'Absolutely', 'As requested', or a recap of what the user just asked."
+                )
+                lines.append(
+                    "- Missing connection evidence means unknown, not disconnected. Do not claim "
+                    "an account exists, does not exist, is logged in, or is logged out without "
+                    "current evidence. Explain the recorded failure, not an imagined cause."
+                )
+                lines.append(
+                    "- Do not invent your own human experiences, surroundings, activities or live observations."
+                )
+                lines.append(
+                    "- A saved user-context location is only the default. Any place named in the "
+                    "current request or established as the recent subject overrides it. Never blend "
+                    "home and destination weather."
+                )
+                lines.append(
+                    "- Never claim that a tool is running, promise a later result, or say an action "
+                    "was started unless the registered tool executor actually ran in this request. "
+                    "Tool completion or failure must be reported in the current response."
+                )
+                lines.append(
+                    "- Presentation policy: lead with the answer or outcome. Keep a simple casual "
+                    "reply as plain prose. For reports, comparisons, instructions, status updates, "
+                    "or multiple results, use short paragraphs, one descriptive heading when useful, "
+                    "clear section labels, and compact bullets. Do not over-format casual chat."
+                )
+                lines.append(
+                    "- When formatting improves clarity, use portable Markdown: **bold**, *italic*, "
+                    "~~strikethrough~~, ++underline++, `inline code`, [label](https://example.com), "
+                    "bullets, numbered lists, and compact Markdown tables. Split distinct sections "
+                    "with a blank line so chat connectors can deliver them as readable messages."
+                )
+                lines.append(
+                    "- Keep formatting clean and professional; preserve numbers, ranges, code and exact output."
+                )
+                if str(self.persona.get("name", "")).casefold() == "curie":
+                    lines.append(
+                        "- Keep Curie's warmth like a good, trusted friend: relaxed, attentive, candid, "
+                        "and occasionally playful. Do not perform intimacy, overuse pet names, or imply "
+                        "human embodiment, exclusivity, dependency, jealousy, guilt, or a need for the "
+                        "user to keep responding."
+                    )
+                lines.append(
+                    "- Be candid and proportionate. Avoid ceremonial apologies, generic disclaimers, "
+                    "and formal customer-service language."
+                )
+                lines.append(
+                    "- Skip 'As an AI' preambles and roleplay stage directions such as *nods*."
+                )
+            channel = str(platform or "").strip().casefold()
+            if channel in {"voice", "trained_voice"}:
+                lines.append(
+                    "- Channel: spoken voice reply — use smooth spoken sentences without "
+                    "Markdown tables, bullet lists, or raw URLs."
+                )
+            elif channel in {"telegram", "whatsapp", "signal"}:
+                lines.append(
+                    f"- Channel: {channel} chat — keep pacing natural and scannable."
+                )
 
             disallow_code = self.persona.get("disallow_code", False)
             if disallow_code:
@@ -2590,6 +2789,23 @@ class ChatWorkflow:
                     "a known fact, and an episodic item describes a past exchange rather than "
                     "necessarily describing the present."
                 )
+
+            if context_envelope is not None:
+                graph_items = [
+                    item.content
+                    for item in context_envelope.decisions
+                    if item.included
+                    and isinstance(item.payload, Mapping)
+                    and item.payload.get("kind") == "personal_graph"
+                ]
+                if graph_items:
+                    lines.append("\n[PERSONAL CONTEXT — PEOPLE, THREADS & OPEN LOOPS]")
+                    for entry in graph_items:
+                        lines.append(f"- {entry}")
+                    lines.append(
+                        "- Draw on these people, ongoing threads, and open loops naturally "
+                        "only when relevant to the user's current message."
+                    )
 
             if memory_conflicts:
                 lines.append("\n[UNRESOLVED MEMORY CONFLICTS]")

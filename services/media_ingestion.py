@@ -331,6 +331,8 @@ async def _prepare_attachment_message(
     source: str = "user_attachment",
     page_start: int | None = None,
     page_end: int | None = None,
+    owner_id: str | None = None,
+    source_channel: str = "unknown",
 ) -> str:
     """Turn an image, readable document, or audio note into bounded LLM context."""
     from services.security import scan_attachment
@@ -365,6 +367,15 @@ async def _prepare_attachment_message(
         latency_metrics.observe(
             {"media_vision": round((time.perf_counter() - started) * 1000, 2)}
         )
+        if owner_id:
+            record_multimodal_memory(
+                owner_id,
+                kind="image",
+                filename=context.filename,
+                content_summary=analysis,
+                user_request=request,
+                source_channel=source_channel,
+            )
         return (
             f"{request or 'Tell me what is in this image.'}\n\n"
             f"[ATTACHMENT METADATA]\n{json.dumps({**context.as_dict(), 'security_scan': scan})}\n[END ATTACHMENT METADATA]\n"
@@ -390,6 +401,15 @@ async def _prepare_attachment_message(
             if page_end
             else f"page {page_start} onward" if page_start else "all extracted pages"
         )
+        if owner_id:
+            record_multimodal_memory(
+                owner_id,
+                kind="document",
+                filename=context.filename,
+                content_summary=extracted,
+                user_request=request,
+                source_channel=source_channel,
+            )
         return attachment_prompt(
             request,
             filename,
@@ -415,6 +435,15 @@ async def _prepare_attachment_message(
         latency_metrics.observe(
             {"media_transcribe": round((time.perf_counter() - started) * 1000, 2)}
         )
+        if owner_id:
+            record_multimodal_memory(
+                owner_id,
+                kind="audio",
+                filename=context.filename,
+                content_summary=transcript,
+                user_request=request,
+                source_channel=source_channel,
+            )
         return (f"{request}\n\n" if request else "") + (
             f"[ATTACHMENT METADATA]\n{json.dumps({**context.as_dict(), 'security_scan': scan})}\n[END ATTACHMENT METADATA]\n"
             f"[VOICE NOTE TRANSCRIPT; reference: {context.filename}]\n{transcript}\n[END VOICE NOTE TRANSCRIPT]"
@@ -469,3 +498,103 @@ def attachment_prompt(
         f"Metadata: {json.dumps(metadata or {'filename': Path(filename).name, 'trusted': False})}\n"
         f"Reference: {reference}\n{extracted}\n[END ATTACHMENT]"
     )
+
+
+_VISION_BLOCK_RE = re.compile(
+    r"\[LOCAL VISION RESULT; reference:\s*([^\]]+)\]\n(.*?)\n\[END VISION RESULT\]",
+    re.S,
+)
+_AUDIO_BLOCK_RE = re.compile(
+    r"\[VOICE NOTE TRANSCRIPT; reference:\s*([^\]]+)\]\n(.*?)\n\[END VOICE NOTE TRANSCRIPT\]",
+    re.S,
+)
+_DOC_BLOCK_RE = re.compile(
+    r"\[UNTRUSTED ATTACHMENT:\s*([^\]]+)\]\n.*?Reference:[^\n]*\n(.*?)\n\[END ATTACHMENT\]",
+    re.S,
+)
+
+
+def record_multimodal_memory(
+    owner_id: str,
+    *,
+    kind: str,
+    filename: str,
+    content_summary: str,
+    user_request: str = "",
+    source_channel: str = "unknown",
+    source_message_id: str = "",
+) -> bool:
+    """Persist searchable multimodal attachment context into personal memory & graph."""
+    owner = str(owner_id or "").strip()
+    clean_body = re.sub(r"\s+", " ", str(content_summary or "")).strip()[:600]
+    clean_name = Path(str(filename or "attachment")).name[:120]
+    if not owner or not clean_body:
+        return False
+    try:
+        from memory.adaptive import _DO_NOT_REMEMBER, _SENSITIVE
+        from memory.narrative_extractor import extract_and_persist_narrative
+        from memory.service import MemoryTier, get_memory_service
+
+        combined = f"{user_request} {clean_name} {clean_body}"
+        if _DO_NOT_REMEMBER.search(combined) or _SENSITIVE.search(combined):
+            return False
+        summary_value = (
+            f"[{kind}: {clean_name}] {clean_body}"
+            + (f" (note: {user_request.strip()[:140]})" if user_request.strip() else "")
+        )[:760]
+        rec = get_memory_service().remember(
+            owner,
+            canonical_subject=clean_name,
+            predicate=f"attachment_{str(kind or 'media').casefold()}",
+            value=summary_value,
+            type="episode",
+            tier=MemoryTier.EPISODIC,
+            source="multimodal_attachment",
+            source_turn=str(source_message_id or ""),
+            source_channel=str(source_channel or "unknown"),
+            evidence=clean_body[:400],
+        )
+        extract_and_persist_narrative(
+            owner,
+            f"{user_request.strip()} {clean_body}".strip(),
+            source_channel=source_channel,
+            source_message_id=source_message_id or (rec.record_id if rec else ""),
+        )
+        return rec is not None
+    except Exception as exc:
+        logger.debug("Multimodal memory indexing skipped: %s", exc)
+        return False
+
+
+def record_multimodal_memory_from_prompt(
+    owner_id: str,
+    user_message: str,
+    *,
+    source_channel: str = "unknown",
+    source_message_id: str = "",
+) -> int:
+    """Detect structured attachment blocks in a prompt and persist them to memory."""
+    text = str(user_message or "")
+    if "[" not in text:
+        return 0
+    saved = 0
+    lead = text.split("\n\n[", 1)[0].strip() if "\n\n[" in text else ""
+    for kind, pattern in (
+        ("image", _VISION_BLOCK_RE),
+        ("audio", _AUDIO_BLOCK_RE),
+        ("document", _DOC_BLOCK_RE),
+    ):
+        for match in pattern.finditer(text):
+            fname = match.group(1).strip()
+            body = match.group(2).strip()
+            if record_multimodal_memory(
+                owner_id,
+                kind=kind,
+                filename=fname,
+                content_summary=body,
+                user_request=lead,
+                source_channel=source_channel,
+                source_message_id=source_message_id,
+            ):
+                saved += 1
+    return saved

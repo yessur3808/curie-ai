@@ -377,6 +377,30 @@ def learn_from_exchange(
         )
     except Exception as exc:
         logger.debug("Ability or episodic memory capture skipped: %s", exc)
+    try:
+        from memory.narrative_extractor import extract_and_persist_narrative
+
+        extract_and_persist_narrative(
+            internal_id,
+            user_message,
+            assistant_reply,
+            source_channel=source_channel,
+            source_message_id=source_message_id,
+            history=history,
+        )
+    except Exception as exc:
+        logger.debug("Narrative entity/thread extraction skipped: %s", exc)
+    try:
+        from services.media_ingestion import record_multimodal_memory_from_prompt
+
+        record_multimodal_memory_from_prompt(
+            internal_id,
+            user_message,
+            source_channel=source_channel,
+            source_message_id=source_message_id,
+        )
+    except Exception as exc:
+        logger.debug("Multimodal attachment memory indexing skipped: %s", exc)
     deterministic_facts = _extract_explicit_trip_facts(user_message, history)
     if deterministic_facts:
         try:

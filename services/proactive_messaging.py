@@ -1517,6 +1517,8 @@ class ProactiveMessagingService:
         # Refresh a small upcoming Calendar window before ranking suggestions.
         # This remains read-only and only runs for owners who already opted in
         # to proactive messaging and connected Google Calendar.
+        calendar_rows: list[dict] = []
+        local_hour = datetime.now(timezone.utc).hour
         try:
             from connectors.google_oauth import calendar_list_events
             from services.personal_ops import import_calendar_events
@@ -1527,6 +1529,7 @@ class ProactiveMessagingService:
             except ZoneInfoNotFoundError:
                 local_tz = timezone.utc
             calendar_now = datetime.now(local_tz)
+            local_hour = calendar_now.hour
             rows = await calendar_list_events(
                 str(internal_id),
                 time_min=calendar_now.isoformat(),
@@ -1534,11 +1537,41 @@ class ProactiveMessagingService:
                 limit=30,
             )
             if rows:
+                calendar_rows = list(rows)
                 import_calendar_events(str(internal_id), rows, provider="google")
         except PermissionError:
             pass
         except Exception as exc:
             logger.debug("Proactive calendar refresh unavailable: %s", exc)
+
+        # Open-loop follow-ups & cross-signal awareness (Dot/Muse-style context proactivity).
+        try:
+            from services.proactive_loops import (
+                build_cross_signal_candidates,
+                build_open_loop_candidates,
+                engagement_weight_for_hour,
+            )
+
+            hour_weight = engagement_weight_for_hour(user_profile, local_hour)
+            for loop_candidate in build_open_loop_candidates(
+                str(internal_id), user_profile
+            ):
+                loop_candidate["priority"] = round(
+                    float(loop_candidate.get("priority", 0.85)) * hour_weight, 3
+                )
+                candidates.append(loop_candidate)
+            weather_note = str(user_profile.get("last_weather_alert") or "").strip()
+            portfolio_note = str(user_profile.get("last_portfolio_alert") or "").strip()
+            for signal_candidate in build_cross_signal_candidates(
+                str(internal_id),
+                user_profile,
+                weather_summary=weather_note or None,
+                calendar_events=calendar_rows,
+                portfolio_note=portfolio_note or None,
+            ):
+                candidates.append(signal_candidate)
+        except Exception as exc:
+            logger.debug("Open-loop / cross-signal proactivity skipped: %s", exc)
 
         try:
             from services.personal_ops import daily_briefing_candidate

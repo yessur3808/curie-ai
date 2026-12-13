@@ -67,6 +67,14 @@ def _schema_for(name: str) -> Mapping[str, Any]:
             "properties": {"query": {"type": "string"}},
             "required": ["query"],
         },
+        "memory_search": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["query"],
+        },
         "research": {
             "type": "object",
             "properties": {"query": {"type": "string"}},
@@ -714,6 +722,7 @@ def _build_runtime_registry() -> ToolRegistry:
     from agent.tooling.bus_tool import BusArrivalsTool
     from agent.tooling.observatory_tool import ObservatoryProjectAnalyticsTool
     from agent.tooling.weather_tool import WeatherTool
+    from agent.tooling.memory_tool import MemorySearchTool
     from agent.tooling.schwab_tool import SchwabPortfolioTool
     from services.observatory_analytics import observatory_analytics_available
 
@@ -738,6 +747,16 @@ def _build_runtime_registry() -> ToolRegistry:
         ("X_OAUTH_CLIENT_ID", "X_OAUTH_REDIRECT_URI", "CURIE_CREDENTIAL_KEY"),
     )
     capabilities = [
+        definition(
+            MemorySearchTool(),
+            description="Search the owner's personal memory, people/places/projects entities, ongoing threads, open loops, and saved attachment notes.",
+            examples=(
+                "What did I tell you about Maya last week?",
+                "Find that receipt photo I sent earlier",
+            ),
+            resource_policy=ResourcePolicy(timeout_seconds=5, concurrency_limit=4),
+            tags=("memory", "personal", "search", "read"),
+        ),
         definition(
             SchwabPortfolioTool(),
             description="Read the owner's Charles Schwab portfolio balances and positions. Reports setup requirements if disconnected. No trading capability.",
