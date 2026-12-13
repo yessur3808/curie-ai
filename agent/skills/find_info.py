@@ -53,7 +53,16 @@ MAX_SNIPPET_CHARS = _get_int_env(
 MAX_RESPONSE_BYTES = _get_int_env("RESEARCH_MAX_RESPONSE_BYTES", 1_000_000)
 MAX_REDIRECTS = _get_int_env("RESEARCH_MAX_REDIRECTS", 5)
 PARSE_TIMEOUT_SECONDS = _get_float_env("RESEARCH_PARSE_TIMEOUT", 2.0)
-ALLOWED_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
+ALLOWED_CONTENT_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "text/plain",
+        "application/rss+xml",
+        "application/xml",
+        "text/xml",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -302,25 +311,35 @@ async def search_sources_llm(query):
 
 
 def load_scraper_pattern(url):
-    patterns = ScraperPatternManager.load_by_url(url)
-    if patterns:
-        return patterns[0].get("content_pattern")
+    if not os.getenv("POSTGRES_HOST", "").strip():
+        return None
+    try:
+        patterns = ScraperPatternManager.load_by_url(url)
+        if patterns:
+            return patterns[0].get("content_pattern")
+    except Exception as exc:
+        logger.debug("Scraper pattern lookup skipped: %s", type(exc).__name__)
     return None
 
 
 def save_scraper_pattern(
     url, domain, query_type, content_pattern, success=True, error_msg=None
 ):
-    ScraperPatternManager.save_pattern(
-        url=url,
-        domain=domain,
-        query_type=query_type,
-        content_pattern=content_pattern,
-        last_success=datetime.now(timezone.utc) if success else None,
-        last_error=error_msg if not success else None,
-        reliability_score=0.9 if success else 0.2,
-        updated_at=datetime.now(timezone.utc),
-    )
+    if not os.getenv("POSTGRES_HOST", "").strip():
+        return
+    try:
+        ScraperPatternManager.save_pattern(
+            url=url,
+            domain=domain,
+            query_type=query_type,
+            content_pattern=content_pattern,
+            last_success=datetime.now(timezone.utc) if success else None,
+            last_error=error_msg if not success else None,
+            reliability_score=0.9 if success else 0.2,
+            updated_at=datetime.now(timezone.utc),
+        )
+    except Exception as exc:
+        logger.debug("Scraper pattern persistence skipped: %s", type(exc).__name__)
 
 
 async def scrape_url(url, pattern=None):
@@ -393,6 +412,32 @@ async def scrape_url(url, pattern=None):
             if len(html.encode("utf-8")) > MAX_RESPONSE_BYTES:
                 return f"Error scraping {url}: response exceeds byte limit"
 
+        if (
+            "xml" in media_type
+            or "rss" in media_type
+            or html.lstrip().startswith("<?xml")
+        ) and "<item>" in html:
+            import html as _html
+
+            items = re.findall(r"<item>(.*?)</item>", html, flags=re.S)[:10]
+            headlines: list[str] = []
+            for raw_item in items:
+                title_m = re.search(
+                    r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>",
+                    raw_item,
+                    flags=re.S,
+                )
+                pub_m = re.search(r"<pubDate>(.*?)</pubDate>", raw_item, flags=re.S)
+                src_m = re.search(r"<source[^>]*>(.*?)</source>", raw_item, flags=re.S)
+                title = _html.unescape(title_m.group(1)).strip() if title_m else ""
+                pub = pub_m.group(1).strip() if pub_m else ""
+                src = _html.unescape(src_m.group(1)).strip() if src_m else ""
+                if title:
+                    meta = " | ".join(p for p in (src, pub) if p)
+                    headlines.append(f"{title} ({meta})" if meta else title)
+            if headlines:
+                return "\n".join(headlines)[:2000]
+
         parse_started = time.perf_counter()
         soup = BeautifulSoup(html, "html.parser")
         if time.perf_counter() - parse_started > PARSE_TIMEOUT_SECONDS:
@@ -454,11 +499,14 @@ def _strip_untrusted_markup(soup: BeautifulSoup) -> None:
         node.decompose()
     for comment in soup.find_all(string=lambda value: isinstance(value, Comment)):
         comment.extract()
-    for node in soup.find_all(True):
-        style = str(node.attrs.get("style", "")).replace(" ", "").casefold()
+    for node in list(soup.find_all(True)):
+        attrs = getattr(node, "attrs", None)
+        if not isinstance(attrs, dict):
+            continue
+        style = str(attrs.get("style", "")).replace(" ", "").casefold()
         if (
-            node.has_attr("hidden")
-            or str(node.attrs.get("aria-hidden", "")).casefold() == "true"
+            "hidden" in attrs
+            or str(attrs.get("aria-hidden", "")).casefold() == "true"
             or "display:none" in style
             or "visibility:hidden" in style
         ):
@@ -535,21 +583,115 @@ class DynamicScraper:
         return await search_sources_web(query)
 
 
+_SEARCH_FILLER_RE = re.compile(
+    r"\b(?:yo|hey|curie|please|can you|could you|give me(?: the)?|"
+    r"tl;?dr|summary|happening lately|going on lately|any big|what(?:'s| is) the|"
+    r"tell me about|check for me|right now)\b",
+    re.I,
+)
+
+
+def _compact_search_query(query: str) -> str:
+    cleaned = _SEARCH_FILLER_RE.sub(" ", str(query or ""))
+    cleaned = re.sub(r"[?!.,;:\"'()]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return (cleaned or str(query or "").strip())[:180]
+
+
+async def _fallback_public_search_urls(query: str) -> list[str]:
+    """Fallback public source discovery when DuckDuckGo rate-limits."""
+    from urllib.parse import quote_plus
+
+    compact = _compact_search_query(query)
+    if not compact:
+        return []
+    urls: list[str] = []
+    # 1. For news/current-events asks, include live Google News RSS feed first
+    #    so fresh headlines + publication dates are always available.
+    if re.search(
+        r"\b(?:news|headlines?|lately|recent|latest|today|breaking|happening|"
+        r"releases?|updates?|politics?|election|markets?|world)\b",
+        str(query or ""),
+        re.I,
+    ):
+        urls.append(
+            "https://news.google.com/rss/search"
+            f"?q={quote_plus(compact)}&hl=en-US&gl=US&ceid=US:en"
+        )
+    headers = {"User-Agent": "CurieAI/1.0 (local personal assistant)"}
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=4.0, read=6.0, write=4.0, pool=4.0),
+            headers=headers,
+            follow_redirects=False,
+        ) as client:
+            # 2. Hacker News Algolia Search API returns direct primary article URLs.
+            # Prefer recent high-signal stories without assuming host clock matches UTC.
+            for endpoint, params in (
+                (
+                    "https://hn.algolia.com/api/v1/search_by_date",
+                    {
+                        "query": compact,
+                        "tags": "story",
+                        "hitsPerPage": 8,
+                        "numericFilters": "points>50",
+                    },
+                ),
+                (
+                    "https://hn.algolia.com/api/v1/search",
+                    {
+                        "query": compact,
+                        "tags": "story",
+                        "hitsPerPage": 8,
+                        "numericFilters": "points>25",
+                    },
+                ),
+            ):
+                try:
+                    resp = await client.get(endpoint, params=params)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        for hit in data.get("hits") or ():
+                            candidate = str(hit.get("url") or "").strip()
+                            if candidate and candidate not in urls:
+                                urls.append(candidate)
+                except Exception:
+                    continue
+                if len(urls) >= MAX_SOURCES * 2:
+                    break
+    except Exception as exc:
+        logger.debug("Fallback public search unavailable: %s", type(exc).__name__)
+    return urls[:8]
+
+
 async def search_sources_web(query):
     """Bounded public search with the same SSRF boundary as page fetching."""
 
+    compact = _compact_search_query(query)
+
     def search():
-        from duckduckgo_search import DDGS
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
 
         with DDGS(timeout=12) as client:
-            return list(client.text(str(query)[:1800], max_results=6))
+            return list(client.text(str(compact or query)[:1800], max_results=6))
 
+    urls: list[str] = []
     try:
         results = await asyncio.wait_for(asyncio.to_thread(search), timeout=16)
-    except Exception as exc:
+        urls = list(dict.fromkeys(str(item.get("href") or "") for item in results))[:6]
+    except ImportError as exc:
         logger.warning("Live search unavailable: %s", type(exc).__name__)
         return []
-    urls = list(dict.fromkeys(str(item.get("href") or "") for item in results))[:6]
+    except Exception as exc:
+        logger.warning("Live search unavailable: %s", type(exc).__name__)
+
+    if not urls:
+        urls = await _fallback_public_search_urls(query)
+    if not urls:
+        return []
     checks = await asyncio.gather(*[is_safe_url(url) for url in urls])
     return [url for url, safe in zip(urls, checks) if safe][:MAX_SOURCES]
 

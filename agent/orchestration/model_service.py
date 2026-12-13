@@ -279,9 +279,17 @@ class ModelConversationService:
             if isinstance(prompt, ChatPrompt):
                 return prompt.with_system_guidance(guidance)
             return f"{str(prompt).rstrip()}\n\n{guidance}"
+        compact_voice = os.getenv("CURIE_COMPACT_VOICE_PROMPT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         if scope != "full":
             raise ValueError("Unknown capability scope")
-        guidance = model_capability_prompt(query=user_text)
+        guidance = model_capability_prompt(
+            query=user_text, max_relevant=3 if compact_voice else 8
+        )
         from services.voice_delivery import voice_health, voice_reply_requested
 
         if voice_reply_requested(user_text):
@@ -395,7 +403,13 @@ class ModelConversationService:
         # The conversation adapter already supplies answer, truth and turn rules.
         # Keep extra complex-work guidance, without duplicating the ordinary-chat
         # checklist on every live turn. Review selection below is unchanged.
-        if capability_scope != "conversation_only" or role in {
+        compact_voice = os.getenv("CURIE_COMPACT_VOICE_PROMPT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if (not compact_voice and capability_scope != "conversation_only") or role in {
             "reasoning",
             "deep_reasoning",
             "coding",

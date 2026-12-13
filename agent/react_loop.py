@@ -281,7 +281,7 @@ class BoundedReadAgent:
 
             summary_text = str(
                 getattr(result, "text", None) or getattr(result, "summary", None) or ""
-            )[:1200]
+            )[:2400]
             ok = bool(getattr(result, "ok", True))
             steps.append(
                 ReadStepTrace(step_index, tool_name, arguments, ok, summary_text)

@@ -119,6 +119,28 @@ def test_narrative_extractor_captures_people_places_threads_and_resolutions(
     )
 
 
+def test_narrative_extractor_ignores_questions_and_trims_slang_tails(isolated_memory):
+    det_q = extract_narrative_deterministic(
+        "honestly should I just crash early tonight or squeeze in one more hour of tinkering?"
+    )
+    assert det_q["threads"] == []
+
+    det_slang = extract_narrative_deterministic(
+        "been fried from working on the server migration all week ngl"
+    )
+    assert any(
+        e["name"] == "server migration" and e["kind"] == "project"
+        for e in det_slang["entities"]
+    )
+    det_loop = extract_narrative_deterministic(
+        "btw I still gotta figure out whether to renew my lease by Friday, kinda stressing about it"
+    )
+    assert det_loop["threads"]
+    assert all(
+        "stressing" not in lp.casefold() for lp in det_loop["threads"][0]["open_loops"]
+    )
+
+
 def test_narrative_extractor_blocks_secrets_and_off_the_record(isolated_memory):
     stats = extract_and_persist_narrative(
         "owner-a", "My sister Maya gave me password supersecret123"

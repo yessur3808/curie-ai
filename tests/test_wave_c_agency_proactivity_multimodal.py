@@ -56,6 +56,22 @@ def test_should_invoke_read_loop_only_for_multi_domain_reads():
     )
 
 
+def test_casual_current_events_and_weather_slang_route_to_live_tools():
+    from agent.intent_router import classify_request
+
+    news_req = classify_request(
+        "any big AI news or model releases happening lately? give me the tl;dr"
+    )
+    assert news_req is not None and news_req.action == "research"
+
+    pour_req = classify_request("is it gonna pour in Tokyo tonight?")
+    assert pour_req is not None and pour_req.action == "weather"
+
+    # Plain casual greeting must NOT false-trigger live news search.
+    greeting_req = classify_request("yo curie what's going on tonight?")
+    assert greeting_req is None or greeting_req.action != "research"
+
+
 @pytest.mark.asyncio
 async def test_memory_search_tool_is_registered_and_owner_scoped(isolated_wave_c):
     cap = get_runtime_registry().get("memory_search")

@@ -47,11 +47,20 @@ _PROJECT_MENTION = re.compile(
     re.I,
 )
 _OPEN_LOOP_CUE = re.compile(
-    r"\b(?:need to|have to|gotta|must|should|plan to|planning to|trying to|"
-    r"haven't yet|still need to|don't forget to|remember to|waiting on|waiting for|"
-    r"follow up (?:with|on)|decide (?:on|about|whether)|prepare for|"
+    r"\b(?:need to|have to|gotta|must|plan to|planning to|trying to|"
+    r"haven't yet|still need to|still gotta|don't forget to|remember to|"
+    r"waiting on|waiting for|follow up (?:with|on)|decide (?:on|about|whether)|"
+    r"figure out whether|prepare for|"
     r"appointment (?:on|with|for)|interview (?:on|with|for)|deadline (?:is|on|for))\s+"
     r"([^.!?\n]{4,140})",
+    re.I,
+)
+_QUESTION_LOOP_GUARD = re.compile(
+    r"^\s*(?:should|could|would|can|do|did|am|are|is)\s+(?:i|we|you)\b", re.I
+)
+_SLANG_AND_TIME_TAIL = re.compile(
+    r"(?:\s*,\s*(?:kinda|kind of|sorta|honestly|lowkey|stressing|worried|tbh|ngl).*$|"
+    r"\s+\b(?:all week|this week|all day|lately|recently|ngl|tbh|rn|fr|lol|haha|btw|imo)\b.*$)",
     re.I,
 )
 _RESOLUTION_CUE = re.compile(
@@ -198,7 +207,7 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
     seen_threads: set[str] = set()
 
     for match in _PROJECT_MENTION.finditer(text):
-        project = _clean_phrase(match.group(1), 80)
+        project = _clean_phrase(_SLANG_AND_TIME_TAIL.sub("", match.group(1)), 80)
         if not project or project.casefold() in _GENERIC_PROJECTS or len(project) < 4:
             continue
         _add_entity(project, "project", summary=text[:180])
@@ -214,10 +223,18 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
             )
 
     open_loops: list[str] = []
-    for match in _OPEN_LOOP_CUE.finditer(text):
-        loop = _clean_phrase(match.group(0), 160)
-        if len(loop.split()) >= 3 and loop not in open_loops:
-            open_loops.append(loop)
+    # Split into sentence clauses so questions ("should I crash early?") are never
+    # misclassified as personal commitments/open loops.
+    for clause in re.split(r"(?<=[.!?])\s+|\n+", text):
+        stripped_clause = clause.strip()
+        if not stripped_clause or stripped_clause.endswith("?"):
+            continue
+        if _QUESTION_LOOP_GUARD.search(stripped_clause):
+            continue
+        for match in _OPEN_LOOP_CUE.finditer(stripped_clause):
+            loop = _clean_phrase(_SLANG_AND_TIME_TAIL.sub("", match.group(0)), 140)
+            if len(loop.split()) >= 3 and loop not in open_loops:
+                open_loops.append(loop)
 
     if open_loops:
         if threads:

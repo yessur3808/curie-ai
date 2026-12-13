@@ -369,7 +369,7 @@ _EMERGENCY_STOP = re.compile(
 )
 _ACTION_HINT = re.compile(
     r"\b(?:files?|folder|directory|project|repo|repository|weather|forecast|"
-    r"rain|ram|memory|hardware|computer|internet|network|speed|latency|ping|email|gmail|calendar|schedule|flight|airport|maps?|directions?|restaurant|doctor|coffee|post office|store|dashboard|telemetry|twitter|tweet|\bx\b|direct message|research|sources?|investigate|look up|news|politics?|election|president|prime minister|"
+    r"rain|pour|drizzle|storm|ram|memory|hardware|computer|internet|network|speed|latency|ping|email|gmail|calendar|schedule|flight|airport|maps?|directions?|restaurant|doctor|coffee|post office|store|dashboard|telemetry|twitter|tweet|\bx\b|direct message|research|sources?|investigate|look up|news|headlines?|releases?|politics?|election|president|prime minister|"
     r"home|house|device|light|lamp|plug|switch|air conditioner|ac|tapo|nanoleaf|smartthings|petlibro|govee|mi home|xiaomi|thinq|"
     r"create|make|run|inspect|analy[sz]e|fix|implement|generate|modify|refactor|turn on|turn off)\b",
     re.I,
@@ -1301,9 +1301,9 @@ def classify_request(
         lowered,
     ) and re.search(
         r"\b(?:check|show|get|tell me|what(?:'s| is)|how(?:'s| is)|is it|will it|"
-        r"do i need|should i|will i need).{0,100}\b(?:weather|forecast|rain(?:s|ing|y)?|humid(?:ity)?|jacket|coat|umbrella)\b|"
+        r"do i need|should i|will i need).{0,100}\b(?:weather|forecast|rain(?:s|ing|y)?|pour(?:ing)?|drizzle|storm(?:s|ing)?|humid(?:ity)?|jacket|coat|umbrella)\b|"
         r"\b(?:weather|forecast).{0,80}\b(?:in|for|at|today|tomorrow|now)\b|"
-        r"\b(?:will|would|is)\s+(?:it\s+)?(?:going to\s+)?rain(?:ing)?\b"
+        r"\b(?:will|would|is)\s+(?:it\s+)?(?:going to\s+|gonna\s+)?(?:rain(?:ing)?|pour(?:ing)?)\b"
         r".{0,80}\b(?:in|at|today|tomorrow|tonight)\b",
         lowered,
     ):
@@ -1323,10 +1323,13 @@ def classify_request(
         r"\b(?:can|could|would|will)\s+you\s+(?:please\s+)?research\s+\S|"
         r"\bcurrent sources?\b|"
         r"\b(?:latest|current|recent|today(?:'s)?)\b.{0,80}\b"
-        r"(?:news|politics?|election|government|president|prime minister|law|policy|"
-        r"social trends?|economy|markets?|technology|science|world events?)\b|"
-        r"\b(?:news|what(?:'s| is) happening)\b.{0,80}\b"
-        r"(?:politics?|election|government|world|technology|science|society|social)\b",
+        r"(?:news|headlines?|releases?|politics?|election|government|president|prime minister|law|policy|"
+        r"social trends?|economy|markets?|technology|tech|ai|science|world events?)\b|"
+        r"\b(?:any\s+(?:big|major|new|fresh|wild|recent)\s+)?(?:ai|tech|technology|world|global|local|market|finance|crypto|science|politics?|sports?)\s+"
+        r"(?:news|headlines?|updates?|releases?|drops?|developments?)\b|"
+        r"\b(?:news|headlines?|model releases?|major releases?)\b.{0,60}\b(?:lately|recently|today|this week|right now|happening|going on)\b|"
+        r"\b(?:news|what(?:'s| is)\s+(?:happening|going on|the latest))\b.{0,80}\b"
+        r"(?:politics?|election|government|world|technology|tech|ai|models?|science|society|social|markets?)\b",
         lowered,
     ):
         candidates.append(ToolRequest("research", {"query": text}))
