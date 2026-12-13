@@ -55,8 +55,11 @@ _OPEN_LOOP_CUE = re.compile(
     r"([^.!?\n]{4,140})",
     re.I,
 )
-_QUESTION_LOOP_GUARD = re.compile(
-    r"^\s*(?:should|could|would|can|do|did|am|are|is)\s+(?:i|we|you)\b", re.I
+_COMPOUND_LOOP_SPLIT = re.compile(
+    r"\s+and\s+(?=(?:book|renew|call|email|text|pay|buy|finish|submit|check|"
+    r"schedule|decide|fix|send|pick\s+up|order|cancel|confirm|update|review|"
+    r"prepare|grab|get|set\s+up|talk\s+to|meet|write|clean|pack|apply)\b)",
+    re.I,
 )
 _SLANG_AND_TIME_TAIL = re.compile(
     r"(?:\s*,\s*(?:kinda|kind of|sorta|honestly|lowkey|stressing|worried|tbh|ngl).*$|"
@@ -229,12 +232,19 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
         stripped_clause = clause.strip()
         if not stripped_clause or stripped_clause.endswith("?"):
             continue
-        if _QUESTION_LOOP_GUARD.search(stripped_clause):
+        if re.search(
+            r"^\s*(?:should|could|would|can|do|did|am|are|is)\s+(?:i|we|you)\b",
+            stripped_clause,
+            re.I,
+        ):
             continue
         for match in _OPEN_LOOP_CUE.finditer(stripped_clause):
-            loop = _clean_phrase(_SLANG_AND_TIME_TAIL.sub("", match.group(0)), 140)
-            if len(loop.split()) >= 3 and loop not in open_loops:
-                open_loops.append(loop)
+            raw_loop = _SLANG_AND_TIME_TAIL.sub("", match.group(0))
+            parts = _COMPOUND_LOOP_SPLIT.split(raw_loop)
+            for part in parts:
+                loop = _clean_phrase(part, 140)
+                if len(loop.split()) >= 3 and loop not in open_loops:
+                    open_loops.append(loop)
 
     if open_loops:
         if threads:

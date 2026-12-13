@@ -72,6 +72,23 @@ def test_casual_current_events_and_weather_slang_route_to_live_tools():
     assert greeting_req is None or greeting_req.action != "research"
 
 
+def test_remind_me_memory_questions_do_not_trigger_alarm_clarification():
+    from agent.skills.scheduler import is_reminder_query, parse_reminder_request
+
+    assert not is_reminder_query("remind me who I grabbed lunch with earlier?")
+    assert parse_reminder_request("remind me what I said about Maya?") is None
+    assert is_reminder_query("remind me in 2 hours to stretch my back")
+
+
+def test_time_and_data_unit_conversions_work():
+    from utils.units import convert_unit
+
+    res = convert_unit(2.5, "hours", "seconds")
+    assert res is not None and res["converted_value"] == 9000.0
+    data_res = convert_unit(2.0, "gib", "mib")
+    assert data_res is not None and data_res["converted_value"] == 2048.0
+
+
 @pytest.mark.asyncio
 async def test_memory_search_tool_is_registered_and_owner_scoped(isolated_wave_c):
     cap = get_runtime_registry().get("memory_search")

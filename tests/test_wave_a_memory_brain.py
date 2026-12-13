@@ -141,6 +141,29 @@ def test_narrative_extractor_ignores_questions_and_trims_slang_tails(isolated_me
     )
 
 
+def test_compound_open_loops_split_and_resolve_independently(isolated_memory):
+    extract_and_persist_narrative(
+        "owner-a",
+        "also I still gotta renew my passport before April and book the Kyoto hotel this week",
+    )
+    graph = PersonalMemoryGraph()
+    threads = graph.list_threads("owner-a", status="active")
+    assert threads
+    loops = [lp.casefold() for thr in threads for lp in thr.open_loops]
+    assert len(loops) == 2
+    assert any("passport" in lp for lp in loops)
+    assert any("kyoto hotel" in lp for lp in loops)
+
+    # Completing Kyoto hotel must keep the passport open loop active!
+    extract_and_persist_narrative(
+        "owner-a", "update: I finally finished booking the Kyoto hotel!"
+    )
+    after = graph.list_threads("owner-a", status="active")
+    remaining_loops = [lp.casefold() for thr in after for lp in thr.open_loops]
+    assert any("passport" in lp for lp in remaining_loops)
+    assert not any("kyoto hotel" in lp for lp in remaining_loops)
+
+
 def test_narrative_extractor_blocks_secrets_and_off_the_record(isolated_memory):
     stats = extract_and_persist_narrative(
         "owner-a", "My sister Maya gave me password supersecret123"

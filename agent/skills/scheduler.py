@@ -80,7 +80,9 @@ _DELETE_KEYWORDS = re.compile(
 _NON_REQUEST_REMINDER_CONTEXT = re.compile(
     r"\b(?:already\s+awake|does(?:\s+not|n['’]t)\s+make\s+sense|"
     r"do(?:\s+not|n['’]t)\s+(?:set|create|need|want)|no\s+need\s+to\s+(?:set|create)|"
-    r"why\s+(?:would|should)\s+(?:i|we|you))\b.{0,100}\b(?:alarm|reminder)\b",
+    r"why\s+(?:would|should)\s+(?:i|we|you))\b.{0,100}\b(?:alarm|reminder)\b|"
+    r"\bremind\s+me\s+(?:who|what|where|why|how|which|if|whether|"
+    r"about\s+(?:who|what|where|why))\b",
     re.IGNORECASE,
 )
 

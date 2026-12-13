@@ -156,6 +156,53 @@ AREA_UNITS = {
     "ha": 10000.0,
 }
 
+# Time conversions (base: seconds)
+TIME_UNITS = {
+    "ms": 0.001,
+    "millisecond": 0.001,
+    "milliseconds": 0.001,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+    "wk": 604800.0,
+    "wks": 604800.0,
+    "week": 604800.0,
+    "weeks": 604800.0,
+    "yr": 31536000.0,
+    "yrs": 31536000.0,
+    "year": 31536000.0,
+    "years": 31536000.0,
+}
+
+# Digital storage conversions (base: bytes)
+DATA_UNITS = {
+    "b": 1.0,
+    "byte": 1.0,
+    "bytes": 1.0,
+    "kb": 1000.0,
+    "mb": 1000.0**2,
+    "gb": 1000.0**3,
+    "tb": 1000.0**4,
+    "kib": 1024.0,
+    "mib": 1024.0**2,
+    "gib": 1024.0**3,
+    "tib": 1024.0**4,
+}
+
 # Temperature conversion (special handling required)
 TEMPERATURE_UNITS = ["celsius", "c", "fahrenheit", "f", "kelvin", "k"]
 
@@ -233,6 +280,8 @@ def convert_unit(
         "volume": VOLUME_UNITS,
         "speed": SPEED_UNITS,
         "area": AREA_UNITS,
+        "time": TIME_UNITS,
+        "data": DATA_UNITS,
     }
 
     for category, units in unit_categories.items():
