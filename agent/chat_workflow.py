@@ -1511,6 +1511,80 @@ class ChatWorkflow:
             logger.exception("Unified request router failed: %s", exc)
             routing_decision = None
 
+        # Semantic read-only fallback: if neither explicit multi-domain ReAct
+        # nor deterministic/classifier routing matched, check zero-keyword
+        # semantic tool discovery so implicit requests ("Should I wear a hoodie?",
+        # "Am I free around 3pm?", "Did Clara get back to me?") can still invoke
+        # bounded READ-ONLY tools (in parallel when 2+ match) before plain chat.
+        if os.getenv("CURIE_REACT_READ_LOOP", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            try:
+                from agent.conversation_context import discussion_only
+                from agent.react_loop import BoundedReadAgent
+                from agent.tooling.contracts import ToolContext
+                from agent.tooling.registry import get_runtime_registry
+                from agent.tooling.semantic_discovery import discover_semantic_tools
+
+                if not discussion_only(user_text):
+                    sem_matches = discover_semantic_tools(user_text, min_score=0.68)
+                    if sem_matches:
+                        user_profile = UserManager.get_user_profile(internal_id) or {}
+                        hinted = tuple(m.tool_name for m in sem_matches)
+                        react_ctx = ToolContext(
+                            internal_id=str(internal_id),
+                            profile=dict(user_profile),
+                            platform=str(platform),
+                            approved=False,
+                        )
+                        with trace.stage("tool"):
+                            loop_res = await BoundedReadAgent(
+                                get_runtime_registry()
+                            ).run(user_text, react_ctx, hinted_tools=hinted)
+                        if loop_res.handled and loop_res.answer:
+                            react_reply = self.response_policy.finalize(
+                                loop_res.answer, user_text, profile=user_profile
+                            )
+                            sm = get_session_manager()
+                            sm.add_message(platform, internal_id, "user", user_text)
+                            sm.add_message(
+                                platform, internal_id, "assistant", react_reply
+                            )
+                            self.learning_service.submit(
+                                internal_id,
+                                user_text,
+                                react_reply,
+                                source_message_id=message_id,
+                                source_channel=platform,
+                            )
+                            self.dedupe_cache.set(
+                                platform,
+                                str(external_chat_id),
+                                dedupe_message_id,
+                                react_reply,
+                            )
+                            processing_time = (time.time() - start_time) * 1000
+                            return {
+                                "text": react_reply,
+                                "timestamp": datetime.now(timezone.utc),
+                                "model_used": "bounded_read_react",
+                                "processing_time_ms": round(processing_time, 2),
+                                "timings_ms": trace.finish(),
+                                "coordination": {
+                                    "mode": "semantic_read_react",
+                                    "steps": len(loop_res.steps),
+                                    "tools": [s.tool for s in loop_res.steps],
+                                    "planner_turns": loop_res.planner_turns,
+                                    "parallel_batches": loop_res.parallel_batches,
+                                    "semantic_hints": list(hinted),
+                                },
+                            }
+            except Exception as exc:
+                logger.debug("Semantic read-only fallback skipped: %s", exc)
+
         # ── Task tracking ─────────────────────────────────────────────────
         # Registered here — after input validation, dedupe, and session-command
         # shortcuts — so no tasks are left in a permanent "running" state for

@@ -53,16 +53,23 @@ def extract_conversion_params(message: str) -> Optional[Dict[str, Any]]:
         }
 
     # Pattern 2: "X FROM_UNIT to TO_UNIT"
+    # Require recognized units or currency codes so ordinary sentences like
+    # "next 968 heading into Central" are never hijacked as conversions.
     pattern2 = r"([\d.,]+)\s+([a-z\s/]+?)\s+(?:to|into|in)\s+([a-z\s/]+?)(?:\s|$|[?.!])"
     match = re.search(pattern2, message)
     if match:
         value_str, from_unit, to_unit = match.groups()
-        value = float(value_str.replace(",", ""))
-        return {
-            "value": value,
-            "from_unit": from_unit.strip(),
-            "to_unit": to_unit.strip(),
-        }
+        from_clean = from_unit.strip()
+        to_clean = to_unit.strip()
+        if (is_known_unit(from_clean) or is_currency_code(from_clean)) and (
+            is_known_unit(to_clean) or is_currency_code(to_clean)
+        ):
+            value = float(value_str.replace(",", ""))
+            return {
+                "value": value,
+                "from_unit": from_clean,
+                "to_unit": to_clean,
+            }
 
     # Pattern 3: "what is X FROM_UNIT in TO_UNIT"
     pattern3 = r"what\s+is\s+([\d.,]+)\s+([a-z\s/]+?)\s+in\s+([a-z\s/]+?)(?:\s|$|[?.!])"

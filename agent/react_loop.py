@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -70,13 +71,22 @@ _MUTATING_CUE = re.compile(
 
 
 def should_invoke_read_loop(user_text: str) -> bool:
-    """Return True for multi-domain read/synthesis asks (never mutations)."""
+    """Return True for multi-domain read/synthesis asks (explicit or semantic, never mutations)."""
     text = str(user_text or "").strip()
     if len(text.split()) < 6:
         return False
     if _MUTATING_CUE.search(text):
         return False
-    matched_domains = [name for name, pattern in _DOMAIN_CUES if pattern.search(text)]
+    matched_domains = {name for name, pattern in _DOMAIN_CUES if pattern.search(text)}
+    if len(matched_domains) >= 2:
+        return True
+    try:
+        from agent.tooling.semantic_discovery import discover_semantic_tools
+
+        for match in discover_semantic_tools(text, min_score=0.68):
+            matched_domains.add(match.domain)
+    except Exception:
+        pass
     return len(matched_domains) >= 2
 
 
@@ -219,32 +229,57 @@ class BoundedReadAgent:
 
     @staticmethod
     def _prioritized_catalog(
-        user_text: str, catalog: Mapping[str, Any]
+        user_text: str,
+        catalog: Mapping[str, Any],
+        *,
+        hinted_tools: tuple[str, ...] = (),
     ) -> Mapping[str, Any]:
         """Keep the ReAct tool list compact and focused on matched read domains."""
-        if len(catalog) <= 8:
+        if len(catalog) <= 8 and not hinted_tools:
             return catalog
         domain_tools: dict[str, tuple[str, ...]] = {
             "memory": ("memory_search",),
             "calendar": ("calendar_list",),
             "weather": ("weather",),
-            "portfolio": ("portfolio_snapshot", "schwab_positions", "stock_quote"),
+            "portfolio": ("schwab_portfolio",),
             "reminders": ("reminder_list",),
             "email": ("gmail_search", "gmail_read"),
             "transit": ("bus_arrivals",),
             "analytics": ("observatory_project_analytics",),
+            "home": ("home_status",),
+            "places": ("places_search",),
+            "research": ("research",),
+            "system": ("ram_usage", "hardware", "network_speed"),
+            "health": ("dashboard_snapshot",),
         }
-        chosen: set[str] = {"memory_search"}
+        chosen: set[str] = set()
+        if "memory_search" in catalog:
+            chosen.add("memory_search")
+        for tool_name in hinted_tools:
+            if tool_name in catalog:
+                chosen.add(tool_name)
         for domain, pattern in _DOMAIN_CUES:
             if pattern.search(user_text):
                 for tool_name in domain_tools.get(domain, ()):
                     if tool_name in catalog:
                         chosen.add(tool_name)
+        try:
+            from agent.tooling.semantic_discovery import discover_semantic_tools
+
+            for match in discover_semantic_tools(
+                user_text, available_tools=catalog.keys(), min_score=0.58
+            ):
+                if match.tool_name in catalog:
+                    chosen.add(match.tool_name)
+        except Exception:
+            pass
         if "research" in catalog and re.search(
             r"\b(?:news|latest|headlines|recent|search|look up)\b", user_text, re.I
         ):
             chosen.add("research")
         filtered = {k: v for k, v in catalog.items() if k in chosen}
+        if hinted_tools and filtered:
+            return filtered
         return filtered if len(filtered) >= 2 else catalog
 
     def _build_step_prompt(
@@ -253,8 +288,13 @@ class BoundedReadAgent:
         catalog: Mapping[str, Any],
         observations: list[dict[str, Any]],
         remaining_steps: int,
+        *,
+        ctx: ToolContext | None = None,
+        hinted_tools: tuple[str, ...] = (),
     ) -> str:
-        scoped = self._prioritized_catalog(user_text, catalog)
+        scoped = self._prioritized_catalog(
+            user_text, catalog, hinted_tools=hinted_tools
+        )
         tool_lines = [
             f"- {name}: {getattr(cap, 'description', '')[:160]} | schema={json.dumps(getattr(cap, 'input_schema', {}), separators=(',', ':'))}"
             for name, cap in sorted(scoped.items())
@@ -269,14 +309,26 @@ class BoundedReadAgent:
             if remaining_steps > 0
             else 'Remaining tool steps: 0 — you MUST respond with {"action": "final", "answer": "..."} now.'
         )
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        profile = getattr(ctx, "profile", None) or {}
+        home_city = str(profile.get("location") or "").strip()
+        tz_name = str(profile.get("timezone") or "").strip()
+        context_bits = [f"Current UTC time: {now_utc}"]
+        if tz_name:
+            context_bits.append(f"User timezone: {tz_name}")
+        if home_city:
+            context_bits.append(f"User home location: {home_city}")
+        context_line = " | ".join(context_bits)
         return (
             "You are Curie's bounded read-only synthesis planner.\n"
+            f"{context_line}\n"
             "Available READ-ONLY tools (you cannot run write/mutating actions):\n"
             + "\n".join(tool_lines)
             + "\n\nRules:\n"
             "- Gather ALL distinct information needed for the user's request before giving a final answer (do not repeat a tool call).\n"
             "- When multiple independent read-only checks are needed, emit ONE parallel batch so they execute concurrently.\n"
-            '- For weather, include the explicit city name in query, e.g. {"query": "weather in Lisbon"}.\n'
+            '- For weather, include the explicit city name in query (or use the user\'s home location if no city is named), e.g. {"query": "weather in Lisbon"}.\n'
+            "- For calendar_list, compute valid ISO-8601 UTC time_min and time_max bounds from Current UTC time.\n"
             "- Respond with ONLY a single JSON object:\n"
             '- Parallel batch (preferred for 2+ independent checks): {"action": "tools", "calls": [{"tool": "<name1>", "arguments": {...}}, {"tool": "<name2>", "arguments": {...}}]}\n'
             '- Single tool call: {"action": "tool", "tool": "<name>", "arguments": {...}}\n'
@@ -308,6 +360,8 @@ class BoundedReadAgent:
         self,
         user_text: str,
         ctx: ToolContext,
+        *,
+        hinted_tools: tuple[str, ...] = (),
     ) -> ReadLoopResult:
         catalog = self.read_only_catalog()
         if not catalog:
@@ -323,7 +377,12 @@ class BoundedReadAgent:
         for step_index in range(1, self.max_steps + 2):
             remaining = max(0, self.max_steps - len(steps))
             prompt_text = self._build_step_prompt(
-                user_text, catalog, observations, remaining
+                user_text,
+                catalog,
+                observations,
+                remaining,
+                ctx=ctx,
+                hinted_tools=hinted_tools,
             )
             planner_turns += 1
             try:

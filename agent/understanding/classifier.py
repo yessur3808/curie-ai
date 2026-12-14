@@ -134,6 +134,23 @@ def relevant_taxonomy_subset(text: str) -> tuple[IntentLeaf, ...]:
             }:
                 continue
             selected.extend(leaves)
+
+    # Supplement keyword signals with zero-keyword semantic read-only discovery.
+    try:
+        from agent.tooling.semantic_discovery import discover_semantic_tools
+
+        for match in discover_semantic_tools(text, min_score=0.68):
+            try:
+                leaf = IntentLeaf(match.intent_leaf)
+            except ValueError:
+                continue
+            if is_memory_recall and leaf in {IntentLeaf.REMINDER, IntentLeaf.HEALTH}:
+                continue
+            if leaf not in selected:
+                selected.append(leaf)
+    except Exception:
+        pass
+
     if len(selected) == 2:
         selected.extend(
             (
@@ -358,12 +375,21 @@ async def classify_schema_constrained(
         "gmail_search": r"\b(?:gmail|emails?|inbox)\b",
         "calendar_list": r"\b(?:calendar|events?|appointments?)\b",
         "x_dm_read": r"\b(?:twitter|x|dms?|direct messages?)\b",
+        "schwab_portfolio": r"\b(?:schwab|portfolio|brokerage|investments?)\b",
     }
     mentioned = {
         name
         for name, pattern in account_domains.items()
         if re.search(pattern, text, re.I)
     }
+    try:
+        from agent.tooling.semantic_discovery import discover_semantic_tools
+
+        for match in discover_semantic_tools(text, min_score=0.68):
+            if match.tool_name in account_domains:
+                mentioned.add(match.tool_name)
+    except Exception:
+        pass
     if mentioned:
         capabilities = {
             name: description

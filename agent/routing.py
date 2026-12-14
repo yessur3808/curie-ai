@@ -138,6 +138,12 @@ def _specialist(text: str) -> str | None:
         # Mentioning a schedule (including "no schedule") is not an action.
         if parse_reminder_request(text) is None:
             return None
+    if selected and selected.name == "conversion":
+        from agent.skills.conversions import extract_conversion_params
+
+        # Avoid hijacking ordinary numbered sentences ("next 968 heading into Central").
+        if extract_conversion_params(text) is None:
+            return None
     return selected.name if selected else None
 
 

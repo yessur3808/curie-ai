@@ -1405,13 +1405,20 @@ async def resolve_request(
     if discussion_only(text):
         return None
     deterministic = classify_request(text, history=history, timezone_name=timezone_name)
-    if (
-        deterministic is not None
-        or _RESPONSE_COMPOSITION.search(text)
-        or not _ACTION_HINT.search(text)
-        or not _INFERENCE_REQUEST_FRAME.search(text.strip())
-    ):
+    if deterministic is not None or _RESPONSE_COMPOSITION.search(text):
         return deterministic
+    has_semantic_hint = False
+    if not _ACTION_HINT.search(text) or not _INFERENCE_REQUEST_FRAME.search(
+        text.strip()
+    ):
+        try:
+            from agent.tooling.semantic_discovery import discover_semantic_tools
+
+            has_semantic_hint = bool(discover_semantic_tools(text, min_score=0.72))
+        except Exception:
+            has_semantic_hint = False
+        if not has_semantic_hint:
+            return deterministic
     if os.getenv("INTENT_LLM_ENABLED", "true").lower() not in {"1", "true", "yes"}:
         return None
 
