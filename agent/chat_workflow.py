@@ -851,6 +851,8 @@ class ChatWorkflow:
                                 "mode": "bounded_read_react",
                                 "steps": len(loop_res.steps),
                                 "tools": [s.tool for s in loop_res.steps],
+                                "planner_turns": loop_res.planner_turns,
+                                "parallel_batches": loop_res.parallel_batches,
                             },
                         }
             except Exception as exc:
