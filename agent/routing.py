@@ -150,6 +150,11 @@ def _specialist(text: str) -> str | None:
 def _deterministic_clause(
     text: str, history: Sequence[Any] | None = None, timezone_name=None
 ) -> RoutingDecision | None:
+    from agent.intent_router import strip_untrusted_attachment_blocks
+
+    text = strip_untrusted_attachment_blocks(text)
+    if not text:
+        return None
     request = classify_request(text, history=history, timezone_name=timezone_name)
     if request:
         return _from_tool_request(request)

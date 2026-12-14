@@ -367,9 +367,29 @@ _EMERGENCY_STOP = re.compile(
     r"kill\s+all\s+tasks)(?:\s+now)?\s*[.!?]*$",
     re.I,
 )
+_UNTRUSTED_ATTACHMENT_BLOCK = re.compile(
+    r"\[(?:ATTACHMENT METADATA|LOCAL VISION RESULT[^\]]*|VOICE NOTE TRANSCRIPT[^\]]*|"
+    r"DOCUMENT EXCERPT[^\]]*|EXTRACTED ATTACHMENT TEXT[^\]]*)\]"
+    r".*?"
+    r"\[END (?:ATTACHMENT METADATA|(?:LOCAL )?VISION RESULT|VOICE NOTE TRANSCRIPT|"
+    r"DOCUMENT EXCERPT|EXTRACTED ATTACHMENT TEXT)\]",
+    re.I | re.S,
+)
+
+
+def strip_untrusted_attachment_blocks(text: str) -> str:
+    """Remove untrusted media/OCR/transcript blocks before operational routing.
+
+    Prevents indirect prompt injection embedded in images, PDFs, or voice notes
+    from triggering deterministic tools, mutation previews, or ReAct routing.
+    """
+    cleaned = _UNTRUSTED_ATTACHMENT_BLOCK.sub(" ", str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 _ACTION_HINT = re.compile(
     r"\b(?:files?|folder|directory|project|repo|repository|weather|forecast|"
-    r"rain|pour|drizzle|storm|ram|memory|hardware|computer|internet|network|speed|latency|ping|email|gmail|calendar|schedule|flight|airport|maps?|directions?|restaurant|doctor|coffee|post office|store|dashboard|telemetry|twitter|tweet|\bx\b|direct message|research|sources?|investigate|look up|news|headlines?|releases?|politics?|election|president|prime minister|"
+    r"rain|pour|drizzle|storm|ram|memory|hardware|computer|internet|network|speed|latency|ping|email|gmail|calendar|schedule|flight|airport|maps?|directions?|restaurant|doctor|coffee|post office|store|dashboard|telemetry|twitter|tweet|\bx\b|direct message|research|sources?|investigate|look up|(?<!\bgood\s)(?<!\bbad\s)(?<!\bgreat\s)(?<!\bhappy\s)(?<!\bsad\s)news|headlines?|releases?|politics?|election|president|prime minister|"
     r"home|house|device|light|lamp|plug|switch|air conditioner|ac|tapo|nanoleaf|smartthings|petlibro|govee|mi home|xiaomi|thinq|"
     r"create|make|run|inspect|analy[sz]e|fix|implement|generate|modify|refactor|turn on|turn off)\b",
     re.I,
@@ -481,8 +501,8 @@ def classify_request(
     # Only a closed, non-instructional weather observation may be skipped.
     # Parse the entire remaining request with the same prohibition, quoting,
     # target-validation and approval rules; never extract an action keyword.
-    text = without_weather_preface(text)
-    if discussion_only(text):
+    text = without_weather_preface(strip_untrusted_attachment_blocks(text))
+    if not text or discussion_only(text):
         return None
     if history:
         location_correction = re.fullmatch(
@@ -1324,7 +1344,11 @@ def classify_request(
         lowered,
     ):
         candidates.append(ToolRequest("research", {"query": text}))
-    if re.search(
+    personal_news_idiom = re.compile(
+        r"\b(?:good|bad|great|happy|sad|awesome|exciting|terrible|wonderful|personal)\s+news\b",
+        re.I,
+    )
+    if not personal_news_idiom.search(lowered) and re.search(
         r"\b(?:analy[sz]e|plan)\b.*\b(?:market|trends?|trip|travel|itinerary|sources?|topic)\b|"
         # Research as a noun ("my research notebook") is not an action request.
         r"(?:^|[.!?]\s+)(?:please\s+)?research\s+"
@@ -1402,7 +1426,8 @@ async def resolve_request(
     """Use deterministic routing first, then a typed local classifier when warranted."""
     from agent.conversation_context import discussion_only
 
-    if discussion_only(text):
+    text = strip_untrusted_attachment_blocks(text)
+    if not text or discussion_only(text):
         return None
     deterministic = classify_request(text, history=history, timezone_name=timezone_name)
     if deterministic is not None or _RESPONSE_COMPOSITION.search(text):

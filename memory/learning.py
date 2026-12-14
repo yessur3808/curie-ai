@@ -293,6 +293,86 @@ def _history_messages(history) -> list[tuple[str, str]]:
     return messages[-12:]
 
 
+_CORRECTION_OR_UPDATE_CUE = re.compile(
+    r"\b(?:actually|instead\s+of|no\s+longer|quit|stopped|switched\s+(?:from|to|my)|"
+    r"moved\s+from|officially\s+moved|live\s+in\s+[A-Z][a-zA-Z ]{1,30}\s+now|"
+    r"prefer\s+.{2,40}\s+now|changed\s+my|update\s*:)\b",
+    re.I,
+)
+_RELOCATION_FACT = re.compile(
+    r"\b(?:(?:officially\s+)?moved\s+(?:from\s+[A-Z][a-zA-Z ]{1,30}\s+)?to|"
+    r"live\s+in)\s+([A-Z][a-zA-Z]{2,24}(?:\s+[A-Z][a-zA-Z]{2,24})?)\b",
+)
+_QUIT_OR_REPLACED_ITEM = re.compile(
+    r"\b(?:quit|stopped\s+(?:drinking|eating|using)|no\s+longer\s+(?:drink|eat|like|use)|"
+    r"instead\s+of)\s+([a-zA-Z][a-zA-Z0-9 \-]{2,35}?)(?:\s+(?:completely|altogether|now|entirely)\b|[.,!?;—\-]|$)",
+    re.I,
+)
+_PREFER_NOW_FACT = re.compile(
+    r"\b(?:i\s+prefer|switched\s+to)\s+([a-zA-Z][a-zA-Z0-9 \-]{2,45}?)"
+    r"(?:\s+(?:now|instead)\b|[.,!?;]|$)",
+    re.I,
+)
+
+
+def _extract_explicit_life_updates(
+    user_message: str,
+) -> tuple[dict[str, str], list[str]]:
+    """Deterministically capture explicit relocations and preference replacements."""
+    text = re.sub(r"\s+", " ", str(user_message or "")).strip()
+    updates: dict[str, str] = {}
+    rejected_items: list[str] = []
+
+    reloc = _RELOCATION_FACT.search(text)
+    if reloc and _CORRECTION_OR_UPDATE_CUE.search(text):
+        updates["location"] = reloc.group(1).strip()
+
+    for match in _QUIT_OR_REPLACED_ITEM.finditer(text):
+        item = match.group(1).strip(" .,:;!?-\"'").casefold()
+        if len(item) >= 3 and item not in rejected_items:
+            rejected_items.append(item)
+
+    pref = _PREFER_NOW_FACT.search(text)
+    if pref and _CORRECTION_OR_UPDATE_CUE.search(text):
+        chosen = pref.group(1).strip(" .,:;!?-\"'")
+        if len(chosen) >= 3:
+            updates["preferred_drink_or_item"] = chosen
+
+    return updates, rejected_items
+
+
+def _invalidate_replaced_memories(internal_id: str, rejected_items: list[str]) -> int:
+    """Tombstone active personal preference memories explicitly quit or replaced."""
+    if not internal_id or not rejected_items:
+        return 0
+    try:
+        from dataclasses import replace as dc_replace
+        from datetime import datetime, timezone
+        from memory.service import ConfirmationState, get_memory_service
+
+        service = get_memory_service()
+        now = datetime.now(timezone.utc)
+        invalidated = 0
+        for rec in service.inspect(str(internal_id)):
+            if not rec.active:
+                continue
+            val_low = str(rec.value or "").casefold()
+            if any(item in val_low for item in rejected_items):
+                service.repository.upsert(
+                    dc_replace(
+                        rec,
+                        updated_at=now,
+                        confirmation_state=ConfirmationState.INVALIDATED,
+                        tombstone=True,
+                    )
+                )
+                invalidated += 1
+        return invalidated
+    except Exception as exc:
+        logger.debug("Could not invalidate replaced memories: %s", exc)
+        return 0
+
+
 def _extract_explicit_trip_facts(user_message: str, history=None) -> dict:
     """Extract only literal trip details, including short contextual answers."""
     clean = re.sub(r"\s+", " ", str(user_message or "")).strip()
@@ -401,6 +481,27 @@ def learn_from_exchange(
         )
     except Exception as exc:
         logger.debug("Multimodal attachment memory indexing skipped: %s", exc)
+    is_correction = bool(_CORRECTION_OR_UPDATE_CUE.search(user_message))
+    fact_source = "explicit_correction" if is_correction else "explicit_user_statement"
+
+    life_updates, rejected_items = _extract_explicit_life_updates(user_message)
+    if rejected_items:
+        _invalidate_replaced_memories(internal_id, rejected_items)
+    if life_updates:
+        try:
+            from memory.adaptive import record_memories
+
+            record_memories(
+                internal_id,
+                life_updates,
+                evidence=user_message,
+                source="explicit_correction",
+                source_message_id=source_message_id,
+                source_channel=source_channel,
+            )
+        except Exception as exc:
+            logger.debug("Explicit life update capture skipped: %s", exc)
+
     deterministic_facts = _extract_explicit_trip_facts(user_message, history)
     if deterministic_facts:
         try:
@@ -414,7 +515,7 @@ def learn_from_exchange(
                     internal_id,
                     to_store,
                     evidence=user_message,
-                    source="explicit_user_statement",
+                    source=fact_source,
                     source_message_id=source_message_id,
                     source_channel=source_channel,
                 )
@@ -440,7 +541,7 @@ def learn_from_exchange(
                     internal_id,
                     to_store,
                     evidence=user_message,
-                    source="explicit_user_statement",
+                    source=fact_source,
                     source_message_id=source_message_id,
                     source_channel=source_channel,
                 )

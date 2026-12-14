@@ -23,20 +23,31 @@ logger = logging.getLogger(__name__)
 
 _MIN_WORDS = 3
 
+_PERSON_NAME = (
+    r"(?:(?:Dr|Prof|Mr|Mrs|Ms)\.?\s+)?" r"[A-Z][a-z]{1,24}(?:\s+[A-Z][a-z]{1,24})?"
+)
 _RELATION_PERSON = re.compile(
     r"\bmy\s+(sister|brother|wife|husband|partner|girlfriend|boyfriend|mom|mother|"
     r"dad|father|boss|manager|mentor|colleague|coworker|teammate|classmate|friend|"
-    r"buddy|pal|bestie|mate|roommate|neighbor|neighbour|doctor|therapist|coach|"
-    r"advisor|client|son|daughter|cousin|aunt|uncle)\s+"
-    r"([A-Z][a-z]{1,24}(?:\s+[A-Z][a-z]{1,24})?)",
+    r"buddy|pal|bestie|mate|roommate|neighbor|neighbour|doctor|dentist|therapist|"
+    r"lawyer|attorney|accountant|vet|trainer|physio|optometrist|coach|advisor|"
+    r"client|son|daughter|cousin|aunt|uncle)"
+    r"(?:\s+(?:appointment\s+is\s+with|is|to))?\s+"
+    f"({_PERSON_NAME})",
 )
 _SOCIAL_PERSON = re.compile(
     r"\b(?:called|texted|emailed|messaged|met(?:\s+with)?|saw|visiting|meeting|"
     r"lunch with|dinner with|breakfast with|coffee with|ramen with|drinks with|"
     r"talked to|spoke with|catching up with|hanging out with|climbing with|"
-    r"pairing with|working with|grabbed\s+[a-z]+\s+with|"
+    r"pairing with|working with|grabbed\s+[a-z]+\s+with|appointment\s+with|"
     r"recommended by|suggested by|sent by|shared by)\s+"
-    r"([A-Z][a-z]{1,24}(?:\s+[A-Z][a-z]{1,24})?)",
+    f"({_PERSON_NAME})",
+)
+_SWITCHED_PROVIDER = re.compile(
+    r"\bswitched\s+my\s+(doctor|dentist|therapist|lawyer|trainer|vet|coach|advisor)\s+to\s+"
+    f"({_PERSON_NAME})"
+    r"(?:\s+(?:on|next|this)\s+[A-Za-z0-9 ]{2,25})?",
+    re.I,
 )
 _PLACE_MENTION = re.compile(
     r"\b(?:moved to|moving to|flying to|trip to|travell?ing to|visiting|vacation in|"
@@ -234,6 +245,16 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
             attrs={"relationship": relation},
         )
 
+    for match in _SWITCHED_PROVIDER.finditer(text):
+        relation = match.group(1).strip().casefold()
+        person = match.group(2).strip()
+        _add_entity(
+            person,
+            "person",
+            summary=f"User's current {relation} ({text[:160]})",
+            attrs={"relationship": relation},
+        )
+
     for match in _SOCIAL_PERSON.finditer(text):
         person = match.group(1).strip()
         _add_entity(person, "person", summary=text[:180])
@@ -290,6 +311,11 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
                 loop = _clean_phrase(part, 140)
                 if len(loop.split()) >= 3 and loop not in open_loops:
                     open_loops.append(loop)
+
+    for match in _SWITCHED_PROVIDER.finditer(text):
+        loop = _clean_phrase(match.group(0), 140)
+        if loop and loop not in open_loops:
+            open_loops.append(loop)
 
     if open_loops:
         if threads:

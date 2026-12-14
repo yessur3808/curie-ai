@@ -157,12 +157,17 @@ def analyze_turn(
     resolved_entities: tuple[EntityReference, ...] = (),
 ) -> TurnAnalysis:
     """Create a bounded goal model before any memory retrieval or model prompt."""
+    from agent.intent_router import strip_untrusted_attachment_blocks
+
     trace_id = trace_id or uuid.uuid4().hex
-    decisions, preserve_order, decomposition = _compound_operational_plan(
-        effective_text, owner_id, history
+    routing_effective = strip_untrusted_attachment_blocks(effective_text)
+    decisions, preserve_order, decomposition = (
+        _compound_operational_plan(routing_effective, owner_id, history)
+        if routing_effective
+        else ((), True, None)
     )
-    if not decisions:
-        decision = route_operational_request(effective_text, owner_id, history)
+    if not decisions and routing_effective:
+        decision = route_operational_request(routing_effective, owner_id, history)
         decisions = (decision,) if decision else ()
 
     subgoals: list[SubGoal] = []

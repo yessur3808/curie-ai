@@ -72,7 +72,9 @@ _MUTATING_CUE = re.compile(
 
 def should_invoke_read_loop(user_text: str) -> bool:
     """Return True for multi-domain read/synthesis asks (explicit or semantic, never mutations)."""
-    text = str(user_text or "").strip()
+    from agent.intent_router import strip_untrusted_attachment_blocks
+
+    text = strip_untrusted_attachment_blocks(user_text)
     if len(text.split()) < 6:
         return False
     if _MUTATING_CUE.search(text):

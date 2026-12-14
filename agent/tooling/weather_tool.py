@@ -160,6 +160,33 @@ def _extract_bare_city_candidate(raw: str) -> str | None:
     return None
 
 
+_SELF_CORRECTION_PIVOT = re.compile(
+    r"\b(?:(?:actually\s+)?(?:scratch\s+that|never\s*mind)|"
+    r"wait\s+no|no\s+wait|actually\s+make\s+it|make\s+it|"
+    r"i\s+meant|change\s+that\s+to|instead\s+(?:check|make\s+it))\b",
+    re.I,
+)
+
+
+def _resolve_self_corrected_city(query: str, extract_city_fn: Any) -> str | None:
+    """When spoken/chat input self-corrects a city, prefer the latest correction."""
+    if not _SELF_CORRECTION_PIVOT.search(query):
+        return None
+    segments = [
+        seg.strip(" ,.!?;:-")
+        for seg in _SELF_CORRECTION_PIVOT.split(query)
+        if seg and seg.strip(" ,.!?;:-")
+    ]
+    for seg in reversed(segments[1:]):
+        found = extract_city_fn(seg)
+        if found:
+            return found
+        bare = _extract_bare_city_candidate(seg)
+        if bare:
+            return extract_city_fn(f"weather in {bare}") or bare
+    return None
+
+
 class WeatherTool:
     name = "weather"
     read_only = True
@@ -180,7 +207,10 @@ class WeatherTool:
             extract_city_from_message(f"weather in {explicit_place}")
             or (explicit_place.title() if explicit_place else None)
             if explicit_place
-            else extract_city_from_message(query)
+            else (
+                _resolve_self_corrected_city(query, extract_city_from_message)
+                or extract_city_from_message(query)
+            )
         )
         if not city and query and len(query.split()) <= 5:
             bare = _extract_bare_city_candidate(query)
