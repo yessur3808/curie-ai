@@ -12,7 +12,7 @@ from utils.conversions import (
     format_currency_result,
     get_popular_currencies,
 )
-from utils.units import convert_unit, format_unit_result
+from utils.units import convert_unit, format_unit_result, is_known_unit
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +95,15 @@ def is_currency_code(unit: str) -> bool:
     """
     Heuristically check if a unit string looks like a currency code.
 
-    We treat any 3-letter alphabetic code as a potential currency and let
-    `convert_currency` or its backing API validate whether the code is
-    actually supported.
+    Known physical/time/data units (such as GiB, MiB, sec, min, hrs, lbs)
+    are never treated as currency codes.
     """
     if unit is None:
         return False
     code = unit.strip().upper()
     if not code:
+        return False
+    if is_known_unit(code):
         return False
     # ISO-4217 currency codes are 3-letter alphabetic strings.
     return len(code) == 3 and code.isalpha()
@@ -125,6 +126,18 @@ async def handle_conversion(message: str) -> Optional[str]:
     value = params["value"]
     from_unit = params["from_unit"]
     to_unit = params["to_unit"]
+
+    # Prefer deterministic unit conversion whenever both sides are known units
+    # (prevents 3-letter units like GiB/MiB/sec/min/lbs from colliding with ISO-4217).
+    if is_known_unit(from_unit) and is_known_unit(to_unit):
+        try:
+            result = convert_unit(value, from_unit, to_unit)
+            if result:
+                return format_unit_result(result)
+            return f"Sorry, I couldn't convert from {from_unit} to {to_unit}. Please check that the units are compatible and try again."
+        except Exception as e:
+            logger.error(f"Unit conversion error: {e}")
+            return "Sorry, there was an error performing the unit conversion."
 
     # Determine if this is a currency or unit conversion
     from_is_currency = is_currency_code(from_unit)

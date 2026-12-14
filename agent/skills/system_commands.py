@@ -184,14 +184,26 @@ _LOG_LINES_RE = re.compile(
 # ─── Detection ────────────────────────────────────────────────────────────────
 
 
+_NL_NON_COMMAND_PREFIX = re.compile(
+    r"^\s*(?:(?:hey|hi)[, ]+(?:curie[, ]+)?)?"
+    r"(?:(?:please|(?:can|could|would|will)\s+you(?:\s+please)?)\s+)?"
+    r"(?:draft|write|compose|rewrite|edit|tighten|shorten|rephrase|translate|explain)\b",
+    re.IGNORECASE,
+)
+
+
 def detect_system_command(text: str) -> Optional[str]:
     """
     Return the detected command name (status/metrics/tasks/doctor/logs/start/stop/restart)
     or None if the text does not look like a system command.
     """
-    m = _SLASH_PREFIX.match(text.strip())
+    stripped = text.strip()
+    m = _SLASH_PREFIX.match(stripped)
     if m:
         return m.group("cmd").lower()
+
+    if _NL_NON_COMMAND_PREFIX.match(stripped):
+        return None
 
     for cmd, pat in _NL_PATTERNS.items():
         if pat.search(text):

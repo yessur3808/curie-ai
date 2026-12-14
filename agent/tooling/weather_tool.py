@@ -114,6 +114,52 @@ def _recent_weather_context(
     return None, None
 
 
+_BARE_CITY_NOISE = re.compile(
+    r"\b(?:weather|forecast|temperature|temp|rain|raining|umbrella|conditions?|"
+    r"climate|humidity|wind|check|get|show|tell|me|what(?:'s| is)|how(?:'s| is)|"
+    r"like|right now|currently|today|tomorrow|tonight|this week|next week|"
+    r"outside|there|here|in|for|at|of|the|a|an|please|now|will|it|be|going|to|"
+    r"gonna|pour|storm|chilly|cold|hot|warm|dry|wet)\b",
+    re.I,
+)
+_BARE_CITY_NON_PLACES = frozenset(
+    {
+        "home",
+        "my",
+        "city",
+        "location",
+        "area",
+        "local",
+        "locally",
+        "outside",
+        "there",
+        "here",
+        "weekend",
+        "morning",
+        "afternoon",
+        "evening",
+        "night",
+    }
+)
+
+
+def _extract_bare_city_candidate(raw: str) -> str | None:
+    """Resolve short tool-call inputs like 'Lisbon' or 'Lisbon weather'."""
+    cleaned = _BARE_CITY_NOISE.sub(" ", str(raw or ""))
+    cleaned = re.sub(r"[^A-Za-zÀ-ÿ'\-\s]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" '-")
+    if not cleaned:
+        return None
+    words = cleaned.split()
+    if not 1 <= len(words) <= 3:
+        return None
+    if any(w.casefold() in _BARE_CITY_NON_PLACES for w in words):
+        return None
+    if all(len(w) >= 2 for w in words):
+        return cleaned.title()
+    return None
+
+
 class WeatherTool:
     name = "weather"
     read_only = True
@@ -128,8 +174,18 @@ class WeatherTool:
             is_hong_kong_location,
         )
 
-        query = str(params.get("query", ""))
-        city = extract_city_from_message(query)
+        query = str(params.get("query", "")).strip()
+        explicit_place = str(params.get("city") or params.get("location") or "").strip()
+        city = (
+            extract_city_from_message(f"weather in {explicit_place}")
+            or (explicit_place.title() if explicit_place else None)
+            if explicit_place
+            else extract_city_from_message(query)
+        )
+        if not city and query and len(query.split()) <= 5:
+            bare = _extract_bare_city_candidate(query)
+            if bare:
+                city = extract_city_from_message(f"weather in {bare}") or bare
         from utils.temporal_context import local_now
 
         today = local_now(context.profile).date()

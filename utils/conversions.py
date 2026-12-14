@@ -46,27 +46,35 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
         return cached
 
     try:
-        url = f"https://api.exchangerate.host/latest?base={base_currency.upper()}"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            response = await client.get(url)
-            if response.status_code == 200:
+        primary_url = (
+            f"https://api.exchangerate.host/latest?base={base_currency.upper()}"
+        )
+        fallback_url = f"https://open.er-api.com/v6/latest/{base_currency.upper()}"
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0), follow_redirects=True
+        ) as client:
+            for url in (primary_url, fallback_url):
+                response = await client.get(url)
+                if response.status_code != 200:
+                    logger.warning(
+                        "Exchange rate endpoint %s returned HTTP %s",
+                        url,
+                        response.status_code,
+                    )
+                    continue
                 data = response.json()
-                if data.get("success", False) and "rates" in data:
+                ok = data.get("success", False) or data.get("result") == "success"
+                if ok and isinstance(data.get("rates"), dict):
                     rates = data["rates"]
-                    # Update cache with per-base timestamp
                     _rate_cache.set(base_currency, rates)
                     logger.info(
-                        f"Fetched {len(rates)} exchange rates for {base_currency}"
+                        "Fetched %d exchange rates for %s", len(rates), base_currency
                     )
                     return rates
-                else:
-                    logger.error(f"API returned unsuccessful response: {data}")
-                    return None
-            else:
-                logger.error(
-                    f"Failed to fetch exchange rates: HTTP {response.status_code}"
+                logger.warning(
+                    "Exchange rate endpoint %s returned unsuccessful payload", url
                 )
-                return None
+        return None
     except httpx.TimeoutException as e:
         logger.error(f"Timeout fetching exchange rates: {e}")
         return None

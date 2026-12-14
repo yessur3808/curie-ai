@@ -190,6 +190,8 @@ TIME_UNITS = {
 
 # Digital storage conversions (base: bytes)
 DATA_UNITS = {
+    "bit": 0.125,
+    "bits": 0.125,
     "b": 1.0,
     "byte": 1.0,
     "bytes": 1.0,
@@ -241,6 +243,27 @@ def convert_temperature(value: float, from_unit: str, to_unit: str) -> Optional[
         return from_celsius + 273.15
     else:
         return None
+
+
+def is_known_unit(unit: str) -> bool:
+    """Return True if *unit* matches any supported physical/time/data unit."""
+    if not unit:
+        return False
+    normalized = unit.lower().strip()
+    if not normalized:
+        return False
+    return normalized in TEMPERATURE_UNITS or any(
+        normalized in table
+        for table in (
+            LENGTH_UNITS,
+            MASS_UNITS,
+            VOLUME_UNITS,
+            SPEED_UNITS,
+            AREA_UNITS,
+            TIME_UNITS,
+            DATA_UNITS,
+        )
+    )
 
 
 def convert_unit(

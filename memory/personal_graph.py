@@ -427,7 +427,18 @@ class PersonalMemoryGraph:
                     **json.loads(existing["attributes_json"] or "{}"),
                     **dict(attributes or {}),
                 }
-                merged_summary = str(summary or existing["summary"] or "")[:400]
+                existing_summary = str(existing["summary"] or "").strip()
+                new_summary = str(summary or "").strip()
+                if new_summary and existing_summary:
+                    if new_summary.casefold() in existing_summary.casefold():
+                        merged_summary = existing_summary[:400]
+                    elif existing_summary.casefold() in new_summary.casefold():
+                        merged_summary = new_summary[:400]
+                    else:
+                        combined = f"{existing_summary}; {new_summary}"
+                        merged_summary = combined[:400]
+                else:
+                    merged_summary = (new_summary or existing_summary)[:400]
                 mentions = int(existing["mention_count"] or 0) + 1
             else:
                 merged_aliases = list(dict.fromkeys(clean_aliases))[:20]

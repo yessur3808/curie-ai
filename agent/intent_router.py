@@ -1056,9 +1056,18 @@ def classify_request(
         )
 
     candidates: list[ToolRequest] = []
-    if re.search(
+    is_drafting_request = bool(
+        re.match(
+            r"^\s*(?:(?:hey|hi)[, ]+(?:curie[, ]+)?)?"
+            r"(?:(?:please|(?:can|could|would|will)\s+you(?:\s+please)?)\s+)?"
+            r"(?:draft|write|compose|rewrite|edit|tighten|shorten|rephrase|translate|explain)\b",
+            lowered,
+        )
+    )
+    if not is_drafting_request and re.search(
         r"\b(?:what|show|check|inspect)\b.{0,40}\b(?:using|uses)\b.{0,20}\b(?:ram|memory)\b|"
-        r"\b(?:ram|memory) usage\b|"
+        r"\b(?:check|show|get|inspect|what(?:'s| is)|how(?:'s| is)|current|host|server|system|my|your)\b.{0,25}\b(?:ram|memory) usage\b|"
+        r"^\s*(?:please\s+)?(?:ram|memory) usage\s*[.!?]*$|"
         r"\bhow much\s+(?:ram|memory)\s+(?:do you have left|is (?:left|available|free))\b|"
         r"\bhow much\s+(?:ram|memory)\s+(?:you(?:'re| are)|"
         r"(?:is|are)\s+(?:you|curie|the system))\s+using\b|"

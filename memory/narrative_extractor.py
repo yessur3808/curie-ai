@@ -25,14 +25,17 @@ _MIN_WORDS = 3
 
 _RELATION_PERSON = re.compile(
     r"\bmy\s+(sister|brother|wife|husband|partner|girlfriend|boyfriend|mom|mother|"
-    r"dad|father|boss|manager|mentor|colleague|coworker|friend|roommate|doctor|"
-    r"therapist|coach|advisor|son|daughter|cousin|aunt|uncle)\s+"
+    r"dad|father|boss|manager|mentor|colleague|coworker|teammate|classmate|friend|"
+    r"buddy|pal|bestie|mate|roommate|neighbor|neighbour|doctor|therapist|coach|"
+    r"advisor|client|son|daughter|cousin|aunt|uncle)\s+"
     r"([A-Z][a-z]{1,24}(?:\s+[A-Z][a-z]{1,24})?)",
 )
 _SOCIAL_PERSON = re.compile(
-    r"\b(?:with|called|texted|emailed|met|saw|visiting|meeting|lunch with|dinner with|"
-    r"coffee with|talked to|spoke with|catching up with|recommended by|suggested by|"
-    r"sent by|shared by)\s+"
+    r"\b(?:called|texted|emailed|messaged|met(?:\s+with)?|saw|visiting|meeting|"
+    r"lunch with|dinner with|breakfast with|coffee with|ramen with|drinks with|"
+    r"talked to|spoke with|catching up with|hanging out with|climbing with|"
+    r"pairing with|working with|grabbed\s+[a-z]+\s+with|"
+    r"recommended by|suggested by|sent by|shared by)\s+"
     r"([A-Z][a-z]{1,24}(?:\s+[A-Z][a-z]{1,24})?)",
 )
 _PLACE_MENTION = re.compile(
@@ -42,8 +45,12 @@ _PLACE_MENTION = re.compile(
 )
 _PROJECT_MENTION = re.compile(
     r"\b(?:working on|building|launching|shipping|migrating|debugging|planning|designing|"
-    r"preparing for|training for)\s+(?:my|our|the|a|an)?\s*"
+    r"preparing for|training for)\s+(?:(?:my|our|the|a|an)\s+)?"
     r"([a-zA-Z0-9][a-zA-Z0-9 _-]{2,55}?)(?:[.!?,;]|\s+(?:and|but|so|because|before|by|for|with|this|next|today|tomorrow)\b|$)",
+    re.I,
+)
+_LEADING_PREPOSITION = re.compile(
+    r"^(?:with|for|on|in|to|at|by|about|from|into|of|my|our|your|his|her|their)\b",
     re.I,
 )
 _OPEN_LOOP_CUE = re.compile(
@@ -58,7 +65,11 @@ _OPEN_LOOP_CUE = re.compile(
 _COMPOUND_LOOP_SPLIT = re.compile(
     r"\s+and\s+(?=(?:book|renew|call|email|text|pay|buy|finish|submit|check|"
     r"schedule|decide|fix|send|pick\s+up|order|cancel|confirm|update|review|"
-    r"prepare|grab|get|set\s+up|talk\s+to|meet|write|clean|pack|apply)\b)",
+    r"prepare|grab|get|set\s+up|talk\s+to|meet|write|clean|pack|apply|"
+    r"compare|research|look\s+into|plan|finalize|follow\s+up|ask|tell|bring|"
+    r"return|file|register|sign|sort|organize|verify|test|deploy|migrate|"
+    r"refactor|debug|build|ship|sync|upload|download|backup|replace|install|"
+    r"benchmark|profile|audit|upgrade)\b)",
     re.I,
 )
 _SLANG_AND_TIME_TAIL = re.compile(
@@ -114,6 +125,31 @@ _STOP_NAMES = frozenset(
         "dinner",
         "breakfast",
         "coffee",
+        "python",
+        "rust",
+        "sqlite",
+        "postgres",
+        "postgresql",
+        "docker",
+        "linux",
+        "redis",
+        "mongodb",
+        "vulkan",
+        "react",
+        "node",
+        "typescript",
+        "javascript",
+        "java",
+        "golang",
+        "kubernetes",
+        "nginx",
+        "github",
+        "git",
+        "telegram",
+        "whatsapp",
+        "signal",
+        "slack",
+        "discord",
     }
 )
 _GENERIC_PROJECTS = frozenset(
@@ -194,7 +230,7 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
         _add_entity(
             person,
             "person",
-            summary=f"User's {relation}",
+            summary=f"User's {relation} ({text[:160]})",
             attrs={"relationship": relation},
         )
 
@@ -209,21 +245,30 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
     threads: list[dict[str, Any]] = []
     seen_threads: set[str] = set()
 
-    for match in _PROJECT_MENTION.finditer(text):
-        project = _clean_phrase(_SLANG_AND_TIME_TAIL.sub("", match.group(1)), 80)
-        if not project or project.casefold() in _GENERIC_PROJECTS or len(project) < 4:
+    for clause in re.split(r"(?<=[.!?])\s+|\n+", text):
+        stripped_proj_clause = clause.strip()
+        if not stripped_proj_clause or stripped_proj_clause.endswith("?"):
             continue
-        _add_entity(project, "project", summary=text[:180])
-        if project.casefold() not in seen_threads:
-            seen_threads.add(project.casefold())
-            threads.append(
-                {
-                    "title": project,
-                    "summary": text[:240],
-                    "open_loops": [],
-                    "resolved_loops": [],
-                }
-            )
+        for match in _PROJECT_MENTION.finditer(stripped_proj_clause):
+            project = _clean_phrase(_SLANG_AND_TIME_TAIL.sub("", match.group(1)), 80)
+            if (
+                not project
+                or project.casefold() in _GENERIC_PROJECTS
+                or _LEADING_PREPOSITION.search(project)
+                or len(project) < 4
+            ):
+                continue
+            _add_entity(project, "project", summary=text[:180])
+            if project.casefold() not in seen_threads:
+                seen_threads.add(project.casefold())
+                threads.append(
+                    {
+                        "title": project,
+                        "summary": text[:240],
+                        "open_loops": [],
+                        "resolved_loops": [],
+                    }
+                )
 
     open_loops: list[str] = []
     # Split into sentence clauses so questions ("should I crash early?") are never

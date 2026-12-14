@@ -155,10 +155,40 @@ class BoundedReadAgent:
         return llm_manager.ask_llm(
             prompt,
             temperature=0.15,
-            max_tokens=480,
+            max_tokens=320,
             role="reasoning",
             owner_scope=owner_scope,
         )
+
+    @staticmethod
+    def _prioritized_catalog(
+        user_text: str, catalog: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        """Keep the ReAct tool list compact and focused on matched read domains."""
+        if len(catalog) <= 8:
+            return catalog
+        domain_tools: dict[str, tuple[str, ...]] = {
+            "memory": ("memory_search",),
+            "calendar": ("calendar_list",),
+            "weather": ("weather",),
+            "portfolio": ("portfolio_snapshot", "schwab_positions", "stock_quote"),
+            "reminders": ("reminder_list",),
+            "email": ("gmail_search", "gmail_read"),
+            "transit": ("bus_arrivals",),
+            "analytics": ("observatory_project_analytics",),
+        }
+        chosen: set[str] = {"memory_search"}
+        for domain, pattern in _DOMAIN_CUES:
+            if pattern.search(user_text):
+                for tool_name in domain_tools.get(domain, ()):
+                    if tool_name in catalog:
+                        chosen.add(tool_name)
+        if "research" in catalog and re.search(
+            r"\b(?:news|latest|headlines|recent|search|look up)\b", user_text, re.I
+        ):
+            chosen.add("research")
+        filtered = {k: v for k, v in catalog.items() if k in chosen}
+        return filtered if len(filtered) >= 2 else catalog
 
     def _build_step_prompt(
         self,
@@ -167,9 +197,10 @@ class BoundedReadAgent:
         observations: list[dict[str, Any]],
         remaining_steps: int,
     ) -> str:
+        scoped = self._prioritized_catalog(user_text, catalog)
         tool_lines = [
             f"- {name}: {getattr(cap, 'description', '')[:160]} | schema={json.dumps(getattr(cap, 'input_schema', {}), separators=(',', ':'))}"
-            for name, cap in sorted(catalog.items())
+            for name, cap in sorted(scoped.items())
         ]
         obs_block = (
             json.dumps(observations, ensure_ascii=False, default=str)[:4500]
@@ -180,7 +211,10 @@ class BoundedReadAgent:
             "You are Curie's bounded read-only synthesis planner.\n"
             "Available READ-ONLY tools (you cannot run write/mutating actions):\n"
             + "\n".join(tool_lines)
-            + "\n\nRespond with ONLY a single JSON object:\n"
+            + "\n\nRules:\n"
+            "- Gather ALL distinct information needed for the user's request before giving a final answer (do not repeat a tool call).\n"
+            '- For weather, include the explicit city name in query, e.g. {"query": "weather in Lisbon"}.\n'
+            "- Respond with ONLY a single JSON object:\n"
             '- To gather missing info: {"action": "tool", "tool": "<name>", "arguments": {...}}\n'
             '- When ready to answer: {"action": "final", "answer": "<direct helpful answer grounded strictly in observations>"}\n'
             f"\nRemaining tool steps: {remaining_steps}\n"

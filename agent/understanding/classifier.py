@@ -89,7 +89,12 @@ _SIGNALS: tuple[tuple[re.Pattern[str], tuple[IntentLeaf, ...]], ...] = (
         (IntentLeaf.EXTERNAL_ACCOUNT_READ, IntentLeaf.SCHEDULE),
     ),
     (
-        re.compile(r"\b(?:dashboard|telemetry|component health|curie.*health)\b", re.I),
+        re.compile(
+            r"\b(?:dashboard|component health|curie.*health)\b|"
+            r"\btelemetry\b(?!\s+(?:daemon|service|pipeline|sdk|library|"
+            r"collector|exporter|crate|module|binary)\b)",
+            re.I,
+        ),
         (IntentLeaf.HEALTH,),
     ),
     (
@@ -111,10 +116,23 @@ _SIGNALS: tuple[tuple[re.Pattern[str], tuple[IntentLeaf, ...]], ...] = (
 )
 
 
+_MEMORY_RECALL_QUESTION = re.compile(
+    r"\bremind\s+me\s+(?:(?:again|quick|real\s+quick|please|one\s+more\s+time)\s+)?"
+    r"(?:who|what|where|why|how|which|if|whether|about\s+(?:who|what|where|why))\b",
+    re.I,
+)
+
+
 def relevant_taxonomy_subset(text: str) -> tuple[IntentLeaf, ...]:
     selected: list[IntentLeaf] = [IntentLeaf.CONVERSATION, IntentLeaf.UNSUPPORTED]
+    is_memory_recall = bool(_MEMORY_RECALL_QUESTION.search(text))
     for pattern, leaves in _SIGNALS:
         if pattern.search(text):
+            if is_memory_recall and set(leaves) <= {
+                IntentLeaf.REMINDER,
+                IntentLeaf.HEALTH,
+            }:
+                continue
             selected.extend(leaves)
     if len(selected) == 2:
         selected.extend(

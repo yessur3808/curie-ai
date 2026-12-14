@@ -1403,8 +1403,10 @@ def _sanity_filter_response(response: str) -> str:
     if not response or len(response.strip()) == 0:
         return "I'm having trouble formulating a response. Could you rephrase that?"
 
-    # Check for excessive character repetition (e.g., "aaaaaaa" or "hahahaha")
-    if re.search(r"(.)\1{10,}", response):
+    # Check for excessive gibberish repetition (e.g., "aaaaaaaaaaa"), while
+    # allowing legitimate digits (e.g., IEEE-754 "0.30000000000000004"),
+    # whitespace indentation, and Markdown dividers ("-----------").
+    if re.search(r"([^\s\d\-=_*`~#.|])\1{10,}", response):
         return "I apologize, I seem to have generated an invalid response. Could you try asking again?"
 
     # Check for excessive word repetition
