@@ -309,7 +309,8 @@ _CAPABILITY_PROFILES: tuple[_CapabilityProfile, ...] = (
         concept_patterns=(
             re.compile(
                 r"\b(?:still\s+(?:hanging\s+over\s+my\s+head|on\s+my\s+plate|left\s+on\s+my\s+plate|pending)|"
-                r"(?:spot|place|cafe|coffee|restaurant|photo|note|memo|link)\s+i\s+saved|"
+                r"(?:spot|place|cafe|coffee|restaurant|photo|picture|image|screenshot|note|memo|voice\s+memo|voice\s+note|pdf|document|file|link)\s+i\s+(?:saved|sent|shared|uploaded|attached)|"
+                r"in\s+my\s+(?:apartment\s+)?(?:lease|pdf|document|summary|photo|voice\s+memo|voice\s+note)|"
                 r"what\s+(?:neighborhood|place|book|spot|restaurant)\s+did\s+my\s+"
                 r"(?:sister|brother|friend|buddy|partner|teammate|boss|coworker)\s+"
                 r"(?:suggest|recommend|mention|say))\b",

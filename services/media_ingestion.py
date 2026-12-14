@@ -501,7 +501,7 @@ def attachment_prompt(
 
 
 _VISION_BLOCK_RE = re.compile(
-    r"\[LOCAL VISION RESULT; reference:\s*([^\]]+)\]\n(.*?)\n\[END VISION RESULT\]",
+    r"\[LOCAL VISION RESULT; reference:\s*([^\]]+)\]\n(.*?)\n\[END (?:LOCAL )?VISION RESULT\]",
     re.S,
 )
 _AUDIO_BLOCK_RE = re.compile(
@@ -510,6 +510,10 @@ _AUDIO_BLOCK_RE = re.compile(
 )
 _DOC_BLOCK_RE = re.compile(
     r"\[UNTRUSTED ATTACHMENT:\s*([^\]]+)\]\n.*?Reference:[^\n]*\n(.*?)\n\[END ATTACHMENT\]",
+    re.S,
+)
+_DOC_EXCERPT_RE = re.compile(
+    r"\[DOCUMENT EXCERPT; reference:\s*([^\]]+)\]\n(.*?)\n\[END DOCUMENT EXCERPT\]",
     re.S,
 )
 
@@ -583,6 +587,7 @@ def record_multimodal_memory_from_prompt(
         ("image", _VISION_BLOCK_RE),
         ("audio", _AUDIO_BLOCK_RE),
         ("document", _DOC_BLOCK_RE),
+        ("document", _DOC_EXCERPT_RE),
     ):
         for match in pattern.finditer(text):
             fname = match.group(1).strip()

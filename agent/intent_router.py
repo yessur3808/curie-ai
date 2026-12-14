@@ -505,6 +505,48 @@ def classify_request(
     if not text or discussion_only(text):
         return None
     if history:
+        weather_followup = re.fullmatch(
+            r"\s*(?:wait[, ]+|and[, ]+|actually[, ]+|ok(?:ay)?[, ]+)?"
+            r"(?:what|how)\s+about\s+(?:in\s+)?([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ '\-]{1,40}?)"
+            r"(?:\s+(today|tomorrow|tonight|right\s+now|this\s+week|next\s+week))?\s*[?!.]*\s*",
+            text,
+            re.I,
+        )
+        if weather_followup:
+            rows = list(history)[-6:]
+            for index in range(len(rows) - 1, -1, -1):
+                item = rows[index]
+                role = (
+                    item.get("role")
+                    if isinstance(item, dict)
+                    else (
+                        item[0]
+                        if isinstance(item, (tuple, list)) and len(item) >= 2
+                        else None
+                    )
+                )
+                content = (
+                    item.get("content", "")
+                    if isinstance(item, dict)
+                    else (
+                        item[1]
+                        if isinstance(item, (tuple, list)) and len(item) >= 2
+                        else ""
+                    )
+                )
+                if role != "user":
+                    continue
+                prior = classify_request(
+                    str(content), history=rows[:index], timezone_name=timezone_name
+                )
+                if prior is not None and prior.action == "weather":
+                    city_part = weather_followup.group(1).strip()
+                    when_part = (weather_followup.group(2) or "").strip()
+                    when_suffix = f" {when_part}" if when_part else ""
+                    return ToolRequest(
+                        "weather", {"query": f"weather in {city_part}{when_suffix}"}
+                    )
+                break
         location_correction = re.fullmatch(
             r"\s*(?:actually[, ]+)?(?:no[, ]+)?I meant\s+([\w][\w '-]{0,70})[.!]?\s*"
             r"(?:Please\s+)?(?:check|look up)(?:\s+that)?\s+instead[.!]?\s*",

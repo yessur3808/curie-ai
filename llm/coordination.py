@@ -30,8 +30,13 @@ _ACTION_CAPABILITIES = {
     "send_message",
     "reminder_create",
 }
+_FENCED_CODE = re.compile(r"```.*?```", re.S)
 _CLAIM_CAPABILITIES = (
-    (r"turned|switched", {"home_control"}),
+    (
+        r"(?:turned|switched)\s+(?:on|off|up|down|the\s+(?:light|lamp|ac|air|heater|"
+        r"fan|tv|plug|switch|thermostat|device|bedroom|living\s+room|kitchen)|it\s+(?:on|off))",
+        {"home_control"},
+    ),
     (r"sent", {"send_message", "email_send"}),
     (r"posted|published", {"x_post", "send_message"}),
     (
@@ -85,13 +90,14 @@ def deterministic_issues(prompt, answer, user_text):
     successful = [
         o for o in actions if o.get("status") in {"verified", "already_satisfied"}
     ]
+    prose_answer = _FENCED_CODE.sub(" ", answer)
     issues = []
     for verbs, required in _CLAIM_CAPABILITIES:
         claim = re.search(
             r"\bI(?:'ve| have)?\s+(?:successfully\s+|already\s+|just\s+)?(?:"
             + verbs
             + r")\b",
-            answer,
+            prose_answer,
             re.I,
         )
         if claim and not any(

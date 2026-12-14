@@ -44,10 +44,9 @@ _SOCIAL_PERSON = re.compile(
     f"({_PERSON_NAME})",
 )
 _SWITCHED_PROVIDER = re.compile(
-    r"\bswitched\s+my\s+(doctor|dentist|therapist|lawyer|trainer|vet|coach|advisor)\s+to\s+"
+    r"(?i:\bswitched\s+my\s+(doctor|dentist|therapist|lawyer|trainer|vet|coach|advisor)\s+to\s+)"
     f"({_PERSON_NAME})"
-    r"(?:\s+(?:on|next|this)\s+[A-Za-z0-9 ]{2,25})?",
-    re.I,
+    r"(?i:\s+(?:on|next|this)\s+[A-Za-z0-9 ]{2,25})?",
 )
 _PLACE_MENTION = re.compile(
     r"\b(?:moved to|moving to|flying to|trip to|travell?ing to|visiting|vacation in|"
@@ -74,7 +73,7 @@ _OPEN_LOOP_CUE = re.compile(
     re.I,
 )
 _COMPOUND_LOOP_SPLIT = re.compile(
-    r"\s+and\s+(?=(?:book|renew|call|email|text|pay|buy|finish|submit|check|"
+    r"(?:,\s*(?:and\s+)?|\s+and\s+)(?=(?:book|renew|call|email|text|pay|buy|finish|submit|check|"
     r"schedule|decide|fix|send|pick\s+up|order|cancel|confirm|update|review|"
     r"prepare|grab|get|set\s+up|talk\s+to|meet|write|clean|pack|apply|"
     r"compare|research|look\s+into|plan|finalize|follow\s+up|ask|tell|bring|"
@@ -180,6 +179,14 @@ _GENERIC_PROJECTS = frozenset(
         "the issue",
         "a bug",
         "my day",
+        "night",
+        "morning",
+        "evening",
+        "afternoon",
+        "today",
+        "tomorrow",
+        "week",
+        "weekend",
     }
 )
 
@@ -305,10 +312,10 @@ def extract_narrative_deterministic(user_message: str) -> dict[str, Any]:
         ):
             continue
         for match in _OPEN_LOOP_CUE.finditer(stripped_clause):
-            raw_loop = _SLANG_AND_TIME_TAIL.sub("", match.group(0))
-            parts = _COMPOUND_LOOP_SPLIT.split(raw_loop)
+            parts = _COMPOUND_LOOP_SPLIT.split(match.group(0))
             for part in parts:
-                loop = _clean_phrase(part, 140)
+                cleaned_part = _SLANG_AND_TIME_TAIL.sub("", part)
+                loop = _clean_phrase(cleaned_part, 140)
                 if len(loop.split()) >= 3 and loop not in open_loops:
                     open_loops.append(loop)
 

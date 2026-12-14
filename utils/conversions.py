@@ -49,21 +49,39 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
         primary_url = (
             f"https://api.exchangerate.host/latest?base={base_currency.upper()}"
         )
-        fallback_url = f"https://open.er-api.com/v6/latest/{base_currency.upper()}"
+        fallback_urls = (
+            primary_url,
+            f"https://open.er-api.com/v6/latest/{base_currency.upper()}",
+            f"https://api.frankfurter.app/latest?from={base_currency.upper()}",
+        )
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(10.0), follow_redirects=True
         ) as client:
-            for url in (primary_url, fallback_url):
-                response = await client.get(url)
-                if response.status_code != 200:
+            for url in fallback_urls:
+                try:
+                    response = await client.get(url)
+                    if response.status_code != 200:
+                        logger.warning(
+                            "Exchange rate endpoint %s returned HTTP %s",
+                            url,
+                            response.status_code,
+                        )
+                        continue
+                    data = response.json()
+                except Exception as exc:
                     logger.warning(
-                        "Exchange rate endpoint %s returned HTTP %s",
+                        "Exchange rate endpoint %s failed (%s), trying fallback",
                         url,
-                        response.status_code,
+                        exc,
                     )
                     continue
-                data = response.json()
-                ok = data.get("success", False) or data.get("result") == "success"
+                if not isinstance(data, dict):
+                    continue
+                ok = (
+                    data.get("success", False)
+                    or data.get("result") == "success"
+                    or ("rates" in data and "base" in data and "success" not in data)
+                )
                 if ok and isinstance(data.get("rates"), dict):
                     rates = data["rates"]
                     _rate_cache.set(base_currency, rates)

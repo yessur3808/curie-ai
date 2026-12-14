@@ -186,10 +186,10 @@ def _parse_due_time(text: str) -> Optional[datetime]:
 
 def _extract_reminder_message(text: str) -> str:
     """Extract the descriptive part of a reminder request."""
-    # Strip leading trigger phrase
+    # Strip leading trigger phrase (word boundary prevents eating "to" from "tomorrow")
     cleaned = re.sub(
-        r"^\s*(remind me (to|about|that)?|set a reminder (for|to|that)?|"
-        r"reminder:?|alert me (to|about)?|don[\'']?t forget to)\s*",
+        r"^\s*(?:remind me(?:\s+(?:to|about|that))?\b|set a reminder(?:\s+(?:for|to|that))?\b|"
+        r"reminder:?|alert me(?:\s+(?:to|about))?\b|don[\'']?t forget to\b)\s*",
         "",
         text,
         flags=re.IGNORECASE,
@@ -199,7 +199,8 @@ def _extract_reminder_message(text: str) -> str:
     for pat in _TIME_PATTERNS:
         cleaned = pat.sub("", cleaned).strip()
 
-    # Remove filler connectors left at the end
+    # Strip leading/trailing filler connectors left after removing the time clause
+    cleaned = re.sub(r"^(?:to|about|that)\s+", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"\s*(–|-|at|in|on|by|before|after)\s*$", "", cleaned).strip()
 
     return cleaned or text.strip()
