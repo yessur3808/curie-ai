@@ -126,20 +126,23 @@ class MessageDedupeCache:
     def set(
         self, platform: str, external_chat_id: str, message_id: str, response: str
     ) -> None:
-        """Store a processed message and its response."""
+        """Store a processed message and its response (redacting credentials)."""
+        from agent.turn_envelope import redact_secrets
+
+        safe_response = redact_secrets(str(response))
         key = f"{platform}:{external_chat_id}:{message_id}"
         try:
             from memory import local_store
             from services.runtime_kernel import store_ingress_response
 
-            store_ingress_response(local_store._PATH, key, response)
+            store_ingress_response(local_store._PATH, key, safe_response)
         except Exception as exc:
             logger.warning(
                 "Native ingress response persistence failed; using process-local cache: %s",
                 exc,
             )
         with self.lock:
-            self.cache[key] = (time.time(), response)
+            self.cache[key] = (time.time(), safe_response)
             while len(self.cache) > self.max_size:
                 self.cache.popitem(last=False)
                 self.evictions += 1

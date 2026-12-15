@@ -42,25 +42,28 @@ def _finalize_react_response(
     session_manager_fn: Callable[[], Any],
     semantic_hints: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    from agent.turn_envelope import is_off_the_record
+
     react_reply = workflow.response_policy.finalize(
         loop_res.answer, user_text, profile=user_profile
     )
-    sm = session_manager_fn()
-    sm.add_message(platform, internal_id, "user", user_text)
-    sm.add_message(platform, internal_id, "assistant", react_reply)
-    workflow.learning_service.submit(
-        internal_id,
-        user_text,
-        react_reply,
-        source_message_id=message_id,
-        source_channel=platform,
-    )
-    workflow.dedupe_cache.set(
-        platform,
-        str(external_chat_id),
-        dedupe_message_id,
-        react_reply,
-    )
+    if not is_off_the_record(user_text):
+        sm = session_manager_fn()
+        sm.add_message(platform, internal_id, "user", user_text)
+        sm.add_message(platform, internal_id, "assistant", react_reply)
+        workflow.learning_service.submit(
+            internal_id,
+            user_text,
+            react_reply,
+            source_message_id=message_id,
+            source_channel=platform,
+        )
+        workflow.dedupe_cache.set(
+            platform,
+            str(external_chat_id),
+            dedupe_message_id,
+            react_reply,
+        )
     processing_time = (time.time() - start_time) * 1000
     coordination: dict[str, Any] = {
         "mode": mode,

@@ -194,11 +194,12 @@ def _build_compiler_prompt(
         '  "resolve_loops": [{"thread_id": "existing thread_id", "loop_text": "exact completed loop text"}]\n'
         "}\n"
         "Rules:\n"
-        "- Extract ONLY explicit, durable personal facts, life updates, people, or tasks stated by the owner (any language).\n"
+        "- Extract ONLY explicit, durable personal facts, life updates, people, or tasks stated by the owner — in ANY language (English, French, Spanish, German, Japanese, etc.). Always use English snake_case keys (e.g. location, preferred_drink, orthodontist).\n"
+        '- Multilingual example: if the owner writes "J\'ai déménagé à Lyon et je préfère le thé matcha", emit {"upsert_facts": {"location": "Lyon", "preferred_drink": "matcha tea"}, "supersede_record_ids": [], "upsert_entities": [{"name": "Lyon", "kind": "place", "summary": "Owner moved here"}], "add_open_loops": [], "resolve_loops": []}.\n'
         "- NEVER infer or hallucinate facts. If nothing durable is stated, return empty objects/arrays.\n"
         "- NEVER store passwords, API keys, tokens, card numbers, or one-time codes.\n"
         "- Only place IDs from Active Facts into supersede_record_ids when the user explicitly replaces, quits, or contradicts that fact.\n"
-        "- Only place IDs from Active Threads into resolve_loops when the user states that loop is finished/done/booked/cancelled.\n"
+        "- When Active Threads contains an open loop that the owner says they finished/booked/completed/cancelled, ALWAYS emit its exact thread_id and loop_text in resolve_loops.\n"
         "- Preserve honorifics (Dr., Prof., Mr., Ms.) in entity names.\n"
         f"\nActive Facts: {facts_json}\n"
         f"Active Threads: {threads_json}\n"
@@ -229,6 +230,8 @@ def _parse_delta_json(
     # 1. Facts
     clean_facts: dict[str, Any] = {}
     raw_facts = parsed.get("upsert_facts")
+    if not isinstance(raw_facts, Mapping):
+        raw_facts = parsed.get("facts")
     if isinstance(raw_facts, Mapping):
         for raw_k, raw_v in list(raw_facts.items())[:8]:
             if (
@@ -260,6 +263,8 @@ def _parse_delta_json(
     # 2. Superseded record IDs (strictly validated against owner's snapshot)
     superseded: list[str] = []
     raw_sup = parsed.get("supersede_record_ids")
+    if not isinstance(raw_sup, list):
+        raw_sup = parsed.get("superseded_ids")
     if isinstance(raw_sup, list):
         for rid in raw_sup[:8]:
             srid = str(rid or "").strip()
@@ -269,6 +274,8 @@ def _parse_delta_json(
     # 3. Entities
     entities: list[CompiledEntity] = []
     raw_entities = parsed.get("upsert_entities")
+    if not isinstance(raw_entities, list):
+        raw_entities = parsed.get("entities")
     if isinstance(raw_entities, list):
         for item in raw_entities[:6]:
             if not isinstance(item, Mapping):
@@ -285,6 +292,8 @@ def _parse_delta_json(
     # 4. Open loops to add
     added_loops: list[CompiledLoop] = []
     raw_add = parsed.get("add_open_loops")
+    if not isinstance(raw_add, list):
+        raw_add = parsed.get("open_loops")
     if isinstance(raw_add, list):
         for item in raw_add[:6]:
             if not isinstance(item, Mapping):
@@ -302,6 +311,8 @@ def _parse_delta_json(
     # 5. Resolved loops (strictly validated against owner's active thread IDs)
     resolved: list[ResolvedLoop] = []
     raw_res = parsed.get("resolve_loops")
+    if not isinstance(raw_res, list):
+        raw_res = parsed.get("resolved_loops")
     if isinstance(raw_res, list):
         for item in raw_res[:6]:
             if not isinstance(item, Mapping):

@@ -520,9 +520,12 @@ def set_session_metadata(
     platform: str, internal_id: str, key: str, value: object
 ) -> None:
     """Persist one JSON-safe metadata value for a single conversation session."""
+    from agent.turn_envelope import redact_secrets
+
     clean_key = str(key).strip()
     if not clean_key or len(clean_key) > 96:
         raise ValueError("Session metadata key must be between 1 and 96 characters")
+    serialized = redact_secrets(json.dumps(value, default=str))
     now = datetime.now(timezone.utc).isoformat()
     with _LOCK, _managed_connection() as conn:
         conn.execute(
@@ -533,7 +536,7 @@ def set_session_metadata(
                 str(platform),
                 str(internal_id),
                 clean_key,
-                json.dumps(value, default=str),
+                serialized,
                 now,
             ),
         )

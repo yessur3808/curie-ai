@@ -207,6 +207,13 @@ class ModelConversationService:
             r"translate|format|shorten|proofread)\b",
             text,
         ):
+            from agent.turn_envelope import parse_turn_envelope
+
+            # Never downgrade untrusted attachments (voice transcripts, OCR,
+            # documents) to the small 4B fast model — keep them on the primary
+            # 35B tier for strong instruction-hierarchy resistance.
+            if parse_turn_envelope(user_text).has_attachments:
+                return "general"
             return "fast"
         return "general"
 

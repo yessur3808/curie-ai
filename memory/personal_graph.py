@@ -681,11 +681,29 @@ class PersonalMemoryGraph:
             ).fetchone()
             if not row:
                 return None
-            loops = [
-                item
-                for item in json.loads(row["open_loops_json"] or "[]")
-                if _canonical(item) != target_norm
-            ]
+            raw_loops = json.loads(row["open_loops_json"] or "[]")
+            target_tokens = {w for w in target_norm.split() if len(w) >= 3}
+
+            def _matches_loop(candidate: str) -> bool:
+                cand_norm = _canonical(candidate)
+                if not cand_norm or not target_norm:
+                    return False
+                if cand_norm == target_norm:
+                    return True
+                if len(target_norm) >= 6 and (
+                    target_norm in cand_norm or cand_norm in target_norm
+                ):
+                    return True
+                cand_tokens = {w for w in cand_norm.split() if len(w) >= 3}
+                if len(target_tokens) >= 2 and cand_tokens:
+                    overlap = len(target_tokens & cand_tokens)
+                    if overlap >= 2 and (
+                        overlap / min(len(target_tokens), len(cand_tokens)) >= 0.65
+                    ):
+                        return True
+                return False
+
+            loops = [item for item in raw_loops if not _matches_loop(item)]
             now = _now_iso()
             conn.execute(
                 "UPDATE memory_threads SET open_loops_json=?, last_active_at=?, updated_at=? "

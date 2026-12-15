@@ -100,6 +100,10 @@ class TurnEnvelope:
     is_meta_or_coding: bool
     has_secrets: bool
 
+    @property
+    def has_attachments(self) -> bool:
+        return bool(self.attachments)
+
 
 def is_off_the_record(text: str) -> bool:
     """Return True if the text explicitly asks not to be stored or remembered."""
