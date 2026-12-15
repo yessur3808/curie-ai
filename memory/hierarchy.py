@@ -150,6 +150,7 @@ _RETRIEVAL_TOTALS: dict[str, float] = {
 _NATIVE_MODULE: Any = None
 _NATIVE_IMPORT_ATTEMPTED = False
 _NATIVE_IMPORT_ERROR: str | None = None
+_NATIVE_IMPORT_LOCK = threading.Lock()
 _NATIVE_FAILURE_LOGGED = False
 logger = logging.getLogger(__name__)
 
@@ -164,14 +165,19 @@ def _native_kernel():
     global _NATIVE_MODULE, _NATIVE_IMPORT_ATTEMPTED, _NATIVE_IMPORT_ERROR
     if _NATIVE_IMPORT_ATTEMPTED:
         return _NATIVE_MODULE
-    _NATIVE_IMPORT_ATTEMPTED = True
-    try:
-        import _curie_memory_kernel as native
+    with _NATIVE_IMPORT_LOCK:
+        if _NATIVE_IMPORT_ATTEMPTED:
+            return _NATIVE_MODULE
+        try:
+            import _curie_memory_kernel as native
 
-        _NATIVE_MODULE = native
-    except Exception as error:
-        _NATIVE_IMPORT_ERROR = type(error).__name__
-    return _NATIVE_MODULE
+            _NATIVE_MODULE = native
+            _NATIVE_IMPORT_ERROR = None
+        except Exception as error:
+            _NATIVE_MODULE = None
+            _NATIVE_IMPORT_ERROR = type(error).__name__
+        _NATIVE_IMPORT_ATTEMPTED = True
+        return _NATIVE_MODULE
 
 
 def memory_kernel_status() -> dict[str, Any]:

@@ -41,6 +41,9 @@ import asyncio
 import datetime
 import logging
 import os
+from pathlib import Path
+import re
+import tempfile
 import threading
 import uuid
 from typing import Optional
@@ -151,6 +154,64 @@ def _receive_signal_messages(*, raise_on_error: bool = False) -> list:
         return []
 
 
+_SIGNAL_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SIGNAL_MIME_SUFFIXES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/wav": ".wav",
+}
+
+
+def _download_signal_attachment(attachment: dict, api_url: str) -> tuple[str, str, str]:
+    """Download one Signal attachment from signal-cli REST API with strict bounds."""
+    attachment_id = str(attachment.get("id") or "").strip()
+    if not _SIGNAL_ATTACHMENT_ID_RE.fullmatch(attachment_id) or ".." in attachment_id:
+        raise ValueError("Signal returned an invalid attachment identifier")
+    max_bytes = int(os.getenv("SIGNAL_MAX_ATTACHMENT_BYTES", str(20 * 1024 * 1024)))
+    if int(attachment.get("size") or 0) > max_bytes:
+        raise ValueError(
+            "That Signal attachment is too large. The current limit is 20 MB."
+        )
+    content_type = str(attachment.get("contentType") or "").strip().lower()
+    filename = (
+        str(attachment.get("filename") or "").strip() or f"signal_{attachment_id}"
+    )
+    raw_suffix = Path(os.path.basename(filename)).suffix.lower()
+    if re.fullmatch(r"\.[a-z0-9]{1,12}", raw_suffix):
+        suffix = raw_suffix
+    else:
+        suffix = _SIGNAL_MIME_SUFFIXES.get(content_type, ".bin")
+    fd, path = tempfile.mkstemp(prefix="curie_signal_", suffix=suffix)
+    os.close(fd)
+    total = 0
+    try:
+        with requests.get(
+            f"{api_url.rstrip('/')}/v1/attachments/{attachment_id}",
+            stream=True,
+            timeout=30,
+        ) as response:
+            response.raise_for_status()
+            with open(path, "wb") as output:
+                for chunk in response.iter_content(64 * 1024):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            "That Signal attachment is too large. The current limit is 20 MB."
+                        )
+                    output.write(chunk)
+        return path, filename, content_type
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        raise
+
+
 def _process_envelope(envelope: dict) -> None:
     """Process a single Signal message envelope (both nested and flat shapes)."""
     if not _workflow or not isinstance(envelope, dict):
@@ -160,11 +221,48 @@ def _process_envelope(envelope: dict) -> None:
         envelope["envelope"] if isinstance(envelope.get("envelope"), dict) else envelope
     )
     data_msg = inner.get("dataMessage") or {}
-    text = data_msg.get("message", "")
+    text = data_msg.get("message") or ""
+    attachments = data_msg.get("attachments") or []
     source = inner.get("source") or inner.get("sourceNumber") or ""
 
-    if not text or not source:
+    if (not text and not attachments) or not source:
         return
+
+    api_url = os.getenv("SIGNAL_CLI_API_URL", _API_URL)
+    attachment_descriptors: list[dict] = []
+    for item in attachments[:5]:
+        if not isinstance(item, dict):
+            continue
+        media_path = None
+        try:
+            media_path, filename, content_type = _download_signal_attachment(
+                item, api_url
+            )
+            attachment_descriptors.append(
+                {
+                    "filename": filename,
+                    "content_type": content_type,
+                    "size": int(item.get("size") or 0),
+                }
+            )
+            from services.media_ingestion import prepare_attachment_message
+
+            text = _run_async(
+                prepare_attachment_message(
+                    media_path,
+                    filename,
+                    text,
+                    content_type=content_type,
+                    persona=_workflow.persona,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Signal attachment processing failed: %s", exc)
+            _send_signal_message(source, str(exc))
+            return
+        finally:
+            if media_path:
+                Path(media_path).unlink(missing_ok=True)
 
     internal_id = _get_internal_id(source)
     normalized_input = {
@@ -175,6 +273,7 @@ def _process_envelope(envelope: dict) -> None:
         "text": text,
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
+        "attachments": attachment_descriptors,
     }
 
     # The Signal polling loop runs in a plain thread (no asyncio event loop),

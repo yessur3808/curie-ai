@@ -101,6 +101,9 @@ TOOL_PARAMETER_SPECS: dict[str, ParameterSpec] = {
     "ram_usage": ParameterSpec(),
     "hardware": ParameterSpec(),
     "network_speed": ParameterSpec(),
+    "calculator": ParameterSpec(
+        required=("query",), validators=(("query", _NONEMPTY),)
+    ),
     "gmail_search": ParameterSpec(
         required=("query",), validators=(("query", _NONEMPTY),)
     ),
@@ -1402,6 +1405,12 @@ def classify_request(
         lowered,
     ):
         candidates.append(ToolRequest("research", {"query": text}))
+
+    if not candidates and not is_drafting_request:
+        from agent.tooling.math_tool import solve_deterministic_math
+
+        if solve_deterministic_math(text) is not None:
+            candidates.append(ToolRequest("calculator", {"query": text}))
 
     unique = {candidate.action: candidate for candidate in candidates}
     # A named search source is a constraint on one request, not a second task.

@@ -150,7 +150,14 @@ async def is_safe_url(url: str) -> bool:
 
         # Block localhost variations (pre-check before DNS resolution)
         # Note: DNS resolution below will catch additional loopback addresses
-        if hostname.lower() in ("localhost", "0.0.0.0", "127.0.0.1", "::1", "::"):
+        # SSRF blocklist rejecting loopback and unspecified IPv4/IPv6 addresses.
+        if hostname.lower() in (
+            "localhost",
+            "0.0.0.0",  # nosec B104
+            "127.0.0.1",
+            "::1",
+            "::",
+        ):
             logger.warning(f"Blocked localhost URL: {url}")
             return False
 

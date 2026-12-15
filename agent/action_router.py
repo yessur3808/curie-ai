@@ -473,6 +473,14 @@ async def execute_request(
             verification_status="not_run",
             data={"approval_token": token},
         )
+        if connector.strip().casefold() in {"voice", "trained_voice"}:
+            approval = (
+                f"Say approve action {token} within 30 minutes to proceed, "
+                f"or reject action {token} to cancel."
+            )
+            if preview_text:
+                return f"{preview_text} {approval}"
+            return f"I can {req.explanation}. {approval}"
         approval = (
             f"Reply `/approve action {token}` within 30 minutes to apply exactly "
             f"this preview, or `/reject action {token}` to cancel."

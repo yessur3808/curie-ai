@@ -264,11 +264,12 @@ def ask_npu(
         "max_tokens": max_tokens or int(_env("LLM_NPU_MAX_TOKENS", "1024")),
         "stream": False,
     }
+    request_timeout = max(1.0, float(_env("LLM_NPU_REQUEST_TIMEOUT", "180")))
     try:
         response = requests.post(
             f"{_npu_base_url()}/v1/chat/completions",
             json=payload,
-            timeout=float(_env("LLM_NPU_REQUEST_TIMEOUT", "180")),
+            timeout=(5.0, request_timeout),
         )
         response.raise_for_status()
         data = response.json()

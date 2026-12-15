@@ -10,9 +10,10 @@ import pathlib
 import struct
 import time
 import urllib.parse
-import urllib.request
 import wave
 import zlib
+
+import httpx
 
 ARCHIVE = (
     "English/F4_F_NPCFCurie_Eng (Training Data)/F4_F_NPCFCurie_Eng (Training Data).zip"
@@ -28,10 +29,10 @@ def main():
     out = pathlib.Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     out.chmod(0o700)
-    with urllib.request.urlopen(
-        "https://huggingface.co/api/datasets/Rootreck/Fallout_4", timeout=30
-    ) as response:
-        revision = json.load(response)["sha"]
+    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+        response = client.get("https://huggingface.co/api/datasets/Rootreck/Fallout_4")
+        response.raise_for_status()
+        revision = response.json()["sha"]
     url = (
         "https://huggingface.co/datasets/Rootreck/Fallout_4/resolve/"
         + revision
@@ -51,16 +52,16 @@ def main():
             length = record["compressed"] + 1024
             for attempt in range(4):
                 try:
-                    request = urllib.request.Request(
-                        url + "?start=" + str(start),
-                        headers={"Range": f"bytes={start}-{start+length-1}"},
-                    )
-                    with urllib.request.urlopen(request, timeout=50) as response:
-                        if response.status != 206 or not response.headers.get(
+                    with httpx.Client(timeout=50.0, follow_redirects=True) as client:
+                        response = client.get(
+                            url + "?start=" + str(start),
+                            headers={"Range": f"bytes={start}-{start+length-1}"},
+                        )
+                        if response.status_code != 206 or not response.headers.get(
                             "Content-Range", ""
                         ).startswith(f"bytes {start}-"):
                             raise ValueError("Archive server did not honor byte range")
-                        raw = response.read(length + 1)
+                        raw = response.content[: length + 1]
                     header = struct.unpack("<4s5H3I2H", raw[:30])
                     if header[0] != b"PK\x03\x04" or header[3] != 8:
                         raise ValueError("Unexpected archive header")

@@ -262,8 +262,9 @@ def run_sandboxed(
             "/dev",
             "--proc",
             "/proc",
+            # Isolated in-memory tmpfs mount inside the bubblewrap namespace.
             "--tmpfs",
-            "/tmp",
+            "/tmp",  # nosec B108
             "--dir",
             "/run",
             "--bind",

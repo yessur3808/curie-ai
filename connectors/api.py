@@ -141,9 +141,13 @@ def cleanup_old_voice_files() -> NoReturn:
                         for filename, created_time in _voice_files.items()
                         if current_time - created_time > VOICE_FILE_TTL
                     ]
+            temp_root = os.path.realpath(tempfile.gettempdir())
             with _voice_files_lock:
                 for filename in expired_files:
-                    file_path = os.path.join("/tmp", filename)
+                    file_path = os.path.realpath(os.path.join(temp_root, filename))
+                    if os.path.commonpath([temp_root, file_path]) != temp_root:
+                        _voice_files.pop(filename, None)
+                        continue
                     try:
                         if os.path.exists(file_path):
                             os.remove(file_path)
@@ -999,14 +1003,18 @@ async def get_audio_file(filename: str):
     if not registered:
         raise HTTPException(status_code=404, detail="Audio file not found")
 
-    file_path = os.path.join("/tmp", filename)
+    temp_root = os.path.realpath(tempfile.gettempdir())
+    file_path = os.path.join(temp_root, filename)
 
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="Audio file not found")
 
-    # Ensure the file is actually in /tmp (prevent path traversal)
+    # Ensure the resolved file stays inside the system temp directory (prevent path traversal)
     real_path = os.path.realpath(file_path)
-    if not real_path.startswith("/tmp/"):
+    if (
+        os.path.commonpath([temp_root, real_path]) != temp_root
+        or real_path == temp_root
+    ):
         raise HTTPException(status_code=403, detail="Access denied")
 
     # Determine MIME type based on file extension

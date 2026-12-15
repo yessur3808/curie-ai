@@ -67,6 +67,11 @@ def _schema_for(name: str) -> Mapping[str, Any]:
             "properties": {"query": {"type": "string"}},
             "required": ["query"],
         },
+        "calculator": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
         "memory_search": {
             "type": "object",
             "properties": {
@@ -692,6 +697,7 @@ def _build_runtime_registry() -> ToolRegistry:
         GitHubContributionScanTool,
     )
     from agent.tooling.conversion_tool import ConversionTool
+    from agent.tooling.math_tool import CalculatorTool
     from agent.tooling.control_tools import EmergencyStopTool
     from agent.tooling.research_tool import ResearchTool
     from agent.tooling.letta_tools import LettaSpecialistTool
@@ -1103,6 +1109,18 @@ def _build_runtime_registry() -> ToolRegistry:
             required_permissions=("home_control",),
             resource_policy=ResourcePolicy(timeout_seconds=15, concurrency_limit=1),
             tags=("smart-home", "iot", "memory", "correction"),
+        ),
+        definition(
+            CalculatorTool(),
+            display_name="Deterministic Calculator",
+            description="Compute exact arithmetic, percentages, discounts, tips, duration sums, and elapsed clock-time ranges deterministically.",
+            examples=(
+                "I worked 9:15am to 11:40am and 1:20pm to 4:05pm, how long total?",
+                "What is 18% tip on 64.50?",
+                "17 * 24 + 89",
+            ),
+            resource_policy=ResourcePolicy(timeout_seconds=2, concurrency_limit=8),
+            tags=("math", "calculator", "time", "read"),
         ),
         definition(
             ConversionTool(),

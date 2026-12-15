@@ -1085,27 +1085,119 @@ def _normalize_native_tool_calls(message: dict) -> str | None:
     return None
 
 
+_THINKING_ROLES = frozenset({"reasoning", "deep_reasoning"})
+
+
+def _thinking_mode() -> str:
+    """Resolve thinking mode: 'off', 'selective' (reasoning roles), or 'on'."""
+    raw = os.getenv("LLM_THINKING_MODE", "").strip().lower()
+    if raw in {"off", "selective", "on"}:
+        return raw
+    disabled = os.getenv("LLM_DISABLE_THINKING", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    return "off" if disabled else "on"
+
+
+def _thinking_budget_tokens() -> int:
+    """Maximum hidden-thinking tokens before forcing </think> (0 = unbounded)."""
+    return max(0, min(_get_int_env("LLM_THINKING_BUDGET_TOKENS", 512), 4096))
+
+
+def _should_enable_thinking_for_turn(role: str | None, prompt) -> bool:
+    """Decide per-turn whether hidden thinking should be enabled."""
+    if getattr(prompt, "json_output", False) or getattr(prompt, "tools", None):
+        return False
+    mode = _thinking_mode()
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    return str(role or "").strip().lower() in _THINKING_ROLES
+
+
+def _resolve_think_close_token_id(model) -> int | None:
+    """Return the single special token ID for </think> when supported by the model."""
+    tokenize = getattr(model, "tokenize", None)
+    if not callable(tokenize):
+        return None
+    for candidate in (b"</think>", b"</thinking>"):
+        try:
+            tokens = tokenize(candidate, add_bos=False, special=True)
+        except TypeError:
+            try:
+                tokens = tokenize(candidate)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if (
+            isinstance(tokens, list)
+            and len(tokens) == 1
+            and isinstance(tokens[0], int)
+            and not isinstance(tokens[0], bool)
+        ):
+            return tokens[0]
+    return None
+
+
+def _make_thinking_budget_processor(close_token_id: int | None, budget_tokens: int):
+    """Build an O(1)-per-step LogitsProcessor that forces </think> at budget_tokens."""
+    if close_token_id is None or budget_tokens <= 0:
+        return None
+    state: dict[str, int | bool | None] = {"prompt_len": None, "closed": False}
+
+    def _processor(input_ids, scores):
+        if state["closed"]:
+            return scores
+        if state["prompt_len"] is None:
+            state["prompt_len"] = len(input_ids)
+        generated_len = len(input_ids) - int(state["prompt_len"])
+        if generated_len > 0 and int(input_ids[-1]) == close_token_id:
+            state["closed"] = True
+            return scores
+        if generated_len >= budget_tokens and 0 <= close_token_id < len(scores):
+            scores[:] = -1e9
+            scores[close_token_id] = 100.0
+            state["closed"] = True
+        return scores
+
+    return _processor
+
+
 def _configure_thinking_template(model):
-    """Use the model's template switch, not an unsupported magic user phrase."""
+    """Pre-build both thinking and non-thinking Jinja chat handlers (zero-reload toggle)."""
     template = model.metadata.get("tokenizer.chat_template", "")
     if "enable_thinking" not in template:
         return
     from llama_cpp.llama_chat_format import Jinja2ChatFormatter
 
-    disabled = os.getenv("LLM_DISABLE_THINKING", "true").lower() in {"1", "true", "yes"}
-    enabled = "false" if disabled else "true"
     eos, bos = model.token_eos(), model.token_bos()
-    formatter = Jinja2ChatFormatter(
-        template="{% set enable_thinking = " + enabled + " %}" + template,
-        eos_token=(
-            model.detokenize([eos], special=True).decode("utf-8") if eos >= 0 else ""
-        ),
-        bos_token=(
-            model.detokenize([bos], special=True).decode("utf-8") if bos >= 0 else ""
-        ),
-        stop_token_ids=[eos] if eos >= 0 else [],
-    )
-    model.chat_handler = formatter.to_chat_handler()
+    eos_str = model.detokenize([eos], special=True).decode("utf-8") if eos >= 0 else ""
+    bos_str = model.detokenize([bos], special=True).decode("utf-8") if bos >= 0 else ""
+    stop_ids = [eos] if eos >= 0 else []
+
+    nothink_handler = Jinja2ChatFormatter(
+        template="{% set enable_thinking = false %}" + template,
+        eos_token=eos_str,
+        bos_token=bos_str,
+        stop_token_ids=stop_ids,
+    ).to_chat_handler()
+    think_handler = Jinja2ChatFormatter(
+        template="{% set enable_thinking = true %}" + template,
+        eos_token=eos_str,
+        bos_token=bos_str,
+        stop_token_ids=stop_ids,
+    ).to_chat_handler()
+
+    model._curie_chat_handler_nothink = nothink_handler
+    model._curie_chat_handler_think = think_handler
+    model._curie_think_close_token_id = _resolve_think_close_token_id(model)
+
+    mode = _thinking_mode()
+    model.chat_handler = think_handler if mode == "on" else nothink_handler
 
 
 def _apply_generation_controls(prompt: str, model_name: str = "") -> str:
@@ -1369,6 +1461,10 @@ def ask_llm(
         ):
             return "[Error: configured model is unavailable in shared inference worker]"
         prompt = _apply_generation_controls(prompt, preferred_model)
+        think_for_turn = _should_enable_thinking_for_turn(role, prompt)
+        cache_model_key = (
+            f"{preferred_model}:think" if think_for_turn else preferred_model
+        )
 
         # Model identity is part of the cache key: parallel specialists must
         # never receive an answer generated by a different local model.
@@ -1378,7 +1474,7 @@ def ask_llm(
                 prompt,
                 temperature,
                 _cache_key_tokens,
-                preferred_model,
+                cache_model_key,
                 str(owner_scope),
             )
             if cached_response:
@@ -1462,12 +1558,14 @@ def ask_llm(
         # - Tokenise the prompt precisely using the loaded model's tokeniser.
         # - When max_tokens is None, use ALL available context-window space so
         #   the response is never artificially truncated.
+        available_tokens_known: int | None = None
         try:
             with inference_lock:
                 prompt_tokens = len(llama_model.tokenize(prompt.encode("utf-8")))
             available_tokens = (
                 MODEL_CONTEXT_SIZE - prompt_tokens - CONTEXT_BUFFER_TOKENS
             )
+            available_tokens_known = available_tokens
 
             if available_tokens < MIN_AVAILABLE_TOKENS:
                 return (
@@ -1524,45 +1622,101 @@ def ask_llm(
                     if getattr(prompt, "tools", None) and on_delta is None
                     else {}
                 )
-                result = llama_model.create_chat_completion(
-                    messages=_prompt_to_chat_messages(prompt),
-                    max_tokens=effective_max_tokens,
-                    temperature=temp,
-                    repeat_penalty=1.1,
-                    top_p=0.95,
-                    top_k=40,
-                    **({"stream": True} if on_delta is not None else {}),
-                    **output_options,
-                    **tool_options,
+                think_handler = getattr(llama_model, "_curie_chat_handler_think", None)
+                nothink_handler = getattr(
+                    llama_model, "_curie_chat_handler_nothink", None
                 )
-                if on_delta is not None:
-                    pieces = []
-                    try:
-                        for event in result:
-                            choices = event.get("choices", [])
-                            delta = (
-                                choices[0].get("delta", {}).get("content")
-                                if choices
-                                else None
-                            )
-                            if delta:
-                                pieces.append(delta)
-                                on_delta(delta)
-                    finally:
-                        close = getattr(result, "close", None)
-                        if close is not None:
-                            close()
-                    raw = "".join(pieces)
-                else:
-                    msg = result["choices"][0]["message"]
-                    normalized_tools = (
-                        _normalize_native_tool_calls(msg)
-                        if getattr(prompt, "tools", None)
-                        else None
+                active_think = bool(think_for_turn and think_handler is not None)
+                budget = _thinking_budget_tokens() if active_think else 0
+                call_max_tokens = effective_max_tokens
+                if active_think and max_tokens is not None and budget > 0:
+                    bumped = effective_max_tokens + budget
+                    call_max_tokens = (
+                        min(bumped, available_tokens_known)
+                        if available_tokens_known is not None
+                        else bumped
                     )
-                    if normalized_tools is not None:
-                        return normalized_tools
-                    raw = msg.get("content") or ""
+                extra_options: dict[str, object] = {}
+                if active_think and budget > 0:
+                    close_id = getattr(llama_model, "_curie_think_close_token_id", None)
+                    proc = _make_thinking_budget_processor(close_id, budget)
+                    if proc is not None:
+                        lp_list_cls = (
+                            getattr(_llama_cpp, "LogitsProcessorList", None)
+                            if _llama_cpp is not None
+                            else None
+                        )
+                        extra_options["logits_processor"] = (
+                            lp_list_cls([proc]) if lp_list_cls is not None else [proc]
+                        )
+
+                swapped_handler = False
+                prev_handler = getattr(llama_model, "chat_handler", None)
+                if active_think and think_handler is not None:
+                    llama_model.chat_handler = think_handler
+                    swapped_handler = True
+                elif not think_for_turn and nothink_handler is not None:
+                    llama_model.chat_handler = nothink_handler
+                    swapped_handler = True
+
+                try:
+                    result = llama_model.create_chat_completion(
+                        messages=_prompt_to_chat_messages(prompt),
+                        max_tokens=call_max_tokens,
+                        temperature=temp,
+                        repeat_penalty=1.1,
+                        top_p=0.95,
+                        top_k=40,
+                        **({"stream": True} if on_delta is not None else {}),
+                        **output_options,
+                        **tool_options,
+                        **extra_options,
+                    )
+                    if on_delta is not None:
+                        pieces = []
+                        stripper = None
+                        if active_think:
+                            from llm.streaming import ThinkTagStripper
+
+                            stripper = ThinkTagStripper(start_inside_think=True)
+                        try:
+                            for event in result:
+                                choices = event.get("choices", [])
+                                delta = (
+                                    choices[0].get("delta", {}).get("content")
+                                    if choices
+                                    else None
+                                )
+                                if delta:
+                                    pieces.append(delta)
+                                    if stripper is not None:
+                                        visible = stripper.feed(delta)
+                                        if visible:
+                                            on_delta(visible)
+                                    else:
+                                        on_delta(delta)
+                            if stripper is not None:
+                                tail = stripper.flush()
+                                if tail:
+                                    on_delta(tail)
+                        finally:
+                            close = getattr(result, "close", None)
+                            if close is not None:
+                                close()
+                        raw = "".join(pieces)
+                    else:
+                        msg = result["choices"][0]["message"]
+                        normalized_tools = (
+                            _normalize_native_tool_calls(msg)
+                            if getattr(prompt, "tools", None)
+                            else None
+                        )
+                        if normalized_tools is not None:
+                            return normalized_tools
+                        raw = msg.get("content") or ""
+                finally:
+                    if swapped_handler:
+                        llama_model.chat_handler = prev_handler
                 raw = raw.strip()
             elif on_delta is not None:
                 return "[Error: streaming requires a chat-template backend]"
@@ -1640,16 +1794,19 @@ def ask_llm(
                     temperature,
                     _cache_key_tokens,
                     response,
-                    preferred_model,
+                    cache_model_key,
                     str(owner_scope),
                 )
                 if selected_model != preferred_model:
+                    selected_cache_key = (
+                        f"{selected_model}:think" if think_for_turn else selected_model
+                    )
                     ResponseCache.set(
                         prompt,
                         temperature,
                         _cache_key_tokens,
                         response,
-                        selected_model,
+                        selected_cache_key,
                         str(owner_scope),
                     )
 
@@ -1808,6 +1965,23 @@ def clean_assistant_reply(reply: str) -> str:
     ]
     for pattern in multiline_patterns:
         reply = re.sub(pattern, "", reply, flags=re.IGNORECASE | re.DOTALL)
+
+    # Templates with enable_thinking=true pre-open <think> inside the prompt, so
+    # model output starts mid-thought and contains only the closing </think> tag.
+    reply = re.sub(
+        r"\A.*?</(?:think|thinking|thought|reasoning|analysis)>\s*",
+        "",
+        reply,
+        count=1,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # Never expose unclosed hidden reasoning if generation stopped mid-thought.
+    reply = re.sub(
+        r"<(?:think|thinking|thought|reasoning|analysis)>.*\Z",
+        "",
+        reply,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
 
     # Line-anchored patterns (use MULTILINE so ^ and $ match line boundaries)
     # These should only remove content on a single line, not span multiple lines

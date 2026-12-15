@@ -43,6 +43,7 @@ INTERNAL_TOOL_LABELS: dict[str, str] = {
     "inspect_project": "project inspection",
     "ram_usage": "memory usage",
     "network_speed": "network speed",
+    "calculator": "calculator",
     "memory_search": "saved memory",
     "capability_discovery": "capabilities",
     "coding_skill": "coding assistant",

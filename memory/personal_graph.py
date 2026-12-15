@@ -631,16 +631,16 @@ class PersonalMemoryGraph:
         ids = [str(rid) for rid in record_ids if str(rid)]
         if not ids:
             return []
-        placeholders = ",".join("?" for _ in ids)
         store = self._local_store()
         with store._LOCK, store._managed_read_connection() as conn:
             rows = conn.execute(
-                f"SELECT DISTINCT e.* FROM memory_entities e "
-                f"JOIN memory_entity_links l "
-                f"  ON l.owner_id=e.owner_id AND l.entity_id=e.entity_id "
-                f"WHERE e.owner_id=? AND l.record_id IN ({placeholders}) "
-                f"ORDER BY e.mention_count DESC, e.updated_at DESC",
-                (str(owner_id), *ids),
+                "SELECT DISTINCT e.* FROM memory_entities e "
+                "JOIN memory_entity_links l "
+                "  ON l.owner_id=e.owner_id AND l.entity_id=e.entity_id "
+                "WHERE e.owner_id=? "
+                "  AND l.record_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY e.mention_count DESC, e.updated_at DESC",
+                (str(owner_id), json.dumps(ids)),
             ).fetchall()
         return [self._row_to_entity(row) for row in rows]
 

@@ -557,72 +557,102 @@ def purge_expired_records(
 ) -> dict[str, int]:
     """Apply visible retention limits to content and operational records."""
     now = datetime.now(timezone.utc)
-    owner_clause = " AND internal_id=?" if owner_id is not None else ""
     owner_args = (str(owner_id),) if owner_id is not None else ()
-    targets = {
-        "messages": ("messages", "created_at", "messages"),
-        "audit": ("action_audit", "created_at", "audit"),
-        "completed_tasks": ("durable_tasks", "updated_at", "completed_tasks"),
-        "operational_events": ("routing_outcomes", "created_at", "operational_events"),
-    }
+    targets = (
+        (
+            "messages",
+            "messages",
+            "DELETE FROM messages WHERE created_at < ? AND internal_id=?",
+            "DELETE FROM messages WHERE created_at < ?",
+        ),
+        (
+            "audit",
+            "audit",
+            "DELETE FROM action_audit WHERE created_at < ? AND internal_id=?",
+            "DELETE FROM action_audit WHERE created_at < ?",
+        ),
+        (
+            "completed_tasks",
+            "completed_tasks",
+            "DELETE FROM durable_tasks WHERE updated_at < ? AND internal_id=? "
+            "AND status IN ('completed','failed','cancelled','expired')",
+            "DELETE FROM durable_tasks WHERE updated_at < ? "
+            "AND status IN ('completed','failed','cancelled','expired')",
+        ),
+        (
+            "operational_events",
+            "operational_events",
+            "DELETE FROM routing_outcomes WHERE created_at < ? AND internal_id=?",
+            "DELETE FROM routing_outcomes WHERE created_at < ?",
+        ),
+    )
     removed: dict[str, int] = {}
     with _LOCK, _managed_connection() as conn:
-        for output, (table, timestamp, policy_name) in targets.items():
+        for output, policy_name, sql_owner, sql_all in targets:
             days = max(0, int(policy.get(policy_name, 0)))
             cutoff = datetime.fromtimestamp(
                 now.timestamp() - days * 86400, timezone.utc
             ).isoformat()
-            status_clause = (
-                " AND status IN ('completed','failed','cancelled','expired')"
-                if table == "durable_tasks"
-                else ""
-            )
-            cursor = conn.execute(
-                f"DELETE FROM {table} WHERE {timestamp} < ?{owner_clause}{status_clause}",
-                (cutoff, *owner_args),
-            )
+            sql = sql_owner if owner_id is not None else sql_all
+            cursor = conn.execute(sql, (cutoff, *owner_args))
             removed[output] = int(cursor.rowcount)
         # Expired/consumed approvals carry authority and should not linger.
         approval_cutoff = now.isoformat()
-        cursor = conn.execute(
-            "DELETE FROM pending_actions WHERE (expires_at < ? OR status != 'pending')"
-            + owner_clause,
-            (approval_cutoff, *owner_args),
+        approval_sql = (
+            "DELETE FROM pending_actions WHERE (expires_at < ? OR status != 'pending') "
+            "AND internal_id=?"
+            if owner_id is not None
+            else "DELETE FROM pending_actions WHERE (expires_at < ? OR status != 'pending')"
         )
+        cursor = conn.execute(approval_sql, (approval_cutoff, *owner_args))
         removed["approvals"] = int(cursor.rowcount)
         # Prune operational/telemetry/learning tables that otherwise grow unbounded.
         op_days = max(1, int(policy.get("operational_events", 30)))
         op_cutoff = datetime.fromtimestamp(
             now.timestamp() - op_days * 86400, timezone.utc
         ).isoformat()
-        for key, table, owner_col, ts_col, extra_where in (
+        for key, sql_owner, sql_all in (
             (
                 "memory_retrievals",
-                "memory_retrieval_events",
-                "owner_id",
-                "created_at",
-                "",
+                "DELETE FROM memory_retrieval_events WHERE created_at < ? AND owner_id=?",
+                "DELETE FROM memory_retrieval_events WHERE created_at < ?",
             ),
-            ("learning_events", "learning_events", "internal_id", "created_at", ""),
-            ("adaptation_events", "adaptation_events", "internal_id", "created_at", ""),
-            ("mutation_attempts", "mutation_attempts", "internal_id", "updated_at", ""),
-            ("fired_reminders", "reminders", "internal_id", "due_at", " AND fired=1"),
+            (
+                "learning_events",
+                "DELETE FROM learning_events WHERE created_at < ? AND internal_id=?",
+                "DELETE FROM learning_events WHERE created_at < ?",
+            ),
+            (
+                "adaptation_events",
+                "DELETE FROM adaptation_events WHERE created_at < ? AND internal_id=?",
+                "DELETE FROM adaptation_events WHERE created_at < ?",
+            ),
+            (
+                "mutation_attempts",
+                "DELETE FROM mutation_attempts WHERE updated_at < ? AND internal_id=?",
+                "DELETE FROM mutation_attempts WHERE updated_at < ?",
+            ),
+            (
+                "fired_reminders",
+                "DELETE FROM reminders WHERE due_at < ? AND internal_id=? AND fired=1",
+                "DELETE FROM reminders WHERE due_at < ? AND fired=1",
+            ),
         ):
-            clause = f" AND {owner_col}=?" if owner_id is not None else ""
             try:
                 cur = conn.execute(
-                    f"DELETE FROM {table} WHERE {ts_col} < ?{clause}{extra_where}",
+                    sql_owner if owner_id is not None else sql_all,
                     (op_cutoff, *owner_args),
                 )
                 removed[key] = int(cur.rowcount)
             except (sqlite3.Error, RuntimeError):
                 pass
         try:
-            cur = conn.execute(
-                "DELETE FROM memory_migration_backups WHERE expires_at < ?"
-                + (" AND owner_id=?" if owner_id is not None else ""),
-                (approval_cutoff, *owner_args),
+            migration_sql = (
+                "DELETE FROM memory_migration_backups WHERE expires_at < ? AND owner_id=?"
+                if owner_id is not None
+                else "DELETE FROM memory_migration_backups WHERE expires_at < ?"
             )
+            cur = conn.execute(migration_sql, (approval_cutoff, *owner_args))
             removed["migration_backups"] = int(cur.rowcount)
         except (sqlite3.Error, RuntimeError):
             pass
@@ -1367,20 +1397,23 @@ def mark_reminder(
     failed: bool = False,
     attempted_at: datetime | None = None,
 ) -> None:
-    updates, values = [], []
-    if fired:
-        updates.append("fired=1")
-    if failed:
-        updates.append("delivery_failed=1")
-    if attempted_at:
-        updates.extend(["attempt_count=attempt_count+1", "last_attempt_at=?"])
-        values.append(attempted_at.isoformat())
-    if not updates:
+    if not (fired or failed or attempted_at):
         return
     with _LOCK, _managed_connection() as conn:
         conn.execute(
-            f"UPDATE reminders SET {', '.join(updates)} WHERE id=?",
-            (*values, str(reminder_id)),
+            "UPDATE reminders "
+            "SET fired = CASE WHEN ? THEN 1 ELSE fired END, "
+            "    delivery_failed = CASE WHEN ? THEN 1 ELSE delivery_failed END, "
+            "    attempt_count = attempt_count + ?, "
+            "    last_attempt_at = COALESCE(?, last_attempt_at) "
+            "WHERE id=?",
+            (
+                1 if fired else 0,
+                1 if failed else 0,
+                1 if attempted_at else 0,
+                attempted_at.isoformat() if attempted_at else None,
+                str(reminder_id),
+            ),
         )
 
 

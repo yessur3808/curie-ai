@@ -140,6 +140,10 @@ def _compound_operational_plan(
     decomposition = decompose_request(text, independently_meaningful=meaningful)
     if decomposition.decomposed:
         decisions = tuple(routed[item.text] for item in decomposition.clauses)
+        # Keep multi-shift elapsed-time / multi-term calculator prompts intact
+        # so totals are summed across all segments rather than split apart.
+        if all(item.selected_capability == "calculator" for item in decisions):
+            return (), True, decomposition
         mutations = any(item.risk == "mutating" for item in decisions)
         return decisions, decomposition.preserve_order or mutations, decomposition
     return (), True, decomposition

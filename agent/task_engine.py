@@ -12,6 +12,7 @@ from typing import Any
 _NATIVE_MODULE = None
 _NATIVE_IMPORT_ATTEMPTED = False
 _NATIVE_IMPORT_ERROR: str | None = None
+_NATIVE_IMPORT_LOCK = threading.Lock()
 _METRICS_LOCK = threading.Lock()
 _METRICS = {
     "native_operations": 0,
@@ -33,16 +34,19 @@ def _native_module():
     global _NATIVE_MODULE, _NATIVE_IMPORT_ATTEMPTED, _NATIVE_IMPORT_ERROR
     if _NATIVE_IMPORT_ATTEMPTED:
         return _NATIVE_MODULE
-    _NATIVE_IMPORT_ATTEMPTED = True
-    try:
-        import _curie_task_engine as native
+    with _NATIVE_IMPORT_LOCK:
+        if _NATIVE_IMPORT_ATTEMPTED:
+            return _NATIVE_MODULE
+        try:
+            import _curie_task_engine as native
 
-        _NATIVE_MODULE = native
-        _NATIVE_IMPORT_ERROR = None
-    except (ImportError, OSError) as exc:
-        _NATIVE_MODULE = None
-        _NATIVE_IMPORT_ERROR = type(exc).__name__
-    return _NATIVE_MODULE
+            _NATIVE_MODULE = native
+            _NATIVE_IMPORT_ERROR = None
+        except (ImportError, OSError) as exc:
+            _NATIVE_MODULE = None
+            _NATIVE_IMPORT_ERROR = type(exc).__name__
+        _NATIVE_IMPORT_ATTEMPTED = True
+        return _NATIVE_MODULE
 
 
 def task_engine_status() -> dict:

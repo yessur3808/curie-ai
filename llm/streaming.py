@@ -35,8 +35,8 @@ _THINK_CLOSE = re.compile(r"</(?:think|thinking|thought|reasoning|analysis)>", r
 class ThinkTagStripper:
     """Incrementally remove hidden <think>...</think> spans from streamed deltas."""
 
-    def __init__(self) -> None:
-        self._inside_think = False
+    def __init__(self, *, start_inside_think: bool = False) -> None:
+        self._inside_think = bool(start_inside_think)
         self._pending = ""
 
     def feed(self, delta: str) -> str:

@@ -177,20 +177,42 @@ def _build_slack_app(workflow: ChatWorkflow) -> "App":
             "attachments": [],
         }
 
+        stream_editor = None
+        try:
+            from connectors.slack import _create_slack_stream_editor
+
+            stream_editor = _create_slack_stream_editor(
+                client,
+                channel_id,
+                internal_id,
+                thread_ts=message.get("thread_ts"),
+            )
+            if stream_editor is not None:
+                normalized_input["on_token"] = stream_editor.on_token
+        except Exception:
+            stream_editor = None
+
         try:
             import asyncio
 
             loop = asyncio.new_event_loop()
-            result = loop.run_until_complete(
-                _workflow.process_message(normalized_input)
-            )
-            loop.close()
+            try:
+                result = loop.run_until_complete(
+                    _workflow.process_message(normalized_input)
+                )
+                response_text: str = result.get("text", "[Error: No response]")
+                if (
+                    stream_editor is not None
+                    and len(response_text) <= 3900
+                    and loop.run_until_complete(stream_editor.finalize(response_text))
+                ):
+                    return
+            finally:
+                loop.close()
         except Exception as exc:
             logger.error("Error processing Slack message: %s", exc)
             say("❌ Sorry, an error occurred processing your message.")
             return
-
-        response_text: str = result.get("text", "[Error: No response]")
 
         # Slack has a 4 000-character limit per block; split if needed
         if len(response_text) <= 4000:

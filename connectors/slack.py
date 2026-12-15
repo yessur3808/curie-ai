@@ -163,6 +163,70 @@ def _chunk_text(text: str, limit: int = _SLACK_MAX_CHARS) -> list[str]:
     return [text[i : i + limit] for i in range(0, len(text), limit)]
 
 
+def _slack_streaming_enabled() -> bool:
+    return os.getenv("CURIE_SLACK_STREAMING", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _create_slack_stream_editor(
+    client: Any,
+    channel_id: str,
+    internal_id: str,
+    *,
+    thread_ts: str | None = None,
+):
+    """Build a ThrottledStreamEditor backed by Slack chat_postMessage/chat_update."""
+    if not _slack_streaming_enabled() or client is None:
+        return None
+    try:
+        from llm.streaming import ThrottledStreamEditor
+        from services.voice_delivery import voice_replies_enabled
+
+        if voice_replies_enabled(internal_id, "slack"):
+            return None
+
+        async def _send_preview(preview_text: str):
+            kwargs: dict[str, Any] = {
+                "channel": channel_id,
+                "text": preview_text[:3900],
+            }
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            resp = await asyncio.to_thread(client.chat_postMessage, **kwargs)
+            if isinstance(resp, dict):
+                return resp.get("ts")
+            return (
+                getattr(resp, "data", {}).get("ts") if hasattr(resp, "data") else None
+            )
+
+        async def _edit_preview(handle: Any, preview_text: str):
+            if not handle:
+                return
+            try:
+                await asyncio.to_thread(
+                    client.chat_update,
+                    channel=channel_id,
+                    ts=str(handle),
+                    text=preview_text[:3900],
+                )
+            except Exception:
+                pass
+
+        return ThrottledStreamEditor(
+            _send_preview,
+            _edit_preview,
+            edit_interval=0.75,
+            min_chars=20,
+            max_preview_chars=3900,
+        )
+    except Exception:
+        return None
+
+
 def _mark_event_seen(channel_id: str, ts: str) -> bool:
     """Return True if this (channel_id, ts) was already seen."""
     if not channel_id or not ts:
@@ -312,10 +376,25 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
             "internal_id": internal_id,
         }
 
+        stream_editor = _create_slack_stream_editor(
+            slack_app.client,
+            channel_id,
+            internal_id,
+            thread_ts=event.get("thread_ts"),
+        )
+        if stream_editor is not None:
+            normalized_input["on_token"] = stream_editor.on_token
+
         # Dispatch to the persistent shared event loop so a new loop is not
         # created for every message (Bolt sync handlers run in worker threads).
         result = _run_async(_workflow.process_message(normalized_input))
         response_text = result.get("text", "[Error: No response]")
+        if (
+            stream_editor is not None
+            and len(response_text) <= 3900
+            and _run_async(stream_editor.finalize(response_text))
+        ):
+            return
         try:
             from services.voice_delivery import synthesize_reply, voice_replies_enabled
 

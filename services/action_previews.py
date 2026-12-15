@@ -35,6 +35,80 @@ _PASSTHROUGH_PREVIEWABLE = frozenset(
     }
 )
 _PREVIEWABLE = _SPECIAL_PREVIEWABLE | _PASSTHROUGH_PREVIEWABLE
+_SPOKEN_CONNECTORS = frozenset({"voice", "trained_voice"})
+
+
+def _plain_spoken(text: str, *, max_chars: int = 220) -> str:
+    """Strip Markdown punctuation, code blocks, and extra whitespace for TTS."""
+    cleaned = re.sub(r"```.*?```", " ", str(text or ""), flags=re.S)
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"[*_#>|]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def render_spoken_preview(preview: Mapping[str, Any]) -> str:
+    """Render a compact, natural spoken-word preview for voice channels."""
+    action = str(preview.get("action") or "action")
+    payload = preview.get("payload") or {}
+    params = (
+        payload.get("parameters")
+        if isinstance(payload, Mapping)
+        and isinstance(payload.get("parameters"), Mapping)
+        else {}
+    )
+    if action == "reminder_create":
+        msg = _plain_spoken(str(params.get("message") or ""), max_chars=120)
+        due = _plain_spoken(str(params.get("due_at") or ""), max_chars=60)
+        detail = (
+            f"set a reminder for {due} saying {msg}"
+            if due
+            else f"set a reminder saying {msg}"
+        )
+    elif action == "gmail_send":
+        recipient = _plain_spoken(
+            str(params.get("recipient") or "the recipient"), max_chars=80
+        )
+        subject = _plain_spoken(str(params.get("subject") or ""), max_chars=90)
+        detail = (
+            f"send an email to {recipient} with subject {subject}"
+            if subject
+            else f"send an email to {recipient}"
+        )
+    elif action == "calendar_create":
+        summary = _plain_spoken(str(params.get("summary") or "an event"), max_chars=90)
+        start = _plain_spoken(str(params.get("start") or ""), max_chars=60)
+        detail = (
+            f"add {summary} to your calendar starting {start}"
+            if start
+            else f"add {summary} to your calendar"
+        )
+    elif action in {"x_post", "x_reply"}:
+        post_text = _plain_spoken(str(params.get("text") or ""), max_chars=120)
+        verb = "reply on X" if action == "x_reply" else "post on X"
+        detail = f"{verb} saying {post_text}" if post_text else verb
+    elif action == "home_control":
+        state = _plain_spoken(str(params.get("state") or "update"), max_chars=20)
+        targets = params.get("targets") or (
+            [params.get("target")] if params.get("target") else []
+        )
+        target_str = ", ".join(
+            _plain_spoken(str(t), max_chars=40) for t in targets if t
+        )
+        detail = (
+            f"turn {state} {target_str}"
+            if target_str
+            else f"turn {state} your home device"
+        )
+    else:
+        summary = _plain_spoken(
+            str(preview.get("summary") or action.replace("_", " ")), max_chars=180
+        )
+        detail = summary.rstrip(".")
+    return f"Before I go ahead, I am ready to {detail}."
 
 
 def _canonical(value: Any) -> bytes:
@@ -416,6 +490,9 @@ async def prepare_action_preview(
     """Create the immutable preview before the approval token is issued."""
     if req.action not in _PREVIEWABLE or req.params.get("preview_id"):
         return req, ""
+    spoken = (
+        str(profile.get("_connector") or "").strip().casefold() in _SPOKEN_CONNECTORS
+    )
     if req.action == "project_change":
         from agent.tooling import policies
         from agent.tooling.project_tools import _propose_project_change
@@ -450,7 +527,9 @@ async def prepare_action_preview(
                 "preview_hash": preview["payload_hash"],
             },
         )
-        return updated, render_preview(preview)
+        return updated, (
+            render_spoken_preview(preview) if spoken else render_preview(preview)
+        )
     else:
         payload, summary, exact = _passthrough_payload(req.action, req.params)
     preview = preview_store.create(
@@ -468,7 +547,9 @@ async def prepare_action_preview(
     updated_auth = dict(req.authorization or {})
     updated_auth.pop("parameter_hash", None)
     updated = replace(req, params=params, authorization=updated_auth)
-    return updated, render_preview(preview)
+    return updated, (
+        render_spoken_preview(preview) if spoken else render_preview(preview)
+    )
 
 
 def materialize_request_preview(

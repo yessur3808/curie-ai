@@ -85,9 +85,13 @@ _DEFAULT_PLATFORM_PRIORITY: list = [
 ]
 
 # Pre-built fully-static SQL queries per platform (no dynamic SQL construction).
-_PLATFORM_QUERIES: dict = {
-    platform: f"SELECT {col} FROM users WHERE internal_id = %s"
-    for platform, col in _PLATFORM_TO_COL.items()
+_PLATFORM_QUERIES: dict[str, str] = {
+    "telegram": "SELECT telegram_id FROM users WHERE internal_id = %s",
+    "discord": "SELECT discord_id FROM users WHERE internal_id = %s",
+    "whatsapp": "SELECT whatsapp_id FROM users WHERE internal_id = %s",
+    "slack": "SELECT slack_id FROM users WHERE internal_id = %s",
+    "signal": "SELECT signal_id FROM users WHERE internal_id = %s",
+    "api": "SELECT api_id FROM users WHERE internal_id = %s",
 }
 
 

@@ -17,6 +17,48 @@ _ALLOWED_CHANNELS = _PG_ALLOWED_CHANNELS | frozenset(
     ["voice", "trained_voice", "line", "kakaotalk", "teams", "cli", "web"]
 )
 
+# Fully static PostgreSQL queries per allowlisted channel (zero SQL interpolation).
+_PG_SELECT_EXT_ID = {
+    "telegram": "SELECT telegram_id FROM users WHERE internal_id = %s",
+    "slack": "SELECT slack_id FROM users WHERE internal_id = %s",
+    "whatsapp": "SELECT whatsapp_id FROM users WHERE internal_id = %s",
+    "signal": "SELECT signal_id FROM users WHERE internal_id = %s",
+    "discord": "SELECT discord_id FROM users WHERE internal_id = %s",
+    "api": "SELECT api_id FROM users WHERE internal_id = %s",
+}
+_PG_SELECT_INTERNAL_BY_EXT = {
+    "telegram": "SELECT internal_id FROM users WHERE %s = ANY(telegram_id)",
+    "slack": "SELECT internal_id FROM users WHERE %s = ANY(slack_id)",
+    "whatsapp": "SELECT internal_id FROM users WHERE %s = ANY(whatsapp_id)",
+    "signal": "SELECT internal_id FROM users WHERE %s = ANY(signal_id)",
+    "discord": "SELECT internal_id FROM users WHERE %s = ANY(discord_id)",
+    "api": "SELECT internal_id FROM users WHERE %s = ANY(api_id)",
+}
+_PG_INSERT_WITH_NAME = {
+    "telegram": "INSERT INTO users (internal_id, telegram_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+    "slack": "INSERT INTO users (internal_id, slack_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+    "whatsapp": "INSERT INTO users (internal_id, whatsapp_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+    "signal": "INSERT INTO users (internal_id, signal_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+    "discord": "INSERT INTO users (internal_id, discord_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+    "api": "INSERT INTO users (internal_id, api_id, secret_username, updated_by, is_master, roles, display_name) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s) RETURNING internal_id",
+}
+_PG_INSERT_NO_NAME = {
+    "telegram": "INSERT INTO users (internal_id, telegram_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+    "slack": "INSERT INTO users (internal_id, slack_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+    "whatsapp": "INSERT INTO users (internal_id, whatsapp_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+    "signal": "INSERT INTO users (internal_id, signal_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+    "discord": "INSERT INTO users (internal_id, discord_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+    "api": "INSERT INTO users (internal_id, api_id, secret_username, updated_by, is_master, roles) VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s) RETURNING internal_id",
+}
+_PG_APPEND_EXT_ID = {
+    "telegram": "UPDATE users SET telegram_id = CASE WHEN telegram_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(telegram_id) THEN telegram_id ELSE array_append(telegram_id, %s) END, updated_at = %s WHERE internal_id = %s",
+    "slack": "UPDATE users SET slack_id = CASE WHEN slack_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(slack_id) THEN slack_id ELSE array_append(slack_id, %s) END, updated_at = %s WHERE internal_id = %s",
+    "whatsapp": "UPDATE users SET whatsapp_id = CASE WHEN whatsapp_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(whatsapp_id) THEN whatsapp_id ELSE array_append(whatsapp_id, %s) END, updated_at = %s WHERE internal_id = %s",
+    "signal": "UPDATE users SET signal_id = CASE WHEN signal_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(signal_id) THEN signal_id ELSE array_append(signal_id, %s) END, updated_at = %s WHERE internal_id = %s",
+    "discord": "UPDATE users SET discord_id = CASE WHEN discord_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(discord_id) THEN discord_id ELSE array_append(discord_id, %s) END, updated_at = %s WHERE internal_id = %s",
+    "api": "UPDATE users SET api_id = CASE WHEN api_id IS NULL THEN ARRAY[%s]::TEXT[] WHEN %s = ANY(api_id) THEN api_id ELSE array_append(api_id, %s) END, updated_at = %s WHERE internal_id = %s",
+}
+
 
 def _validate_channel(channel: str, *, postgres: bool = False) -> None:
     allowed = _PG_ALLOWED_CHANNELS if postgres else _ALLOWED_CHANNELS
@@ -39,9 +81,7 @@ class UserManager:
         with get_pg_conn() as conn:
             cur = conn.cursor()
             field = f"{channel}_id"
-            cur.execute(
-                f"SELECT {field} FROM users WHERE internal_id = %s", (str(internal_id),)
-            )
+            cur.execute(_PG_SELECT_EXT_ID[channel], (str(internal_id),))
             row = cur.fetchone()
             if not row or not row[field]:
                 return None
@@ -89,12 +129,8 @@ class UserManager:
             return get_or_create_user(channel, str(external_id))
         with get_pg_conn() as conn:
             cur = conn.cursor()
-            field = f"{channel}_id"
             # TEXT[] column — use ANY() for membership lookup
-            cur.execute(
-                f"SELECT internal_id FROM users WHERE %s = ANY({field})",
-                (str(external_id),),
-            )
+            cur.execute(_PG_SELECT_INTERNAL_BY_EXT[channel], (str(external_id),))
             row = cur.fetchone()
             if row:
                 return str(row["internal_id"])
@@ -106,9 +142,7 @@ class UserManager:
             new_uuid = str(uuid.uuid4())
             if display_name:
                 cur.execute(
-                    f"""INSERT INTO users (internal_id, {field}, secret_username, updated_by, is_master, roles, display_name)
-                        VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s, %s)
-                        RETURNING internal_id""",
+                    _PG_INSERT_WITH_NAME[channel],
                     (
                         new_uuid,
                         str(external_id),
@@ -121,9 +155,7 @@ class UserManager:
                 )
             else:
                 cur.execute(
-                    f"""INSERT INTO users (internal_id, {field}, secret_username, updated_by, is_master, roles)
-                        VALUES (%s, ARRAY[%s]::TEXT[], %s, %s, %s, %s)
-                        RETURNING internal_id""",
+                    _PG_INSERT_NO_NAME[channel],
                     (
                         new_uuid,
                         str(external_id),
@@ -171,18 +203,10 @@ class UserManager:
 
             link_user_channel(str(internal_id), channel, str(external_id))
             return
-        field = f"{channel}_id"
         with get_pg_conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                f"""UPDATE users
-                    SET {field} = CASE
-                        WHEN {field} IS NULL         THEN ARRAY[%s]::TEXT[]
-                        WHEN %s = ANY({field})        THEN {field}
-                        ELSE array_append({field}, %s)
-                    END,
-                    updated_at = %s
-                    WHERE internal_id = %s""",
+                _PG_APPEND_EXT_ID[channel],
                 (
                     str(external_id),
                     str(external_id),
