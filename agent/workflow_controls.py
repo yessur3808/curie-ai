@@ -101,6 +101,22 @@ async def dispatch_deterministic_controls(
         logger.debug("Could not process bounded-autonomy controls: %s", exc)
 
     try:
+        from services.self_enhancement import handle_self_enhancement_command
+
+        enhance_response = await handle_self_enhancement_command(
+            owner,
+            user_text,
+            {
+                **(user_manager.get_user_profile(internal_id) or {}),
+                "_connector": str(platform or "unknown"),
+            },
+        )
+        if enhance_response is not None:
+            return _reply(enhance_response, "self_enhancement_controls", start_time)
+    except Exception as exc:
+        logger.debug("Could not process self-enhancement controls: %s", exc)
+
+    try:
         from services.self_diagnostics import handle_diagnostics_command
         from services.self_recovery import handle_recovery_command
 

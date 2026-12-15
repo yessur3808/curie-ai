@@ -175,6 +175,7 @@ def test_proactive_service_refreshes_live_weather_for_outdoor_calendar_event():
         "proactive_messaging_enabled": True,
         "proactive_opportunity_only": True,
         "proactive_predictions_enabled": False,
+        "proactive_quiet_hours": {"start": 0, "end": 0},
         "proactive_categories": ["help", "assist", "ease", "fun", "companion"],
     }
 

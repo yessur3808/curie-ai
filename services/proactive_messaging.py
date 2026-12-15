@@ -173,6 +173,7 @@ class ProactiveMessagingService:
         self._generation_topics: dict[str, str] = {}
         self._generation_finding_ids: dict[str, str] = {}
         self._generation_autonomy_report_ids: dict[str, str] = {}
+        self._generation_enhancement_report_ids: dict[str, str] = {}
         self._generation_open_loops: dict[str, tuple[str, str]] = {}
         self._reflection_threads: dict[str, threading.Thread] = {}
         self._reflection_threads_lock = threading.Lock()
@@ -182,6 +183,8 @@ class ProactiveMessagingService:
         self._open_source_threads_lock = threading.Lock()
         self._bounded_autonomy_threads: dict[str, threading.Thread] = {}
         self._bounded_autonomy_threads_lock = threading.Lock()
+        self._self_enhancement_threads: dict[str, threading.Thread] = {}
+        self._self_enhancement_threads_lock = threading.Lock()
         self._companion_draft_threads: dict[str, threading.Thread] = {}
         self._companion_draft_threads_lock = threading.Lock()
         self._companion_draft_state_lock = threading.Lock()
@@ -206,9 +209,11 @@ class ProactiveMessagingService:
         from services.autonomous_learning import AutonomousLearningService
         from services.bounded_autonomy import BoundedAutonomyService
         from services.open_source_contributions import OpenSourceContributionService
+        from services.self_enhancement import SelfEnhancementService
 
         self._autonomous_learning = AutonomousLearningService()
         self._bounded_autonomy = BoundedAutonomyService()
+        self._self_enhancement = SelfEnhancementService()
         self._open_source_contributions = OpenSourceContributionService()
 
         # Cron job runner – started/stopped alongside this service
@@ -324,6 +329,7 @@ class ProactiveMessagingService:
                 self._get_open_source_contribution_users()
             )
             self._run_bounded_autonomy(self._get_bounded_autonomy_users())
+            self._run_self_enhancement(self._get_self_enhancement_users())
             if self.running and users:
                 self._run_memory_reflections(users)
 
@@ -829,6 +835,76 @@ class ProactiveMessagingService:
         finally:
             with self._bounded_autonomy_threads_lock:
                 self._bounded_autonomy_threads.pop(internal_id, None)
+
+    def _get_self_enhancement_users(self) -> list[dict]:
+        """Return owners with continuous self-enhancement enabled."""
+        from agent.tooling import policies
+        from memory.repositories import get_repositories
+        from services.self_enhancement import _default_enabled_from_env
+
+        default_on = _default_enabled_from_env()
+        try:
+            users = []
+            seen: set[str] = set()
+            for user in get_repositories().profiles.list_with_identities():
+                internal_id = str(user.get("internal_id") or "")
+                if not internal_id or internal_id in seen:
+                    continue
+                facts = user.get("facts") or {}
+                flag = facts.get("self_enhancement_enabled")
+                enabled = (
+                    bool(flag)
+                    if flag is not None
+                    else (default_on and policies.is_master(internal_id))
+                )
+                if enabled and policies.is_master(internal_id):
+                    seen.add(internal_id)
+                    users.append({"internal_id": internal_id})
+            return users
+        except Exception as exc:
+            logger.error("Error querying self-enhancement users: %s", exc)
+            return []
+
+    def _run_self_enhancement(self, users: list[dict]) -> None:
+        """Launch due continuous self-enhancement cycles away from interactive turns."""
+        for user in users:
+            internal_id = str(user.get("internal_id") or "")
+            if not internal_id:
+                continue
+            with self._self_enhancement_threads_lock:
+                active = self._self_enhancement_threads.get(internal_id)
+                if active and active.is_alive():
+                    continue
+                thread = threading.Thread(
+                    target=self._run_self_enhancement_owner,
+                    args=(internal_id,),
+                    name=f"curie-enhance-{internal_id[:8]}",
+                    daemon=True,
+                )
+                self._self_enhancement_threads[internal_id] = thread
+                thread.start()
+
+    def _run_self_enhancement_owner(self, internal_id: str) -> None:
+        try:
+            profile = UserManager.get_user_profile(internal_id) or {}
+            report = self._self_enhancement.run_due(internal_id, profile)
+            if report:
+                logger.info(
+                    "Self-enhancement cycle completed with %s for owner %s (discovered=%s, preview=%s)",
+                    report.get("status"),
+                    internal_id,
+                    report.get("discovered_count", 0),
+                    report.get("preview_id") or "none",
+                )
+        except Exception as exc:
+            logger.warning(
+                "Self-enhancement failed safely for owner %s: %s",
+                internal_id,
+                exc,
+            )
+        finally:
+            with self._self_enhancement_threads_lock:
+                self._self_enhancement_threads.pop(internal_id, None)
 
     def _get_open_source_contribution_users(self) -> list[dict]:
         """Return owners who explicitly enabled proactive repository discovery."""
@@ -1375,9 +1451,35 @@ class ProactiveMessagingService:
         pending_autonomy = str(
             user_profile.get("bounded_autonomy_pending_report_id") or ""
         )
+        pending_enhancement = str(
+            user_profile.get("self_enhancement_pending_report_id") or ""
+        )
         message = ""
         open_source_message = False
-        if pending_autonomy:
+        if pending_enhancement:
+            try:
+                from services.self_enhancement import (
+                    get_run_report,
+                    render_enhancement_digest,
+                )
+
+                report = get_run_report(str(internal_id), pending_enhancement)
+                if report is None:
+                    raise LookupError("self-enhancement report not found")
+                message = render_enhancement_digest(report)
+                self._generation_reasons[str(internal_id)] = (
+                    "Continuous self-enhancement found actionable vulnerabilities/issues or prepared a verified patch."
+                )
+                self._generation_topics[str(internal_id)] = "Curie self-enhancement"
+                self._generation_enhancement_report_ids[str(internal_id)] = (
+                    pending_enhancement
+                )
+            except Exception:
+                UserManager.update_user_profile(
+                    internal_id, {"self_enhancement_pending_report_id": ""}
+                )
+                pending_enhancement = ""
+        if not message and pending_autonomy:
             try:
                 from services.bounded_autonomy import get_report, render_digest
 
@@ -1435,6 +1537,7 @@ class ProactiveMessagingService:
             self._generation_topics.pop(str(internal_id), None)
             self._generation_finding_ids.pop(str(internal_id), None)
             self._generation_autonomy_report_ids.pop(str(internal_id), None)
+            self._generation_enhancement_report_ids.pop(str(internal_id), None)
             self._generation_open_loops.pop(str(internal_id), None)
             logger.debug(
                 "No eligible proactive message was available for user %s", internal_id
@@ -1443,6 +1546,9 @@ class ProactiveMessagingService:
         topic = self._generation_topics.pop(str(internal_id), _message_topic(message))
         finding_id = self._generation_finding_ids.pop(str(internal_id), None)
         autonomy_report_id = self._generation_autonomy_report_ids.pop(
+            str(internal_id), None
+        )
+        enhancement_report_id = self._generation_enhancement_report_ids.pop(
             str(internal_id), None
         )
         sent_open_loop = self._generation_open_loops.pop(str(internal_id), None)
@@ -1511,6 +1617,11 @@ class ProactiveMessagingService:
                         **(
                             {"bounded_autonomy_pending_report_id": ""}
                             if autonomy_report_id
+                            else {}
+                        ),
+                        **(
+                            {"self_enhancement_pending_report_id": ""}
+                            if enhancement_report_id
                             else {}
                         ),
                     },

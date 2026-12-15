@@ -75,6 +75,7 @@ _GOVERNANCE_PATHS = frozenset(
         "services/action_previews.py",
         "services/audit.py",
         "services/bounded_autonomy.py",
+        "services/self_enhancement.py",
         "services/contribution_sandbox.py",
         "services/credential_vault.py",
         "services/github_auth.py",

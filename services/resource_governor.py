@@ -54,6 +54,7 @@ _DEFAULTS: dict[str, FeatureBudget] = {
     "open_source_planning": FeatureBudget(8_000, 600, 8, 256, True),
     "open_source_coding": FeatureBudget(20_000, 1_200, 8, 512, True),
     "bounded_autonomy": FeatureBudget(12_000, 600, 2, 512, True),
+    "self_enhancement": FeatureBudget(16_000, 900, 4, 512, True),
     "proactive_messaging": FeatureBudget(12_000, 300, 36, 96, True),
     "action_preview": FeatureBudget(8_000, 300, 120, 64),
 }

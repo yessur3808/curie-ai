@@ -1453,6 +1453,22 @@ def _build_runtime_registry() -> ToolRegistry:
             "Observe Curie's repository, reproduce failures, and prepare tested immutable patches in an isolated worktree; applying changes always requires fresh owner approval and deployment is never autonomous.",
         ),
         (
+            "self_enhancement",
+            "Continuous Self-Enhancement",
+            "services.self_enhancement",
+            (),
+            "workflow",
+            (
+                "enhancement",
+                "security",
+                "vulnerability",
+                "quality",
+                "testing",
+                "approval",
+            ),
+            "Continuously scan Curie for security vulnerabilities, static bug hazards, runtime weaknesses, and test regressions, maintain a prioritized backlog, and prepare multi-gate verified immutable patches in isolated worktrees awaiting owner approval.",
+        ),
+        (
             "self_recovery",
             "Self Recovery Status",
             "services.self_recovery",
