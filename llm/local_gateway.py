@@ -76,6 +76,11 @@ def request(prompt, **kwargs):
                 "evidence": prompt.evidence,
                 "json_output": prompt.json_output,
                 "json_schema": prompt.json_schema,
+                **(
+                    {"tools": prompt.tools, "tool_choice": prompt.tool_choice}
+                    if prompt.tools
+                    else {}
+                ),
                 **kwargs,
             },
         )
@@ -187,6 +192,25 @@ def execute(payload, ask, on_delta=None):
         not isinstance(json_schema, dict) or not json_output
     ):
         raise ValueError("invalid_gateway_json_schema")
+    tools = payload.get("tools")
+    tool_choice = payload.get("tool_choice")
+    if tools is not None:
+        if not isinstance(tools, list) or len(tools) > 16:
+            raise ValueError("invalid_gateway_tools")
+        for tool in tools:
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if (
+                not isinstance(tool, dict)
+                or tool.get("type") != "function"
+                or not isinstance(fn, dict)
+                or not isinstance(fn.get("name"), str)
+                or not fn["name"].strip()
+            ):
+                raise ValueError("invalid_gateway_tools")
+    if tool_choice is not None and not (
+        tool_choice in {"auto", "none", "required"} or isinstance(tool_choice, dict)
+    ):
+        raise ValueError("invalid_gateway_tool_choice")
     tokens = payload.get("max_tokens")
     if not 0 <= temperature <= 2 or (
         tokens is not None and (not isinstance(tokens, int) or not 1 <= tokens <= 8192)
@@ -199,11 +223,18 @@ def execute(payload, ask, on_delta=None):
         evidence=payload.get("evidence", []),
         json_output=json_output,
         json_schema=json_schema,
+        tools=tools,
+        tool_choice=tool_choice,
     )
     streaming = payload.get("stream", False)
     if not isinstance(streaming, bool) or (
         streaming
-        and (on_delta is None or json_output or role not in {None, "general", "fast"})
+        and (
+            on_delta is None
+            or json_output
+            or tools
+            or role not in {None, "general", "fast"}
+        )
     ):
         raise ValueError("invalid_gateway_stream_request")
     options = {"on_delta": on_delta} if streaming else {}

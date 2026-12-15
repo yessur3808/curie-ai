@@ -133,12 +133,21 @@ def _has_ram_headroom(model_bytes: int) -> bool:
 def _close_cached_model(model_name: str, model: object) -> None:
     _model_last_used.pop(model_name, None)
     lock = _model_inference_locks.pop(model_name, None)
+
+    def _release() -> None:
+        if hasattr(model, "set_cache"):
+            try:
+                model.set_cache(None)
+            except Exception:
+                pass
+        if hasattr(model, "close"):
+            model.close()
+
     if lock is not None:
         with lock:
-            if hasattr(model, "close"):
-                model.close()
-    elif hasattr(model, "close"):
-        model.close()
+            _release()
+    else:
+        _release()
 
 
 def unload_idle_models(idle_seconds: float | None = None) -> list[str]:
@@ -216,6 +225,7 @@ def memory_status() -> dict:
         "min_free_ram_mb": max(0, _get_int_env("LLM_MIN_FREE_RAM_MB", 0)),
         "idle_unload_seconds": idle_secs,
         "kv_cache_type": os.getenv("LLM_KV_CACHE_TYPE", "auto").strip().casefold(),
+        "prefix_cache_mb": max(0, _get_int_env("LLM_PREFIX_CACHE_MB", 0)),
         "batch_size": n_batch,
         "ubatch_size": n_ubatch,
     }
@@ -365,6 +375,8 @@ class ResponseCache:
                 structured.evidence,
                 structured.json_output,
                 structured.json_schema,
+                structured.tools,
+                structured.tool_choice,
                 temperature,
                 max_tokens,
             ],
@@ -591,6 +603,7 @@ def _load_model_with_fallback(
                 }
                 model = Llama(**_filter_llama_kwargs(llama_kwargs))
                 _configure_thinking_template(model)
+                _configure_prefix_cache(model, model_name)
                 model._curie_gpu_layers = layers
                 _model_last_used[model_name] = time.monotonic()
                 logger.info(
@@ -817,6 +830,117 @@ def start_background_preload() -> Thread:
     t.start()
     logger.info("LLM model preload started in background thread")
     return t
+
+
+def _configure_prefix_cache(model, model_name: str = "") -> bool:
+    """Attach a bounded llama.cpp RAM prefix cache when LLM_PREFIX_CACHE_MB > 0."""
+    cache_mb = max(0, _get_int_env("LLM_PREFIX_CACHE_MB", 0))
+    if cache_mb <= 0 or _llama_cpp is None:
+        return False
+    ram_cache_cls = getattr(_llama_cpp, "LlamaRAMCache", None)
+    set_cache = getattr(model, "set_cache", None)
+    if ram_cache_cls is None or not callable(set_cache):
+        return False
+    try:
+        # Cap at 4096 MiB so prefix cache can never starve model weights or OS RAM.
+        bounded_mb = min(cache_mb, 4096)
+        set_cache(ram_cache_cls(capacity_bytes=bounded_mb * 1024 * 1024))
+        logger.info(
+            "Enabled bounded LlamaRAMCache (%d MiB) for %s",
+            bounded_mb,
+            model_name or "model",
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to attach LlamaRAMCache for %s: %s",
+            model_name or "model",
+            exc,
+        )
+        return False
+
+
+def _normalize_native_tool_calls(message: dict) -> str | None:
+    """Normalize OpenAI tool_calls or Qwen/Hermes <tool_call> tags to JSON calls."""
+    if not isinstance(message, dict):
+        return None
+    calls: list[dict] = []
+    raw_tool_calls = message.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        for item in raw_tool_calls:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+            name = str(fn.get("name") or item.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args.strip() else {}
+                    args = parsed if isinstance(parsed, dict) else {}
+                except json.JSONDecodeError:
+                    args = {}
+            elif isinstance(raw_args, dict):
+                args = dict(raw_args)
+            else:
+                args = {}
+            calls.append({"tool": name, "arguments": args})
+    if calls:
+        return json.dumps({"action": "tools", "calls": calls}, ensure_ascii=False)
+
+    content = str(message.get("content") or "")
+    if "<tool_call>" not in content:
+        return None
+    # Strip hidden thinking blocks before extracting <tool_call> payloads.
+    cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.I | re.S)
+    for block in re.findall(
+        r"<tool_call>(.*?)</tool_call>", cleaned, flags=re.I | re.S
+    ):
+        inner = block.strip()
+        if not inner:
+            continue
+        if inner.startswith("{"):
+            try:
+                parsed = json.loads(inner)
+                if isinstance(parsed, dict):
+                    name = str(parsed.get("name") or parsed.get("tool") or "").strip()
+                    raw_args = parsed.get("arguments")
+                    if raw_args is None:
+                        raw_args = parsed.get("args")
+                    if isinstance(raw_args, str):
+                        try:
+                            raw_args = json.loads(raw_args)
+                        except json.JSONDecodeError:
+                            raw_args = {}
+                    args = raw_args if isinstance(raw_args, dict) else {}
+                    if name:
+                        calls.append({"tool": name, "arguments": args})
+                        continue
+            except json.JSONDecodeError:
+                pass
+        fn_match = re.search(
+            r"<function=([^>\s]+)\s*>(.*?)</function>", inner, flags=re.I | re.S
+        )
+        if fn_match:
+            name = fn_match.group(1).strip()
+            body = fn_match.group(2)
+            args = {}
+            for param_name, param_val in re.findall(
+                r"<parameter=([^>\s]+)\s*>(.*?)</parameter>",
+                body,
+                flags=re.I | re.S,
+            ):
+                val_str = param_val.strip()
+                try:
+                    args[param_name.strip()] = json.loads(val_str)
+                except (json.JSONDecodeError, ValueError):
+                    args[param_name.strip()] = val_str
+            if name:
+                calls.append({"tool": name, "arguments": args})
+    if calls:
+        return json.dumps({"action": "tools", "calls": calls}, ensure_ascii=False)
+    return None
 
 
 def _configure_thinking_template(model):
@@ -1246,6 +1370,18 @@ def ask_llm(
                     if getattr(prompt, "json_output", False)
                     else {}
                 )
+                tool_options = (
+                    {
+                        "tools": prompt.tools,
+                        **(
+                            {"tool_choice": prompt.tool_choice}
+                            if getattr(prompt, "tool_choice", None) is not None
+                            else {}
+                        ),
+                    }
+                    if getattr(prompt, "tools", None) and on_delta is None
+                    else {}
+                )
                 result = llama_model.create_chat_completion(
                     messages=_prompt_to_chat_messages(prompt),
                     max_tokens=effective_max_tokens,
@@ -1255,6 +1391,7 @@ def ask_llm(
                     top_k=40,
                     **({"stream": True} if on_delta is not None else {}),
                     **output_options,
+                    **tool_options,
                 )
                 if on_delta is not None:
                     pieces = []
@@ -1275,7 +1412,15 @@ def ask_llm(
                             close()
                     raw = "".join(pieces)
                 else:
-                    raw = result["choices"][0]["message"]["content"] or ""
+                    msg = result["choices"][0]["message"]
+                    normalized_tools = (
+                        _normalize_native_tool_calls(msg)
+                        if getattr(prompt, "tools", None)
+                        else None
+                    )
+                    if normalized_tools is not None:
+                        return normalized_tools
+                    raw = msg.get("content") or ""
                 raw = raw.strip()
             elif on_delta is not None:
                 return "[Error: streaming requires a chat-template backend]"

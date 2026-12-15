@@ -5,7 +5,15 @@ class ChatPrompt(str):
     """A text prompt with explicitly constructed messages, never parsed user labels."""
 
     def __new__(
-        cls, text, messages, *, evidence=(), json_output=False, json_schema=None
+        cls,
+        text,
+        messages,
+        *,
+        evidence=(),
+        json_output=False,
+        json_schema=None,
+        tools=None,
+        tool_choice=None,
     ):
         obj = super().__new__(cls, text)
         obj._messages = tuple((m["role"], str(m["content"])) for m in messages)
@@ -15,6 +23,12 @@ class ChatPrompt(str):
         obj._evidence = json.dumps(list(evidence), ensure_ascii=False)
         obj.json_output = bool(json_output or json_schema is not None)
         obj._json_schema = json.dumps(json_schema) if json_schema is not None else None
+        obj._tools = json.dumps(list(tools), ensure_ascii=False) if tools else None
+        obj._tool_choice = (
+            json.dumps(tool_choice, ensure_ascii=False)
+            if tool_choice is not None
+            else None
+        )
         return obj
 
     @property
@@ -22,6 +36,18 @@ class ChatPrompt(str):
         import json
 
         return json.loads(self._json_schema) if self._json_schema is not None else None
+
+    @property
+    def tools(self):
+        import json
+
+        return json.loads(self._tools) if self._tools is not None else None
+
+    @property
+    def tool_choice(self):
+        import json
+
+        return json.loads(self._tool_choice) if self._tool_choice is not None else None
 
     @property
     def messages(self):
@@ -40,6 +66,8 @@ class ChatPrompt(str):
             evidence=evidence,
             json_output=self.json_output,
             json_schema=self.json_schema,
+            tools=self.tools,
+            tool_choice=self.tool_choice,
         )
 
     def with_json_output(self):
@@ -50,6 +78,20 @@ class ChatPrompt(str):
             evidence=self.evidence,
             json_output=True,
             json_schema=self.json_schema,
+            tools=self.tools,
+            tool_choice=self.tool_choice,
+        )
+
+    def with_tools(self, tools, tool_choice="auto"):
+        """Attach native OpenAI-format tool declarations for read-only tool calling."""
+        return ChatPrompt(
+            str(self),
+            self.messages,
+            evidence=self.evidence,
+            json_output=self.json_output,
+            json_schema=self.json_schema,
+            tools=list(tools) if tools else None,
+            tool_choice=tool_choice if tools else None,
         )
 
     def with_system_guidance(self, guidance):
@@ -65,6 +107,8 @@ class ChatPrompt(str):
             evidence=self.evidence,
             json_output=self.json_output,
             json_schema=self.json_schema,
+            tools=self.tools,
+            tool_choice=self.tool_choice,
         )
 
     def with_reference(self, reference):
@@ -97,6 +141,8 @@ class ChatPrompt(str):
             evidence=self.evidence,
             json_output=self.json_output,
             json_schema=self.json_schema,
+            tools=self.tools,
+            tool_choice=self.tool_choice,
         )
 
 
