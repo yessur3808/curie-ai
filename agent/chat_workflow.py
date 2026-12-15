@@ -2436,10 +2436,12 @@ class ChatWorkflow:
                     "Tool completion or failure must be reported in the current response."
                 )
                 lines.append(
-                    "- Presentation policy: lead with the answer or outcome. Keep a simple casual "
-                    "reply as plain prose. For reports, comparisons, instructions, status updates, "
-                    "or multiple results, use short paragraphs, one descriptive heading when useful, "
-                    "clear section labels, and compact bullets. Do not over-format casual chat."
+                    "- Presentation policy: lead with the answer or outcome. For everyday "
+                    "conversation, personal updates, or simple questions, reply in crisp, warm "
+                    "plain prose (typically 1–3 natural sentences) without headings, bulleted "
+                    "recaps, or 'Here is a breakdown' filler. Use headings, section labels, and "
+                    "compact bullets only for reports, comparisons, multi-step instructions, "
+                    "status updates, or multiple results."
                 )
                 lines.append(
                     "- When formatting improves clarity, use portable Markdown: **bold**, *italic*, "

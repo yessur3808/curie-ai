@@ -101,6 +101,26 @@ def status():
         return receive(connection)
 
 
+def request_embed(text: str) -> list[float] | None:
+    """Compute a dense embedding vector via the shared curie-inference CPU engine."""
+    path = os.environ.get("CURIE_INFERENCE_SOCKET", "").strip()
+    if not path:
+        return None
+    _check_socket(path)
+    clean = " ".join(str(text or "").split())[:2000]
+    if not clean:
+        return None
+    timeout = max(0.5, float(os.getenv("CURIE_EMBEDDING_TIMEOUT_SECONDS", "5.0")))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(timeout)
+        connection.connect(path)
+        send(connection, {"operation": "embed", "text": clean})
+        result = receive(connection)
+    if isinstance(result, dict) and isinstance(result.get("embedding"), list):
+        return result["embedding"]
+    return None
+
+
 def request_stream(prompt, on_delta, **kwargs):
     """Internal draft transport, NOT a verified user-facing token stream.
 
@@ -262,7 +282,9 @@ class Handler(socketserver.BaseRequestHandler):
             streaming = isinstance(payload, dict) and payload.get("stream") is True
             from llm.manager import (
                 MAX_MODELS_IN_CACHE,
+                active_embedding_model_name,
                 ask_llm,
+                embed_text_local,
                 llama_models_cache,
                 memory_status,
             )
@@ -282,6 +304,20 @@ class Handler(socketserver.BaseRequestHandler):
                         ],
                         "serialized": True,
                         **memory_status(),
+                    },
+                )
+                return
+
+            if isinstance(payload, dict) and payload.get("operation") == "embed":
+                raw_text = payload.get("text")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise ValueError("invalid_gateway_embed_text")
+                vec = embed_text_local(raw_text[:4000])
+                send(
+                    self.request,
+                    {
+                        "embedding": vec,
+                        "model": active_embedding_model_name(),
                     },
                 )
                 return

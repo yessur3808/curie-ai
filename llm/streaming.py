@@ -146,8 +146,8 @@ class ThrottledStreamEditor:
         send_initial: Callable[[str], Awaitable[object]],
         edit_message: Callable[[object, str], Awaitable[None]],
         *,
-        edit_interval: float = 0.8,
-        min_chars: int = 24,
+        edit_interval: float = 0.55,
+        min_chars: int = 18,
         max_preview_chars: int = 3800,
     ) -> None:
         self._send_initial = send_initial

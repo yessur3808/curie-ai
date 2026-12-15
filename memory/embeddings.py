@@ -9,6 +9,7 @@ never block.
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import logging
 import math
@@ -24,6 +25,14 @@ EmbedderFn = Callable[[str], tuple[float, ...] | None]
 _LOCK = threading.Lock()
 _CUSTOM_EMBEDDER: EmbedderFn | None = None
 _CUSTOM_MODEL_NAME: str = "custom"
+_EMBED_CACHE: OrderedDict[str, tuple[float, ...]] = OrderedDict()
+_EMBED_CACHE_MAX = 512
+
+
+def clear_embedding_cache() -> None:
+    """Clear the process-local embedding vector LRU cache."""
+    with _LOCK:
+        _EMBED_CACHE.clear()
 
 
 def set_embedder(embedder: EmbedderFn | None, *, model_name: str = "custom") -> None:
@@ -32,13 +41,17 @@ def set_embedder(embedder: EmbedderFn | None, *, model_name: str = "custom") -> 
     with _LOCK:
         _CUSTOM_EMBEDDER = embedder
         _CUSTOM_MODEL_NAME = str(model_name or "custom")
+        _EMBED_CACHE.clear()
 
 
 def active_embedding_model() -> str:
     with _LOCK:
         if _CUSTOM_EMBEDDER is not None:
             return _CUSTOM_MODEL_NAME
-    return os.getenv("CURIE_EMBEDDING_MODEL", "embed-gemma:300m").strip()
+    return (
+        os.getenv("LLM_EMBEDDING_MODEL", "").strip()
+        or os.getenv("CURIE_EMBEDDING_MODEL", "embeddinggemma-300M-Q8_0.gguf").strip()
+    )
 
 
 def embeddings_enabled() -> bool:
@@ -50,11 +63,12 @@ def embeddings_enabled() -> bool:
         return False
     if raw in {"1", "true", "yes", "on"}:
         return True
-    # Auto mode activates only when an explicit endpoint URL or port is configured
-    # so unit tests never perform unexpected loopback probes.
+    # Auto mode activates only when an explicit embedding endpoint or local GGUF
+    # embedding model is explicitly configured so offline unit tests never block.
     return bool(
         os.getenv("CURIE_EMBEDDING_URL", "").strip()
         or os.getenv("CURIE_EMBEDDING_PORT", "").strip()
+        or os.getenv("LLM_EMBEDDING_MODEL", "").strip()
     )
 
 
@@ -67,6 +81,60 @@ def _endpoint_url() -> str:
         return f"http://127.0.0.1:{int(port)}/v1/embeddings"
     npu_port = os.getenv("LLM_NPU_PORT", "13306").strip()
     return f"http://127.0.0.1:{int(npu_port)}/v1/embeddings"
+
+
+def _has_explicit_http_endpoint() -> bool:
+    return bool(
+        os.getenv("CURIE_EMBEDDING_URL", "").strip()
+        or os.getenv("CURIE_EMBEDDING_PORT", "").strip()
+    )
+
+
+def _embed_via_http(clean: str) -> tuple[float, ...] | None:
+    try:
+        import requests
+
+        timeout = float(os.getenv("CURIE_EMBEDDING_TIMEOUT_SECONDS", "1.5"))
+        response = requests.post(
+            _endpoint_url(),
+            json={"model": active_embedding_model(), "input": clean},
+            timeout=timeout,
+        )
+        if not response.ok:
+            return None
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            embedding = data[0].get("embedding")
+            if isinstance(embedding, list) and embedding:
+                return normalize_vector(embedding)
+    except Exception as exc:
+        logger.debug("HTTP embedding request skipped: %s", exc)
+    return None
+
+
+def _embed_via_local_engine(clean: str) -> tuple[float, ...] | None:
+    """Use Curie's built-in CPU-only embedding engine (over Unix socket or in-process)."""
+    if (
+        os.getenv("CURIE_INFERENCE_SOCKET", "").strip()
+        and os.getenv("CURIE_INFERENCE_WORKER") != "1"
+    ):
+        try:
+            from llm.local_gateway import request_embed
+
+            vec = request_embed(clean)
+            return normalize_vector(vec) if vec else None
+        except Exception as exc:
+            logger.debug("Shared inference gateway embed skipped: %s", exc)
+            return None
+    try:
+        from llm.manager import embed_text_local
+
+        vec = embed_text_local(clean)
+        return normalize_vector(vec) if vec else None
+    except Exception as exc:
+        logger.debug("In-process local CPU embed skipped: %s", exc)
+        return None
 
 
 def normalize_vector(values: Sequence[float]) -> tuple[float, ...] | None:
@@ -130,30 +198,32 @@ def embed_text(text: str) -> tuple[float, ...] | None:
             return None
     if not embeddings_enabled():
         return None
-    try:
-        import requests
-
-        timeout = float(os.getenv("CURIE_EMBEDDING_TIMEOUT_SECONDS", "1.5"))
-        response = requests.post(
-            _endpoint_url(),
-            json={"model": active_embedding_model(), "input": clean},
-            timeout=timeout,
-        )
-        if not response.ok:
-            return None
-        payload = response.json()
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            embedding = data[0].get("embedding")
-            if isinstance(embedding, list) and embedding:
-                return normalize_vector(embedding)
-    except Exception as exc:
-        logger.debug("Local embedding request skipped: %s", exc)
-    return None
+    cache_key = f"{active_embedding_model()}:{text_digest(clean)}"
+    with _LOCK:
+        cached = _EMBED_CACHE.get(cache_key)
+        if cached is not None:
+            _EMBED_CACHE.move_to_end(cache_key)
+            return cached
+    vec: tuple[float, ...] | None = None
+    if _has_explicit_http_endpoint():
+        vec = _embed_via_http(clean)
+    if vec is None:
+        vec = _embed_via_local_engine(clean)
+    if vec is None and not _has_explicit_http_endpoint():
+        # Optional fallback to local NPU/OpenAI-compatible server if configured.
+        vec = _embed_via_http(clean)
+    if vec is not None:
+        with _LOCK:
+            _EMBED_CACHE[cache_key] = vec
+            _EMBED_CACHE.move_to_end(cache_key)
+            while len(_EMBED_CACHE) > _EMBED_CACHE_MAX:
+                _EMBED_CACHE.popitem(last=False)
+    return vec
 
 
 __all__ = [
     "active_embedding_model",
+    "clear_embedding_cache",
     "cosine_similarity",
     "embed_text",
     "embeddings_enabled",

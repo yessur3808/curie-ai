@@ -761,9 +761,10 @@ async def websocket_chat(websocket: WebSocket):
                     continue
                 session_token = int(operation["token"])
 
-            # Process message
+            # Process message (with live token streaming when client sets stream=true)
             message_id = str(uuid.uuid4())
             internal_id = get_internal_id(user_id)
+            want_stream = bool(data.get("stream"))
             normalized_input = {
                 "platform": "api",
                 "external_user_id": user_id,
@@ -773,6 +774,13 @@ async def websocket_chat(websocket: WebSocket):
                 "timestamp": datetime.datetime.now(datetime.timezone.utc),
                 "internal_id": internal_id,
             }
+            if want_stream:
+
+                async def _ws_on_token(delta: str) -> None:
+                    if delta:
+                        await websocket.send_json({"type": "delta", "text": delta})
+
+                normalized_input["on_token"] = _ws_on_token
 
             try:
                 result = await _workflow.process_message(normalized_input)
@@ -783,16 +791,17 @@ async def websocket_chat(websocket: WebSocket):
             if sessions is not None and session_token is not None:
                 sessions.finish_operation(session_id, session_token, now_ms())
 
-            # Send response
-            await websocket.send_json(
-                {
-                    "text": result["text"],
-                    "timestamp": result["timestamp"].isoformat(),
-                    "model_used": result["model_used"],
-                    "processing_time_ms": result["processing_time_ms"],
-                    "session_id": session_id,
-                }
-            )
+            # Send final verified response (backward-compatible payload + type='done')
+            final_payload = {
+                "text": result["text"],
+                "timestamp": result["timestamp"].isoformat(),
+                "model_used": result["model_used"],
+                "processing_time_ms": result["processing_time_ms"],
+                "session_id": session_id,
+            }
+            if want_stream:
+                final_payload["type"] = "done"
+            await websocket.send_json(final_payload)
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")
@@ -1208,7 +1217,7 @@ const dot     = document.getElementById('status-dot');
 const statusTxt=document.getElementById('status-text');
 const userIdEl= document.getElementById('user-id-input');
 
-let ws, reconnectTimer;
+let ws, reconnectTimer, activeStreamBubble=null, activeStreamMeta=null;
 
 function setStatus(s,text){
   dot.className=s; statusTxt.textContent=text;
@@ -1219,16 +1228,41 @@ function connect(){
   ws=new WebSocket(wsUrl);
   ws.onopen=()=>{ setStatus('connected','Connected'); };
   ws.onclose=()=>{
+    activeStreamBubble=null; activeStreamMeta=null;
     setStatus('error','Disconnected – retrying in 3 s…');
     reconnectTimer=setTimeout(connect,3000);
   };
   ws.onerror=()=>setStatus('error','Connection error');
   ws.onmessage=(evt)=>{
-    typing.style.display='none';
     const d=JSON.parse(evt.data);
-    if(d.error){ appendMsg('bot','⚠ '+d.error,''); return; }
+    if(d.error){
+      typing.style.display='none';
+      activeStreamBubble=null; activeStreamMeta=null;
+      appendMsg('bot','⚠ '+d.error,'');
+      return;
+    }
+    if(d.type==='delta' && typeof d.text==='string'){
+      typing.style.display='none';
+      if(!activeStreamBubble){
+        const created=appendMsg('bot','','streaming…');
+        activeStreamBubble=created.bub;
+        activeStreamMeta=created.meta;
+      }
+      activeStreamBubble.textContent+=d.text;
+      scrollDown();
+      return;
+    }
+    typing.style.display='none';
     const ms=d.processing_time_ms?`${d.processing_time_ms.toFixed(0)} ms`:'';
-    appendMsg('bot',d.text,ms);
+    if(activeStreamBubble){
+      activeStreamBubble.textContent=d.text;
+      if(activeStreamMeta){
+        activeStreamMeta.textContent=ms||new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+      }
+      activeStreamBubble=null; activeStreamMeta=null;
+    } else {
+      appendMsg('bot',d.text,ms);
+    }
     scrollDown();
   };
 }
@@ -1248,6 +1282,7 @@ function appendMsg(role,text,meta){
   wrap.appendChild(inner);
   messages.appendChild(wrap);
   scrollDown();
+  return {bub,meta:m};
 }
 
 function scrollDown(){
@@ -1258,11 +1293,12 @@ function sendMessage(){
   const text=input.value.trim();
   if(!text||!ws||ws.readyState!==1) return;
   const uid=userIdEl.value.trim()||'guest';
+  activeStreamBubble=null; activeStreamMeta=null;
   appendMsg('user',text,'');
   input.value=''; input.style.height='';
   typing.style.display='flex';
   scrollDown();
-  ws.send(JSON.stringify({user_id:uid,message:text}));
+  ws.send(JSON.stringify({user_id:uid,message:text,stream:true}));
 }
 
 sendBtn.addEventListener('click',sendMessage);

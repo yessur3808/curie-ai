@@ -72,6 +72,11 @@ def isolated_runtime(monkeypatch, tmp_path):
         "CURIE_REACT_NATIVE_TOOLS",
         "CURIE_SEARXNG_URL",
         "LLM_PREFIX_CACHE_MB",
+        "LLM_EMBEDDING_MODEL",
+        "CURIE_EMBEDDING_URL",
+        "CURIE_EMBEDDING_PORT",
+        "CURIE_DISCORD_STREAMING",
+        "CURIE_SLACK_STREAMING",
     ):
         monkeypatch.delenv(_host_tuning_var, raising=False)
     # The production circuit breaker defaults to ~/.curie so it survives
@@ -111,9 +116,10 @@ def isolated_runtime(monkeypatch, tmp_path):
     except ImportError:
         pass
     try:
-        from memory.embeddings import set_embedder
+        from memory.embeddings import clear_embedding_cache, set_embedder
 
         set_embedder(None)
+        clear_embedding_cache()
     except ImportError:
         pass
     try:
@@ -141,9 +147,10 @@ def isolated_runtime(monkeypatch, tmp_path):
         pass
     reset_telemetry(path=tmp_path / "telemetry.json")
     try:
-        from memory.embeddings import set_embedder
+        from memory.embeddings import clear_embedding_cache, set_embedder
 
         set_embedder(None)
+        clear_embedding_cache()
     except ImportError:
         pass
     try:

@@ -248,11 +248,49 @@ if commands is not None:
                     "attachments": attachment_descriptors,
                 }
 
+                stream_editor = None
+                discord_stream_enabled = os.getenv(
+                    "CURIE_DISCORD_STREAMING", "false"
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                if discord_stream_enabled:
+                    try:
+                        from llm.streaming import ThrottledStreamEditor
+                        from services.voice_delivery import voice_replies_enabled
+
+                        if not voice_replies_enabled(internal_id, "discord"):
+
+                            async def _send_discord_preview(preview_text: str):
+                                return await message.channel.send(preview_text[:1950])
+
+                            async def _edit_discord_preview(handle, preview_text: str):
+                                try:
+                                    await handle.edit(content=preview_text[:1950])
+                                except Exception:
+                                    pass
+
+                            stream_editor = ThrottledStreamEditor(
+                                _send_discord_preview,
+                                _edit_discord_preview,
+                                edit_interval=0.75,
+                                min_chars=20,
+                                max_preview_chars=1900,
+                            )
+                            normalized_input["on_token"] = stream_editor.on_token
+                    except Exception:
+                        stream_editor = None
+
                 # Process through workflow
                 result = await self.workflow.process_message(normalized_input)
 
                 # Send response (Discord has 2000 char limit)
                 response_text = result.get("text", "[Error: No response]")
+
+                if (
+                    stream_editor is not None
+                    and len(response_text) <= 1900
+                    and await stream_editor.finalize(response_text)
+                ):
+                    return
 
                 try:
                     from services.voice_delivery import (

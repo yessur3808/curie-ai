@@ -55,6 +55,12 @@ llama_models_cache = OrderedDict()
 _model_inference_locks: dict[str, Lock] = {}
 _model_last_used: dict[str, float] = {}
 
+# Dedicated CPU-only embedding engine slot (never evicts chat/GPU models)
+_embedding_model = None
+_embedding_model_name: str = ""
+_embedding_last_used: float = 0.0
+_embedding_lock = Lock()
+
 # Response cache: {prompt_hash: (response, timestamp)}
 # TTL: 300 seconds (5 minutes), max_size: 100 entries
 _response_cache = OrderedDict()
@@ -205,7 +211,134 @@ def unload_idle_models(idle_seconds: float | None = None) -> list[str]:
     if unloaded:
         _trim_process_memory()
         logger.info("Unloaded idle LLM model(s): %s", ", ".join(unloaded))
+
+    # Also unload the dedicated CPU embedding model after idle timeout.
+    global _embedding_model, _embedding_model_name, _embedding_last_used
+    if _embedding_model is not None and _embedding_lock.acquire(blocking=False):
+        try:
+            if (
+                _embedding_model is not None
+                and _embedding_last_used > 0.0
+                and (now - _embedding_last_used) >= idle_seconds
+            ):
+                if hasattr(_embedding_model, "close"):
+                    _embedding_model.close()
+                unloaded.append(_embedding_model_name or "embedding_model")
+                _embedding_model = None
+                _embedding_model_name = ""
+                _embedding_last_used = 0.0
+        finally:
+            _embedding_lock.release()
     return unloaded
+
+
+def active_embedding_model_name() -> str:
+    """Return configured or loaded local GGUF embedding model filename."""
+    if _embedding_model_name:
+        return _embedding_model_name
+    configured = (
+        os.getenv("LLM_EMBEDDING_MODEL", "").strip()
+        or os.getenv("CURIE_EMBEDDING_MODEL", "").strip()
+    )
+    if configured and configured.endswith(".gguf"):
+        return configured
+    default_name = "embeddinggemma-300M-Q8_0.gguf"
+    if os.path.exists(os.path.join("models", default_name)):
+        return default_name
+    try:
+        for fname in sorted(os.listdir("models")):
+            if fname.endswith(".gguf") and "embed" in fname.casefold():
+                return fname
+    except OSError:
+        pass
+    return default_name
+
+
+def _ensure_embedding_model():
+    """Lazily load the dedicated CPU-only GGUF embedding model (zero GPU VRAM)."""
+    global _embedding_model, _embedding_model_name, _embedding_last_used
+    if _embedding_model is not None:
+        return _embedding_model
+    if Llama is None:
+        return None
+    model_name = active_embedding_model_name()
+    if not model_name or os.path.basename(model_name) != model_name:
+        return None
+    model_path = os.path.join("models", model_name)
+    if not os.path.isfile(model_path):
+        return None
+    n_ctx = max(512, min(4096, _get_int_env("LLM_EMBEDDING_CTX", 1024)))
+    n_threads = max(2, min(8, _get_int_env("LLM_EMBEDDING_THREADS", 4)))
+    try:
+        kwargs = {
+            "model_path": model_path,
+            "n_ctx": n_ctx,
+            "n_batch": 512,
+            "n_threads": n_threads,
+            "n_threads_batch": n_threads,
+            "n_gpu_layers": 0,  # Strict CPU AVX-512 — zero Radeon 890M GPU contention
+            "embedding": True,
+            "use_mmap": True,
+            "verbose": logger.isEnabledFor(logging.DEBUG),
+        }
+        model = Llama(**_filter_llama_kwargs(kwargs))
+        _embedding_model = model
+        _embedding_model_name = model_name
+        _embedding_last_used = time.monotonic()
+        logger.info(
+            "Loaded CPU-only embedding engine %s (ctx=%d, threads=%d, gpu_layers=0)",
+            model_name,
+            n_ctx,
+            n_threads,
+        )
+        return model
+    except Exception as exc:
+        logger.warning("Failed to load local embedding model %s: %s", model_name, exc)
+        return None
+
+
+def embed_text_local(text: str) -> list[float] | None:
+    """Compute a unit-normalized dense embedding on CPU inside curie-inference."""
+    global _embedding_last_used
+    clean = " ".join(str(text or "").split())[:2000]
+    if not clean:
+        return None
+    with _embedding_lock:
+        model = _ensure_embedding_model()
+        if model is None:
+            return None
+        try:
+            _embedding_last_used = time.monotonic()
+            if hasattr(model, "create_embedding"):
+                resp = model.create_embedding(clean)
+                data = resp.get("data") if isinstance(resp, dict) else None
+                raw_vec = (
+                    data[0].get("embedding")
+                    if isinstance(data, list) and data and isinstance(data[0], dict)
+                    else None
+                )
+            elif hasattr(model, "embed"):
+                raw_vec = model.embed(clean)
+            else:
+                return None
+            if not raw_vec or not isinstance(raw_vec, list):
+                return None
+            # Some pooling modes return list-of-vectors per token; mean-pool safely.
+            if isinstance(raw_vec[0], list):
+                dims = len(raw_vec[0])
+                count = len(raw_vec)
+                vec = [
+                    sum(float(tok[i]) for tok in raw_vec) / count for i in range(dims)
+                ]
+            else:
+                vec = [float(v) for v in raw_vec]
+            norm = sum(v * v for v in vec) ** 0.5
+            if norm <= 0.0:
+                return None
+            return [v / norm for v in vec]
+        except Exception as exc:
+            logger.debug("Local CPU embedding computation failed: %s", exc)
+            return None
 
 
 def memory_status() -> dict:
@@ -226,6 +359,8 @@ def memory_status() -> dict:
         "idle_unload_seconds": idle_secs,
         "kv_cache_type": os.getenv("LLM_KV_CACHE_TYPE", "auto").strip().casefold(),
         "prefix_cache_mb": max(0, _get_int_env("LLM_PREFIX_CACHE_MB", 0)),
+        "embedding_model": active_embedding_model_name(),
+        "embedding_loaded": _embedding_model is not None,
         "batch_size": n_batch,
         "ubatch_size": n_ubatch,
     }
@@ -239,12 +374,19 @@ def reset_runtime_state(*, unload_models: bool = False) -> None:
         _response_cache_hits = 0
         _response_cache_misses = 0
     if unload_models:
+        global _embedding_model, _embedding_model_name, _embedding_last_used
         with _model_lazy_lock:
             while llama_models_cache:
                 name, model = llama_models_cache.popitem(last=False)
                 _close_cached_model(name, model)
             _model_inference_locks.clear()
             _model_last_used.clear()
+        with _embedding_lock:
+            if _embedding_model is not None and hasattr(_embedding_model, "close"):
+                _embedding_model.close()
+            _embedding_model = None
+            _embedding_model_name = ""
+            _embedding_last_used = 0.0
         _trim_process_memory()
     else:
         _model_inference_locks.clear()
