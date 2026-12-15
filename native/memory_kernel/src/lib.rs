@@ -840,6 +840,62 @@ fn cache_entries() -> usize {
 }
 
 #[pyfunction]
+fn top_k_cosine_f32(
+    py: Python<'_>,
+    query: Vec<f32>,
+    ids: Vec<String>,
+    flat_vectors: Vec<f32>,
+    dim: usize,
+    top_k: usize,
+    min_score: f32,
+) -> PyResult<Vec<(String, f32)>> {
+    if dim == 0 || query.len() != dim {
+        return Err(PyValueError::new_err("query length must match dim (> 0)"));
+    }
+    if ids.len() * dim != flat_vectors.len() {
+        return Err(PyValueError::new_err(
+            "flat_vectors length must equal ids.len() * dim",
+        ));
+    }
+    let k = top_k.clamp(1, 500);
+    let results = py.detach(move || {
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(ids.len());
+        for (idx, chunk) in flat_vectors.chunks_exact(dim).enumerate() {
+            let mut dot: f32 = 0.0;
+            for (a, b) in query.iter().zip(chunk.iter()) {
+                dot += a * b;
+            }
+            if dot.is_finite() && dot >= min_score {
+                scored.push((idx, dot));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(k);
+        scored
+            .into_iter()
+            .map(|(idx, score)| (ids[idx].clone(), score))
+            .collect::<Vec<(String, f32)>>()
+    });
+    Ok(results)
+}
+
+#[pyfunction]
+fn salience_score(
+    base_importance: f32,
+    age_days: f32,
+    half_life_days: f32,
+    access_count: u32,
+) -> f32 {
+    let hl = half_life_days.max(1.0);
+    let age = age_days.max(0.0);
+    let log_access = (1.0_f32 + access_count as f32).ln();
+    let eff_half_life = hl * (1.0 + 0.35 * log_access);
+    let decay = (-std::f32::consts::LN_2 * age / eff_half_life).exp();
+    let boost = 1.0 + 0.08 * log_access;
+    (base_importance * decay * boost).clamp(0.0, 2.0)
+}
+
+#[pyfunction]
 fn kernel_version() -> &'static str {
     KERNEL_VERSION
 }
@@ -850,6 +906,8 @@ fn _curie_memory_kernel(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(clear_cache, module)?)?;
     module.add_function(wrap_pyfunction!(cache_entries, module)?)?;
     module.add_function(wrap_pyfunction!(kernel_version, module)?)?;
+    module.add_function(wrap_pyfunction!(top_k_cosine_f32, module)?)?;
+    module.add_function(wrap_pyfunction!(salience_score, module)?)?;
     Ok(())
 }
 
@@ -876,5 +934,15 @@ mod tests {
         let values = expanded(tokens("foods I enjoy"));
         assert!(values.contains("meal"));
         assert!(values.contains("favorite"));
+    }
+
+    #[test]
+    fn salience_score_decays_with_age_and_boosts_with_access() {
+        let fresh = salience_score(1.0, 0.0, 90.0, 0);
+        let aged = salience_score(1.0, 90.0, 90.0, 0);
+        let reinforced = salience_score(1.0, 90.0, 90.0, 10);
+        assert!((fresh - 1.0).abs() < 1e-5);
+        assert!((aged - 0.5).abs() < 1e-4);
+        assert!(reinforced > aged);
     }
 }

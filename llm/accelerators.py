@@ -249,21 +249,41 @@ def ensure_fastflow_server() -> bool:
     return False
 
 
+def _messages_for_npu(prompt: object) -> list[dict[str, str]]:
+    messages = getattr(prompt, "messages", None)
+    if isinstance(messages, list) and messages:
+        clean = [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in messages
+            if isinstance(m, dict) and str(m.get("content", "")).strip()
+        ]
+        if clean:
+            return clean
+    return [{"role": "user", "content": str(prompt)}]
+
+
 def ask_npu(
-    prompt: str, temperature: float, max_tokens: Optional[int]
+    prompt: object,
+    temperature: float,
+    max_tokens: Optional[int],
+    *,
+    json_output: bool = False,
 ) -> Optional[str]:
     """Generate through FastFlowLM's OpenAI-compatible local endpoint."""
     global _flm_last_used
     if not ensure_fastflow_server():
         return None
     _flm_last_used = time.monotonic()
-    payload = {
+    want_json = bool(json_output or getattr(prompt, "json_output", False))
+    payload: dict[str, object] = {
         "model": _env("LLM_NPU_MODEL", "qwen3-it:4b"),
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": _messages_for_npu(prompt),
         "temperature": temperature,
         "max_tokens": max_tokens or int(_env("LLM_NPU_MAX_TOKENS", "1024")),
         "stream": False,
     }
+    if want_json:
+        payload["response_format"] = {"type": "json_object"}
     request_timeout = max(1.0, float(_env("LLM_NPU_REQUEST_TIMEOUT", "180")))
     try:
         response = requests.post(
@@ -271,6 +291,13 @@ def ask_npu(
             json=payload,
             timeout=(5.0, request_timeout),
         )
+        if not response.ok and want_json and response.status_code in {400, 422}:
+            payload.pop("response_format", None)
+            response = requests.post(
+                f"{_npu_base_url()}/v1/chat/completions",
+                json=payload,
+                timeout=(5.0, request_timeout),
+            )
         response.raise_for_status()
         data = response.json()
         return data["choices"][0]["message"]["content"].strip()
@@ -283,3 +310,53 @@ def ask_npu(
     ) as exc:
         logger.warning("NPU inference failed; falling back: %s", exc)
         return None
+
+
+def background_npu_enabled() -> bool:
+    """Return True when background cognitive jobs may offload to the local NPU."""
+    return _env("CURIE_BACKGROUND_NPU_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def ask_background_llm(
+    prompt: object,
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = 360,
+    owner_scope: Optional[str] = None,
+    json_output: bool = False,
+) -> str:
+    """Dual-plane helper: offload background cognition to NPU, else CPU 'fast' role."""
+    want_json = bool(json_output or getattr(prompt, "json_output", False))
+    if (
+        background_npu_enabled()
+        and npu_available()
+        and not _npu_owned_by_another_server()
+    ):
+        npu_reply = ask_npu(prompt, temperature, max_tokens, json_output=want_json)
+        if npu_reply:
+            return npu_reply
+
+    from llm import manager as llm_manager
+    from llm.chat_prompt import ChatPrompt
+
+    if isinstance(prompt, ChatPrompt):
+        wrapped = prompt
+    else:
+        text = str(prompt)
+        wrapped = ChatPrompt(
+            text,
+            [{"role": "user", "content": text}],
+            json_output=want_json,
+        )
+    return llm_manager.ask_llm(
+        wrapped,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        role="fast",
+        owner_scope=owner_scope,
+    )

@@ -89,6 +89,32 @@ class MemoryEntity:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryRelation:
+    owner_id: str
+    source_entity_id: str
+    source_name: str
+    relation: str
+    target_entity_id: str
+    target_name: str
+    summary: str
+    confidence: float
+    valid_from: str
+    valid_until: str | None
+    updated_at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source_name,
+            "relation": self.relation,
+            "target": self.target_name,
+            "summary": self.summary,
+            "confidence": self.confidence,
+            "valid_from": self.valid_from,
+            "valid_until": self.valid_until,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryThread:
     thread_id: str
     owner_id: str
@@ -394,19 +420,46 @@ class PersonalMemoryGraph:
                 ).fetchall()
         except (sqlite3.Error, RuntimeError):
             return []
-        scored: list[tuple[str, float]] = []
+        bounded_limit = max(1, min(int(limit), 200))
+        candidate_ids: list[str] = []
+        flat_vecs: list[float] = []
+        unpacked: list[tuple[str, tuple[float, ...]]] = []
         for row in rows:
             raw_blob = row["vector_blob"]
             if not isinstance(raw_blob, (bytes, bytearray, memoryview, str)):
                 continue
             vec = unpack_vector(raw_blob, int(row["dimensions"]))
-            if not vec:
+            if not vec or len(vec) != qdims:
                 continue
+            rid = str(row["record_id"])
+            candidate_ids.append(rid)
+            flat_vecs.extend(vec)
+            unpacked.append((rid, vec))
+
+        if candidate_ids:
+            try:
+                from memory.hierarchy import native_top_k_cosine_f32
+
+                native_hits = native_top_k_cosine_f32(
+                    qvec,
+                    candidate_ids,
+                    flat_vecs,
+                    qdims,
+                    top_k=bounded_limit,
+                    min_score=min_score,
+                )
+                if native_hits is not None:
+                    return native_hits
+            except Exception:
+                pass
+
+        scored: list[tuple[str, float]] = []
+        for rid, vec in unpacked:
             sim = cosine_similarity(qvec, vec)
             if sim >= min_score:
-                scored.append((str(row["record_id"]), float(sim)))
+                scored.append((rid, float(sim)))
         scored.sort(key=lambda item: item[1], reverse=True)
-        return scored[: max(1, min(int(limit), 200))]
+        return scored[:bounded_limit]
 
     def hybrid_search_ids(
         self,
@@ -417,7 +470,7 @@ class PersonalMemoryGraph:
         limit: int = 24,
         rrf_k: int = 60,
     ) -> list[tuple[str, float, str]]:
-        """Combine FTS5 BM25 + semantic cosine hits with Reciprocal Rank Fusion."""
+        """Combine FTS5 BM25 + semantic cosine hits with RRF and Ebbinghaus salience."""
         fts_hits = self.search_fts_ids(owner_id, query, limit=max(limit, 32))
         if query_vector is None:
             from memory.embeddings import embed_text, embeddings_enabled
@@ -439,6 +492,23 @@ class PersonalMemoryGraph:
             weight = 1.25 if sim >= 0.65 else 1.0
             scores[rid] = scores.get(rid, 0.0) + weight / (rrf_k + rank)
             sources.setdefault(rid, set()).add("semantic")
+
+        # Apply spaced-retrieval salience reinforcement when records have access history.
+        if scores:
+            salience_map = self.get_salience_map(owner_id, scores.keys())
+            if salience_map:
+                now_dt = datetime.now(timezone.utc)
+                for rid, (acc_count, last_acc_iso) in salience_map.items():
+                    try:
+                        acc_dt = datetime.fromisoformat(
+                            last_acc_iso.replace("Z", "+00:00")
+                        )
+                        age_days = max(0.0, (now_dt - acc_dt).total_seconds() / 86400.0)
+                    except ValueError:
+                        age_days = 0.0
+                    mult = self.salience_multiplier(acc_count, age_days)
+                    scores[rid] = scores[rid] * mult
+
         ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         return [
             (rid, round(score, 6), "+".join(sorted(sources.get(rid, {"fts"}))))
@@ -937,5 +1007,247 @@ class PersonalMemoryGraph:
             for row in rows
         ]
 
+    # ── Relational Knowledge Graph Edges (Bi-temporal 1-hop) ──────────────
 
-__all__ = ["MemoryEntity", "MemoryReflection", "MemoryThread", "PersonalMemoryGraph"]
+    def upsert_relation(
+        self,
+        owner_id: str,
+        source_name: str,
+        relation: str,
+        target_name: str,
+        *,
+        summary: str = "",
+        source_kind: str = "other",
+        target_kind: str = "other",
+        confidence: float = 0.85,
+    ) -> MemoryRelation | None:
+        owner = str(owner_id or "").strip()
+        src_clean = str(source_name or "").strip()[:100]
+        tgt_clean = str(target_name or "").strip()[:100]
+        rel_clean = re.sub(r"[^a-z0-9_]", "_", str(relation or "").strip().casefold())[
+            :48
+        ].strip("_")
+        sum_clean = str(summary or "").strip()[:240]
+        if (
+            not owner
+            or not src_clean
+            or not tgt_clean
+            or not rel_clean
+            or src_clean.casefold() == tgt_clean.casefold()
+            or _SECRET_PATTERN.search(
+                f"{src_clean} {rel_clean} {tgt_clean} {sum_clean}"
+            )
+        ):
+            return None
+
+        src_ent = self.upsert_entity(owner, name=src_clean, kind=source_kind)
+        tgt_ent = self.upsert_entity(owner, name=tgt_clean, kind=target_kind)
+        if src_ent is None or tgt_ent is None:
+            return None
+
+        now = _now_iso()
+        conf = max(0.2, min(float(confidence), 1.0))
+        store = self._local_store()
+        with store._LOCK, store._managed_connection() as conn:
+            existing = conn.execute(
+                "SELECT valid_from, confidence, summary FROM memory_entity_relations "
+                "WHERE owner_id=? AND source_entity_id=? AND relation=? AND target_entity_id=?",
+                (owner, src_ent.entity_id, rel_clean, tgt_ent.entity_id),
+            ).fetchone()
+            valid_from = str(existing["valid_from"]) if existing else now
+            merged_conf = (
+                min(1.0, max(float(existing["confidence"] or conf), conf) + 0.03)
+                if existing
+                else conf
+            )
+            merged_sum = sum_clean or (str(existing["summary"]) if existing else "")
+            conn.execute(
+                "INSERT INTO memory_entity_relations("
+                "owner_id, source_entity_id, relation, target_entity_id, "
+                "summary, confidence, valid_from, valid_until, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,NULL,?) "
+                "ON CONFLICT(owner_id, source_entity_id, relation, target_entity_id) "
+                "DO UPDATE SET summary=excluded.summary, confidence=excluded.confidence, "
+                "valid_until=NULL, updated_at=excluded.updated_at",
+                (
+                    owner,
+                    src_ent.entity_id,
+                    rel_clean,
+                    tgt_ent.entity_id,
+                    merged_sum,
+                    merged_conf,
+                    valid_from,
+                    now,
+                ),
+            )
+        return MemoryRelation(
+            owner_id=owner,
+            source_entity_id=src_ent.entity_id,
+            source_name=src_ent.name,
+            relation=rel_clean,
+            target_entity_id=tgt_ent.entity_id,
+            target_name=tgt_ent.name,
+            summary=merged_sum,
+            confidence=merged_conf,
+            valid_from=valid_from,
+            valid_until=None,
+            updated_at=now,
+        )
+
+    def relations_for_entities(
+        self, owner_id: str, entity_ids: Iterable[str], *, limit: int = 12
+    ) -> list[MemoryRelation]:
+        ids = [str(eid) for eid in entity_ids if str(eid)]
+        if not ids:
+            return []
+        store = self._local_store()
+        ids_json = json.dumps(ids)
+        try:
+            with store._LOCK, store._managed_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT r.*, s.name AS source_name, t.name AS target_name "
+                    "FROM memory_entity_relations r "
+                    "JOIN memory_entities s ON s.owner_id=r.owner_id AND s.entity_id=r.source_entity_id "
+                    "JOIN memory_entities t ON t.owner_id=r.owner_id AND t.entity_id=r.target_entity_id "
+                    "WHERE r.owner_id=? AND r.valid_until IS NULL "
+                    "  AND (r.source_entity_id IN (SELECT value FROM json_each(?)) "
+                    "       OR r.target_entity_id IN (SELECT value FROM json_each(?))) "
+                    "ORDER BY r.confidence DESC, r.updated_at DESC LIMIT ?",
+                    (str(owner_id), ids_json, ids_json, max(1, int(limit))),
+                ).fetchall()
+        except (sqlite3.Error, RuntimeError):
+            return []
+        return [
+            MemoryRelation(
+                owner_id=str(row["owner_id"]),
+                source_entity_id=str(row["source_entity_id"]),
+                source_name=str(row["source_name"]),
+                relation=str(row["relation"]),
+                target_entity_id=str(row["target_entity_id"]),
+                target_name=str(row["target_name"]),
+                summary=str(row["summary"] or ""),
+                confidence=float(row["confidence"] or 0.85),
+                valid_from=str(row["valid_from"]),
+                valid_until=row["valid_until"],
+                updated_at=str(row["updated_at"]),
+            )
+            for row in rows
+        ]
+
+    def list_relations(self, owner_id: str, *, limit: int = 25) -> list[MemoryRelation]:
+        store = self._local_store()
+        try:
+            with store._LOCK, store._managed_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT r.*, s.name AS source_name, t.name AS target_name "
+                    "FROM memory_entity_relations r "
+                    "JOIN memory_entities s ON s.owner_id=r.owner_id AND s.entity_id=r.source_entity_id "
+                    "JOIN memory_entities t ON t.owner_id=r.owner_id AND t.entity_id=r.target_entity_id "
+                    "WHERE r.owner_id=? AND r.valid_until IS NULL "
+                    "ORDER BY r.confidence DESC, r.updated_at DESC LIMIT ?",
+                    (str(owner_id), max(1, int(limit))),
+                ).fetchall()
+        except (sqlite3.Error, RuntimeError):
+            return []
+        return [
+            MemoryRelation(
+                owner_id=str(row["owner_id"]),
+                source_entity_id=str(row["source_entity_id"]),
+                source_name=str(row["source_name"]),
+                relation=str(row["relation"]),
+                target_entity_id=str(row["target_entity_id"]),
+                target_name=str(row["target_name"]),
+                summary=str(row["summary"] or ""),
+                confidence=float(row["confidence"] or 0.85),
+                valid_from=str(row["valid_from"]),
+                valid_until=row["valid_until"],
+                updated_at=str(row["updated_at"]),
+            )
+            for row in rows
+        ]
+
+    # ── Spaced-Retrieval Ebbinghaus Salience ──────────────────────────────
+
+    def reinforce_salience(self, owner_id: str, record_ids: Iterable[str]) -> int:
+        ids = [str(rid) for rid in record_ids if str(rid)]
+        if not owner_id or not ids:
+            return 0
+        now = _now_iso()
+        store = self._local_store()
+        touched = 0
+        try:
+            with store._LOCK, store._managed_connection() as conn:
+                for rid in ids[:24]:
+                    conn.execute(
+                        "INSERT INTO memory_salience(owner_id, record_id, access_count, last_accessed_at) "
+                        "VALUES(?,?,1,?) "
+                        "ON CONFLICT(owner_id, record_id) DO UPDATE SET "
+                        "access_count = access_count + 1, "
+                        "last_accessed_at = excluded.last_accessed_at",
+                        (str(owner_id), rid, now),
+                    )
+                    touched += 1
+        except (sqlite3.Error, RuntimeError):
+            return 0
+        return touched
+
+    def get_salience_map(
+        self, owner_id: str, record_ids: Iterable[str]
+    ) -> dict[str, tuple[int, str]]:
+        ids = [str(rid) for rid in record_ids if str(rid)]
+        if not owner_id or not ids:
+            return {}
+        store = self._local_store()
+        try:
+            with store._LOCK, store._managed_read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT record_id, access_count, last_accessed_at "
+                    "FROM memory_salience WHERE owner_id=? "
+                    "AND record_id IN (SELECT value FROM json_each(?))",
+                    (str(owner_id), json.dumps(ids)),
+                ).fetchall()
+            return {
+                str(r["record_id"]): (
+                    int(r["access_count"] or 0),
+                    str(r["last_accessed_at"]),
+                )
+                for r in rows
+            }
+        except (sqlite3.Error, RuntimeError):
+            return {}
+
+    @staticmethod
+    def salience_multiplier(
+        access_count: int, age_days: float, *, half_life_days: float = 90.0
+    ) -> float:
+        """Ebbinghaus spaced-repetition salience multiplier in [0.65, 1.35]."""
+        import math
+
+        try:
+            from memory.hierarchy import native_salience_score
+
+            score = native_salience_score(
+                1.0,
+                max(0.0, float(age_days)),
+                max(1.0, float(half_life_days)),
+                max(0, int(access_count)),
+            )
+            if score is not None:
+                return round(max(0.65, min(1.35, float(score))), 4)
+        except Exception:
+            pass
+        eff_half = max(1.0, float(half_life_days)) * (
+            1.0 + 0.35 * math.log1p(max(0, int(access_count)))
+        )
+        decay = math.exp(-math.log(2.0) * max(0.0, float(age_days)) / eff_half)
+        boost = 1.0 + 0.08 * math.log1p(max(0, int(access_count)))
+        return round(max(0.65, min(1.35, decay * boost)), 4)
+
+
+__all__ = [
+    "MemoryEntity",
+    "MemoryReflection",
+    "MemoryRelation",
+    "MemoryThread",
+    "PersonalMemoryGraph",
+]

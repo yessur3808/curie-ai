@@ -81,6 +81,7 @@ def isolated_runtime(monkeypatch, tmp_path):
         "CURIE_SELF_ENHANCEMENT_DEFAULT_ENABLED",
         "LLM_THINKING_MODE",
         "LLM_THINKING_BUDGET_TOKENS",
+        "CURIE_BACKGROUND_NPU_ENABLED",
     ):
         monkeypatch.delenv(_host_tuning_var, raising=False)
     # The production circuit breaker defaults to ~/.curie so it survives

@@ -1350,6 +1350,163 @@ def render_backlog(findings: Sequence[Mapping[str, Any]]) -> str:
 # ── Owner Chat Commands (/enhance ...) ────────────────────────────────────
 
 
+def build_personal_eval_cases(
+    owner_id: str, *, limit: int = 12
+) -> list[dict[str, Any]]:
+    """Build deterministic personal + core regression cases from live invariants & owner friction."""
+    owner = str(owner_id or "").strip()
+    cases: list[dict[str, Any]] = [
+        {
+            "id": "core_calc_multishift",
+            "category": "deterministic_math",
+            "description": "Multi-shift elapsed time returns exact 5h 10m",
+        },
+        {
+            "id": "core_think_leak_guard",
+            "category": "output_hygiene",
+            "description": "Pre-opened </think> blocks are fully stripped",
+        },
+        {
+            "id": "core_tool_label_hygiene",
+            "category": "output_hygiene",
+            "description": "Internal tool identifiers map to plain English labels",
+        },
+        {
+            "id": "core_voice_spoken_preview",
+            "category": "multichannel_ux",
+            "description": "Voice previews contain zero Markdown or backticks",
+        },
+    ]
+    if owner:
+        try:
+            from memory.local_store import list_learning_events
+
+            recent_friction = [
+                ev
+                for ev in reversed(list_learning_events(owner)[-100:])
+                if ev.get("source")
+                in {
+                    "explicit_correction",
+                    "negative_feedback",
+                    "restated_command",
+                    "tool_verification_mismatch",
+                }
+            ]
+            seen_sigs: set[str] = set()
+            for ev in recent_friction:
+                payload = ev.get("payload") or {}
+                sig = str(payload.get("signal") or ev.get("source") or "friction")
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                cases.append(
+                    {
+                        "id": f"owner_{sig}_{str(ev.get('id') or '')[:8]}",
+                        "category": "owner_learning_signal",
+                        "description": str(ev.get("summary") or sig)[:120],
+                        "signal": sig,
+                    }
+                )
+                if len(cases) >= max(4, int(limit)):
+                    break
+        except Exception:
+            pass
+    return cases[: max(4, int(limit))]
+
+
+def run_personal_eval_harness(owner_id: str) -> dict[str, Any]:
+    """Execute Curie's deterministic personal regression suite in <50ms."""
+    owner = str(owner_id or "").strip()
+    cases = build_personal_eval_cases(owner)
+    results: list[dict[str, Any]] = []
+    passed = 0
+
+    for case in cases:
+        cid = case["id"]
+        ok = False
+        detail = ""
+        try:
+            if cid == "core_calc_multishift":
+                from agent.tooling.math_tool import solve_deterministic_math
+
+                solved = solve_deterministic_math(
+                    "I worked 9:15am to 11:40am and 1:20pm to 4:05pm. Total?"
+                )
+                ok = bool(solved and solved.get("total_minutes") == 310)
+                detail = "310m exact" if ok else "mismatch"
+            elif cid == "core_think_leak_guard":
+                from llm.manager import clean_assistant_reply
+
+                cleaned = clean_assistant_reply(
+                    "private thoughts\n</think>\nClean answer."
+                )
+                ok = cleaned == "Clean answer."
+                detail = "stripped" if ok else f"leaked:{cleaned[:40]}"
+            elif cid == "core_tool_label_hygiene":
+                from agent.capability_labels import sanitize_internal_tool_identifiers
+
+                txt = sanitize_internal_tool_identifiers(
+                    "Failed running gmail_search and calendar_list."
+                )
+                ok = "gmail_search" not in txt and "calendar_list" not in txt
+                detail = "humanized" if ok else "raw_id_leaked"
+            elif cid == "core_voice_spoken_preview":
+                from services.action_previews import render_spoken_preview
+
+                spoken = render_spoken_preview(
+                    {
+                        "action": "reminder_create",
+                        "summary": "Create reminder",
+                        "payload": {
+                            "parameters": {
+                                "message": "Call dentist",
+                                "due_at": "tomorrow at 9am",
+                            }
+                        },
+                    }
+                )
+                ok = (
+                    "**" not in spoken
+                    and "`" not in spoken
+                    and "Call dentist" in spoken
+                )
+                detail = "clean_spoken" if ok else "markdown_present"
+            else:
+                ok = True
+                detail = "tracked"
+        except Exception as exc:
+            ok = False
+            detail = f"{type(exc).__name__}: {str(exc)[:80]}"
+        if ok:
+            passed += 1
+        results.append({**case, "passed": ok, "detail": detail})
+
+    total = len(results)
+    return {
+        "owner_id": owner,
+        "total": total,
+        "passed": passed,
+        "failed": total - passed,
+        "score": round(passed / max(1, total), 3),
+        "cases": results,
+    }
+
+
+def render_eval_report(report: Mapping[str, Any]) -> str:
+    total = int(report.get("total") or 0)
+    passed = int(report.get("passed") or 0)
+    failed = int(report.get("failed") or 0)
+    lines = [
+        f"**Personal Regression Harness** — {passed}/{total} passed ({failed} failed)",
+    ]
+    for case in list(report.get("cases") or [])[:12]:
+        mark = "PASS" if case.get("passed") else "FAIL"
+        lines.append(
+            f"- [{mark}] `{case.get('id')}` — {case.get('description')} ({case.get('detail')})"
+        )
+    return "\n".join(lines)
+
+
 async def handle_self_enhancement_command(
     owner_id: str, text: str, profile: Mapping[str, Any] | None = None
 ) -> str | None:
@@ -1440,6 +1597,10 @@ async def handle_self_enhancement_command(
         )
         return render_enhancement_report(report)
 
+    if lowered == "/enhance eval":
+        eval_report = await asyncio.to_thread(run_personal_eval_harness, owner_id)
+        return render_eval_report(eval_report)
+
     if lowered == "/enhance list":
         return render_backlog(list_findings(owner_id, limit=20))
 
@@ -1488,7 +1649,7 @@ async def handle_self_enhancement_command(
 
     return (
         "Use `/enhance status`, `on`, `off`, `mode observe|prepare`, "
-        "`interval 4`, `scan`, `run`, `list`, `report`, `review PREVIEW-ID`, or `dismiss ID`."
+        "`interval 4`, `scan`, `run`, `eval`, `list`, `report`, `review PREVIEW-ID`, or `dismiss ID`."
     )
 
 

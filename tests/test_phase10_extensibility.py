@@ -71,8 +71,8 @@ def test_sqlite_migrations_support_forward_and_rollback():
         "CREATE TABLE adaptive_memories(id TEXT PRIMARY KEY, internal_id TEXT, document_json TEXT);"
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at TEXT);"
     )
-    assert apply_migrations(connection) == 8
-    assert current_version(connection) == 8
+    assert apply_migrations(connection) == 9
+    assert current_version(connection) == 9
     indexes = {
         row[0]
         for row in connection.execute(
@@ -115,6 +115,17 @@ def test_sqlite_migrations_support_forward_and_rollback():
         "SELECT name FROM sqlite_master "
         "WHERE type='table' AND name='memory_reflections'"
     ).fetchone()
+    for table in (
+        "procedural_playbooks",
+        "tool_trajectories",
+        "memory_entity_relations",
+        "memory_salience",
+        "proactive_bandit_stats",
+    ):
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (table,),
+        ).fetchone()
     assert rollback_migrations(connection, 0) == 0
     assert not connection.execute(
         "SELECT name FROM sqlite_master "

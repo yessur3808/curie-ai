@@ -483,6 +483,45 @@ def learn_from_exchange(
     except Exception as exc:
         logger.debug("Ability or episodic memory capture skipped: %s", exc)
     try:
+        from memory.procedural_playbooks import capture_explicit_playbook
+        from memory.learning_loop import detect_implicit_feedback
+
+        capture_explicit_playbook(internal_id, clean_user_message)
+        detect_implicit_feedback(internal_id, clean_user_message, history)
+    except Exception as exc:
+        logger.debug(
+            "Procedural playbook or implicit feedback capture skipped: %s", exc
+        )
+    try:
+        from datetime import datetime, timezone
+        from memory.users import UserManager
+
+        prof = UserManager.get_user_profile(internal_id) or {}
+        bctx = prof.get("proactive_last_bandit_context")
+        if isinstance(bctx, dict) and not bctx.get("credited") and bctx.get("sent_at"):
+            sent_dt = datetime.fromisoformat(
+                str(bctx["sent_at"]).replace("Z", "+00:00")
+            )
+            if sent_dt.tzinfo is None:
+                sent_dt = sent_dt.replace(tzinfo=timezone.utc)
+            delta_s = (datetime.now(timezone.utc) - sent_dt).total_seconds()
+            if 0 <= delta_s <= 1800:
+                from services.proactive_bandit import record_proactive_engagement
+
+                record_proactive_engagement(
+                    internal_id,
+                    hour=int(bctx.get("hour", 0)),
+                    category=str(bctx.get("category") or ""),
+                    channel=str(bctx.get("channel") or source_channel),
+                    engaged=True,
+                )
+                UserManager.update_user_profile(
+                    internal_id,
+                    {"proactive_last_bandit_context": {**bctx, "credited": True}},
+                )
+    except Exception as exc:
+        logger.debug("Proactive bandit engagement credit skipped: %s", exc)
+    try:
         from memory.narrative_extractor import extract_and_persist_narrative
 
         extract_and_persist_narrative(

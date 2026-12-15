@@ -556,6 +556,7 @@ class _SemanticToolIndex:
         available_tools: Iterable[str] | None = None,
         min_score: float = 0.58,
         max_results: int = 4,
+        owner_id: str | None = None,
     ) -> tuple[SemanticToolMatch, ...]:
         clean = str(text or "").strip()
         if not clean or len(clean.split()) < 4:
@@ -573,6 +574,26 @@ class _SemanticToolIndex:
 
         dense_by_tool = self._ensure_dense_vectors()
         query_dense = embed_text(clean) if dense_by_tool else None
+
+        reliability_priors: dict[str, float] = {}
+        past_tool_boost: dict[str, float] = {}
+        if owner_id:
+            try:
+                from agent.tooling.trajectory_bank import (
+                    retrieve_similar_trajectories,
+                    tool_reliability_priors,
+                )
+
+                reliability_priors = tool_reliability_priors(owner_id)
+                for sim, traj in retrieve_similar_trajectories(
+                    owner_id, clean, limit=3, min_similarity=0.55
+                ):
+                    for tname in traj.tools:
+                        past_tool_boost[tname] = max(
+                            past_tool_boost.get(tname, 0.0), min(0.12, sim * 0.14)
+                        )
+            except Exception:
+                pass
 
         matches: list[SemanticToolMatch] = []
         for profile in self._profiles:
@@ -606,6 +627,18 @@ class _SemanticToolIndex:
                 score = max(score, min(0.88, lexical_best * 1.05))
                 reasons.append(f"lexical:{lexical_best:.2f}")
 
+            boost = past_tool_boost.get(profile.tool_name, 0.0)
+            if boost > 0.0 and (
+                score > 0.0
+                or lexical_best >= 0.35
+                or dense_best >= 0.58
+                or boost >= 0.09
+            ):
+                score = min(0.98, max(score, 0.52) + boost)
+                reasons.append("trajectory")
+            if score > 0.0 and profile.tool_name in reliability_priors:
+                score = min(0.98, score * reliability_priors[profile.tool_name])
+
             if score >= min_score:
                 matches.append(
                     SemanticToolMatch(
@@ -630,6 +663,7 @@ def discover_semantic_tools(
     available_tools: Iterable[str] | None = None,
     min_score: float = 0.58,
     max_results: int = 4,
+    owner_id: str | None = None,
 ) -> tuple[SemanticToolMatch, ...]:
     """Return ranked read-only tool candidates matching implicit user intent."""
     return _INDEX.discover(
@@ -637,6 +671,7 @@ def discover_semantic_tools(
         available_tools=available_tools,
         min_score=min_score,
         max_results=max_results,
+        owner_id=owner_id,
     )
 
 

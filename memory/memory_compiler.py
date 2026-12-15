@@ -53,6 +53,9 @@ _NOISE_ONLY_RE = re.compile(
 _ALLOWED_ENTITY_KINDS = frozenset(
     {"person", "place", "organization", "project", "pet", "device", "other"}
 )
+_ALLOWED_RULE_CATEGORIES = frozenset(
+    {"formatting", "workflow", "reasoning", "tone", "communication", "proactive"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +63,23 @@ class CompiledEntity:
     name: str
     kind: str = "other"
     summary: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledRelation:
+    source: str
+    relation: str
+    target: str
+    source_kind: str = "other"
+    target_kind: str = "other"
+    summary: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledRule:
+    trigger_context: str
+    instruction: str
+    category: str = "workflow"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +101,8 @@ class MemoryDelta:
     upsert_entities: tuple[CompiledEntity, ...] = ()
     add_open_loops: tuple[CompiledLoop, ...] = ()
     resolve_loops: tuple[ResolvedLoop, ...] = ()
+    upsert_relations: tuple[CompiledRelation, ...] = ()
+    procedural_rules: tuple[CompiledRule, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -90,6 +112,8 @@ class MemoryDelta:
             or self.upsert_entities
             or self.add_open_loops
             or self.resolve_loops
+            or self.upsert_relations
+            or self.procedural_rules
         )
 
 
@@ -124,28 +148,65 @@ def should_compile_memory(user_text: str) -> bool:
 def _snapshot_owner_state(
     owner_id: str,
     *,
+    query_text: str = "",
     max_facts: int = 24,
     max_threads: int = 12,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Read compact active facts and open loops for *owner_id*."""
+    """Read hybrid semantic-relevant + recently updated active facts and open loops."""
     active_facts: list[dict[str, str]] = []
     active_threads: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     try:
         from memory.service import get_memory_service
 
         service = get_memory_service()
         records = [rec for rec in service.inspect(str(owner_id)) if rec.active]
+        by_id = {str(rec.record_id): rec for rec in records}
+
+        # 1. Prioritize semantically & lexically relevant active facts so older
+        # facts being corrected or updated are ALWAYS visible for supersession.
+        if query_text.strip() and records:
+            try:
+                from memory.personal_graph import PersonalMemoryGraph
+
+                graph = PersonalMemoryGraph()
+                hits = graph.hybrid_search_ids(str(owner_id), query_text, limit=14)
+                for rid, _score, _src in hits:
+                    rec = by_id.get(str(rid))
+                    if rec is None or str(rid) in seen_ids:
+                        continue
+                    seen_ids.add(str(rid))
+                    key_name = getattr(rec, "predicate", None) or getattr(
+                        rec, "key", ""
+                    )
+                    active_facts.append(
+                        {
+                            "record_id": str(rid),
+                            "key": str(key_name)[:60],
+                            "value": str(rec.value)[:140],
+                        }
+                    )
+            except Exception as exc:
+                logger.debug("Memory compiler semantic snapshot fallback: %s", exc)
+
+        # 2. Fill remaining budget with most-recently updated facts.
         records.sort(
             key=lambda r: getattr(
                 r, "updated_at", datetime.min.replace(tzinfo=timezone.utc)
             ),
             reverse=True,
         )
-        for rec in records[:max_facts]:
+        for rec in records:
+            if len(active_facts) >= max_facts:
+                break
+            rid = str(rec.record_id)
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
             key_name = getattr(rec, "predicate", None) or getattr(rec, "key", "")
             active_facts.append(
                 {
-                    "record_id": str(rec.record_id),
+                    "record_id": rid,
                     "key": str(key_name)[:60],
                     "value": str(rec.value)[:140],
                 }
@@ -177,10 +238,20 @@ def _build_compiler_prompt(
     user_text: str,
     active_facts: list[dict[str, str]],
     active_threads: list[dict[str, Any]],
+    *,
+    assistant_reply: str = "",
 ) -> str:
     facts_json = json.dumps(active_facts, ensure_ascii=False)[:2200]
     threads_json = json.dumps(active_threads, ensure_ascii=False)[:1600]
     sanitized_msg = str(user_text or "")[:800]
+    sanitized_reply = (
+        " ".join(str(assistant_reply or "").split())[:320]
+        if assistant_reply and not contains_secret(str(assistant_reply))
+        else ""
+    )
+    reply_block = (
+        f"Assistant reply context: {sanitized_reply}\n" if sanitized_reply else ""
+    )
     return (
         "You are Curie's structured personal memory compiler. Analyze the owner's "
         "message below and emit ONLY a single JSON object representing durable "
@@ -190,19 +261,23 @@ def _build_compiler_prompt(
         '  "upsert_facts": {"snake_case_key": "concise value or list of primitives"},\n'
         '  "supersede_record_ids": ["existing record_id explicitly replaced or quit"],\n'
         '  "upsert_entities": [{"name": "exact name incl. title like Dr. O\'Brien", "kind": "person|place|organization|project|pet|device|other", "summary": "brief context"}],\n'
+        '  "upsert_relations": [{"source": "entity A", "relation": "snake_case_verb e.g. works_on|lives_in|partner_of", "target": "entity B", "summary": "brief context"}],\n'
+        '  "procedural_rules": [{"trigger_context": "when this applies", "instruction": "concise behavioral rule for helping this owner", "category": "formatting|workflow|reasoning|tone|communication|proactive"}],\n'
         '  "add_open_loops": [{"thread_title": "short topic title", "loop_text": "pending action or follow-up"}],\n'
         '  "resolve_loops": [{"thread_id": "existing thread_id", "loop_text": "exact completed loop text"}]\n'
         "}\n"
         "Rules:\n"
-        "- Extract ONLY explicit, durable personal facts, life updates, people, or tasks stated by the owner — in ANY language (English, French, Spanish, German, Japanese, etc.). Always use English snake_case keys (e.g. location, preferred_drink, orthodontist).\n"
-        '- Multilingual example: if the owner writes "J\'ai déménagé à Lyon et je préfère le thé matcha", emit {"upsert_facts": {"location": "Lyon", "preferred_drink": "matcha tea"}, "supersede_record_ids": [], "upsert_entities": [{"name": "Lyon", "kind": "place", "summary": "Owner moved here"}], "add_open_loops": [], "resolve_loops": []}.\n'
+        "- Extract ONLY explicit, durable personal facts, life updates, people, relationships, recurring workflow preferences, or tasks stated by the owner — in ANY language (English, French, Spanish, German, Japanese, etc.). Always use English snake_case keys (e.g. location, preferred_drink, orthodontist).\n"
+        '- Multilingual example: if the owner writes "J\'ai déménagé à Lyon et je préfère le thé matcha", emit {"upsert_facts": {"location": "Lyon", "preferred_drink": "matcha tea"}, "supersede_record_ids": [], "upsert_entities": [{"name": "Lyon", "kind": "place", "summary": "Owner moved here"}], "upsert_relations": [], "procedural_rules": [], "add_open_loops": [], "resolve_loops": []}.\n'
         "- NEVER infer or hallucinate facts. If nothing durable is stated, return empty objects/arrays.\n"
         "- NEVER store passwords, API keys, tokens, card numbers, or one-time codes.\n"
         "- Only place IDs from Active Facts into supersede_record_ids when the user explicitly replaces, quits, or contradicts that fact.\n"
+        "- Only emit procedural_rules when the user explicitly specifies how they want Curie to format, reason, or run a workflow going forward.\n"
         "- When Active Threads contains an open loop that the owner says they finished/booked/completed/cancelled, ALWAYS emit its exact thread_id and loop_text in resolve_loops.\n"
         "- Preserve honorifics (Dr., Prof., Mr., Ms.) in entity names.\n"
         f"\nActive Facts: {facts_json}\n"
         f"Active Threads: {threads_json}\n"
+        f"{reply_block}"
         f"Owner message: {sanitized_msg}\n"
         "JSON only:\n"
     )
@@ -324,23 +399,93 @@ def _parse_delta_json(
             if tid and tid in valid_thread_ids and loop_text:
                 resolved.append(ResolvedLoop(thread_id=tid, loop_text=loop_text))
 
+    # 6. Relations (typed graph edges)
+    relations: list[CompiledRelation] = []
+    raw_rels = parsed.get("upsert_relations")
+    if not isinstance(raw_rels, list):
+        raw_rels = parsed.get("relations")
+    if isinstance(raw_rels, list):
+        for item in raw_rels[:6]:
+            if not isinstance(item, Mapping):
+                continue
+            src = str(item.get("source") or "").strip()[:100]
+            rel = re.sub(
+                r"[^a-z0-9_]",
+                "_",
+                str(item.get("relation") or "").strip().lower(),
+            )[:40].strip("_")
+            tgt = str(item.get("target") or "").strip()[:100]
+            summary = str(item.get("summary") or "").strip()[:200]
+            src_kind = str(item.get("source_kind") or "other").strip().casefold()
+            tgt_kind = str(item.get("target_kind") or "other").strip().casefold()
+            if src_kind not in _ALLOWED_ENTITY_KINDS:
+                src_kind = "other"
+            if tgt_kind not in _ALLOWED_ENTITY_KINDS:
+                tgt_kind = "other"
+            if (
+                not src
+                or not rel
+                or not tgt
+                or src.casefold() == tgt.casefold()
+                or contains_secret(f"{src} {rel} {tgt} {summary}")
+            ):
+                continue
+            relations.append(
+                CompiledRelation(
+                    source=src,
+                    relation=rel,
+                    target=tgt,
+                    source_kind=src_kind,
+                    target_kind=tgt_kind,
+                    summary=summary,
+                )
+            )
+
+    # 7. Procedural rules (learned working preferences/workflows)
+    rules: list[CompiledRule] = []
+    raw_rules = parsed.get("procedural_rules")
+    if isinstance(raw_rules, list):
+        for item in raw_rules[:4]:
+            if not isinstance(item, Mapping):
+                continue
+            trigger = str(item.get("trigger_context") or "").strip()[:140]
+            instruction = str(item.get("instruction") or "").strip()[:240]
+            category = str(item.get("category") or "workflow").strip().casefold()
+            if category not in _ALLOWED_RULE_CATEGORIES:
+                category = "workflow"
+            if (
+                not trigger
+                or not instruction
+                or contains_secret(f"{trigger} {instruction}")
+            ):
+                continue
+            rules.append(
+                CompiledRule(
+                    trigger_context=trigger,
+                    instruction=instruction,
+                    category=category,
+                )
+            )
+
     return MemoryDelta(
         upsert_facts=clean_facts,
         supersede_record_ids=tuple(superseded),
         upsert_entities=tuple(entities),
         add_open_loops=tuple(added_loops),
         resolve_loops=tuple(resolved),
+        upsert_relations=tuple(relations),
+        procedural_rules=tuple(rules),
     )
 
 
 def compile_memory_delta(
     owner_id: str,
     user_message: str,
-    assistant_reply: str = "",  # noqa: ARG001
+    assistant_reply: str = "",
     *,
     llm_ask: Callable[..., str] | None = None,
 ) -> MemoryDelta:
-    """Compile a typed ``MemoryDelta`` using the CPU-tier ``fast`` model."""
+    """Compile a typed ``MemoryDelta`` on the background cognitive plane."""
     if not owner_id or not user_message:
         return MemoryDelta(upsert_facts={})
 
@@ -357,27 +502,28 @@ def compile_memory_delta(
     if not should_compile_memory(user_text):
         return MemoryDelta(upsert_facts={})
 
-    active_facts, active_threads = _snapshot_owner_state(str(owner_id))
-    prompt_text = _build_compiler_prompt(user_text, active_facts, active_threads)
+    active_facts, active_threads = _snapshot_owner_state(
+        str(owner_id), query_text=user_text
+    )
+    prompt_text = _build_compiler_prompt(
+        user_text,
+        active_facts,
+        active_threads,
+        assistant_reply=assistant_reply,
+    )
 
     try:
         if llm_ask is not None:
             raw = llm_ask(prompt_text)
         else:
-            from llm import manager as llm_manager
-            from llm.chat_prompt import ChatPrompt
+            from llm.accelerators import ask_background_llm
 
-            prompt = ChatPrompt(
+            raw = ask_background_llm(
                 prompt_text,
-                [{"role": "user", "content": prompt_text}],
-                json_output=True,
-            )
-            raw = llm_manager.ask_llm(
-                prompt,
                 temperature=0.1,
-                max_tokens=360,
-                role="fast",
+                max_tokens=420,
                 owner_scope=str(owner_id),
+                json_output=True,
             )
     except Exception as exc:
         logger.debug("Memory compiler inference skipped: %s", exc)
@@ -406,6 +552,8 @@ def apply_memory_delta(
         "superseded": 0,
         "facts_upserted": 0,
         "entities_upserted": 0,
+        "relations_upserted": 0,
+        "rules_upserted": 0,
         "loops_added": 0,
         "loops_resolved": 0,
     }
@@ -415,7 +563,7 @@ def apply_memory_delta(
     owner = str(owner_id)
     now = datetime.now(timezone.utc)
 
-    # 1. Supersede contradicted/replaced records first
+    # 1. Bi-temporal supersession: close valid_until so historical timeline is preserved
     if delta.supersede_record_ids:
         try:
             from memory.service import ConfirmationState, get_memory_service
@@ -428,6 +576,7 @@ def apply_memory_delta(
                         dc_replace(
                             rec,
                             updated_at=now,
+                            valid_until=now,
                             confirmation_state=ConfirmationState.INVALIDATED,
                             tombstone=True,
                         )
@@ -463,8 +612,13 @@ def apply_memory_delta(
         except Exception as exc:
             logger.debug("Memory compiler fact upsert skipped: %s", exc)
 
-    # 3. Upsert entities and threads/open loops
-    if delta.upsert_entities or delta.add_open_loops or delta.resolve_loops:
+    # 3. Upsert entities, relations, and threads/open loops
+    if (
+        delta.upsert_entities
+        or delta.upsert_relations
+        or delta.add_open_loops
+        or delta.resolve_loops
+    ):
         try:
             from memory.personal_graph import PersonalMemoryGraph
 
@@ -474,6 +628,18 @@ def apply_memory_delta(
                     owner, name=ent.name, kind=ent.kind, summary=ent.summary
                 ):
                     counts["entities_upserted"] += 1
+            for rel in delta.upsert_relations:
+                upsert_rel = getattr(graph, "upsert_relation", None)
+                if callable(upsert_rel) and upsert_rel(
+                    owner,
+                    rel.source,
+                    rel.relation,
+                    rel.target,
+                    summary=rel.summary,
+                    source_kind=rel.source_kind,
+                    target_kind=rel.target_kind,
+                ):
+                    counts["relations_upserted"] += 1
             for loop in delta.add_open_loops:
                 if graph.upsert_thread(
                     owner,
@@ -486,6 +652,24 @@ def apply_memory_delta(
                     counts["loops_resolved"] += 1
         except Exception as exc:
             logger.debug("Memory compiler graph update skipped: %s", exc)
+
+    # 4. Upsert procedural working preferences / playbooks
+    if delta.procedural_rules:
+        try:
+            from memory.procedural_playbooks import upsert_playbook
+
+            for rule in delta.procedural_rules:
+                if upsert_playbook(
+                    owner,
+                    trigger_context=rule.trigger_context,
+                    instruction=rule.instruction,
+                    category=rule.category,
+                    source="memory_compiler",
+                    evidence=evidence[:240],
+                ):
+                    counts["rules_upserted"] += 1
+        except Exception as exc:
+            logger.debug("Memory compiler procedural rule skipped: %s", exc)
 
     return counts
 
@@ -508,6 +692,8 @@ def compile_and_apply_memory_delta(
             "superseded": 0,
             "facts_upserted": 0,
             "entities_upserted": 0,
+            "relations_upserted": 0,
+            "rules_upserted": 0,
             "loops_added": 0,
             "loops_resolved": 0,
         }
@@ -524,6 +710,8 @@ def compile_and_apply_memory_delta(
 __all__ = [
     "CompiledEntity",
     "CompiledLoop",
+    "CompiledRelation",
+    "CompiledRule",
     "MemoryDelta",
     "ResolvedLoop",
     "apply_memory_delta",

@@ -2696,6 +2696,22 @@ class ChatWorkflow:
                     "for external, destructive, financial, or security-sensitive actions."
                 )
 
+            if internal_id:
+                try:
+                    from agent.orchestration.prompt_assembler import (
+                        assemble_dynamic_cognitive_context,
+                    )
+
+                    cognitive_ctx = assemble_dynamic_cognitive_context(
+                        str(internal_id),
+                        user_text,
+                        adaptive_memories=adaptive_memories,
+                    )
+                    if cognitive_ctx.lines:
+                        lines.extend(cognitive_ctx.lines)
+                except Exception as exc:
+                    logger.debug("Dynamic cognitive prompt context skipped: %s", exc)
+
             if history:
                 lines.append("\n[CONVERSATION HISTORY]")
                 for role, msg in history:

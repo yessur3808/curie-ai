@@ -1610,6 +1610,13 @@ class ProactiveMessagingService:
                     internal_id,
                     {
                         "last_proactive_at": now,
+                        "proactive_last_bandit_context": {
+                            "sent_at": now.isoformat(),
+                            "hour": now.hour,
+                            "category": str(topic or "check_in")[:40],
+                            "channel": str(platform or "unknown")[:32],
+                            "credited": False,
+                        },
                         "proactive_count_date": today,
                         "proactive_count_today": previous_count + 1,
                         **delivery_updates(user_profile, topic, safe_reason, now),
@@ -1630,6 +1637,17 @@ class ProactiveMessagingService:
                         ),
                     },
                 )
+                try:
+                    from services.proactive_bandit import record_proactive_impression
+
+                    record_proactive_impression(
+                        str(internal_id),
+                        hour=now.hour,
+                        category=str(topic or "check_in"),
+                        channel=str(platform or "unknown"),
+                    )
+                except Exception:
+                    pass
                 # Store it in the same platform session used by normal chat so a
                 # reply such as "why did you say that?" has the right context.
                 get_session_manager().add_message(
@@ -1886,6 +1904,22 @@ class ProactiveMessagingService:
                 for candidate in candidates
                 if candidate.get("evidence") or candidate.get("kind") == "deadline"
             ]
+        try:
+            from services.proactive_bandit import proactive_affinity_score
+
+            now_hour = datetime.now(timezone.utc).hour
+            for cand in candidates:
+                mult = proactive_affinity_score(
+                    str(internal_id),
+                    hour=now_hour,
+                    category=str(cand.get("kind") or ""),
+                )
+                if mult != 1.0:
+                    cand["priority"] = round(
+                        min(1.0, float(cand.get("priority", 0.5)) * mult), 3
+                    )
+        except Exception:
+            pass
         ranked = rank_candidates(candidates, user_profile)
         if opportunity_only:
             ranked = [

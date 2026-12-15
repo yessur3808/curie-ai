@@ -19,7 +19,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 _STOP_WORDS = frozenset(
     "a about again all am an and any are as at be been before by can could did do "
@@ -178,6 +178,62 @@ def _native_kernel():
             _NATIVE_IMPORT_ERROR = type(error).__name__
         _NATIVE_IMPORT_ATTEMPTED = True
         return _NATIVE_MODULE
+
+
+def native_top_k_cosine_f32(
+    query: Sequence[float],
+    ids: Sequence[str],
+    flat_vectors: Sequence[float],
+    dim: int,
+    *,
+    top_k: int = 24,
+    min_score: float = 0.25,
+) -> list[tuple[str, float]] | None:
+    """Delegate dense f32 cosine top-K search to Rust when _curie_memory_kernel is active."""
+    if _kernel_mode() == "python" or not ids:
+        return None
+    native = _native_kernel()
+    fn = getattr(native, "top_k_cosine_f32", None) if native is not None else None
+    if not callable(fn):
+        return None
+    try:
+        hits = fn(
+            [float(v) for v in query],
+            [str(i) for i in ids],
+            [float(v) for v in flat_vectors],
+            int(dim),
+            int(top_k),
+            float(min_score),
+        )
+        return [(str(rid), float(score)) for rid, score in hits]
+    except Exception:
+        return None
+
+
+def native_salience_score(
+    base_importance: float,
+    age_days: float,
+    half_life_days: float,
+    access_count: int,
+) -> float | None:
+    """Delegate Ebbinghaus spaced-repetition salience scoring to Rust when active."""
+    if _kernel_mode() == "python":
+        return None
+    native = _native_kernel()
+    fn = getattr(native, "salience_score", None) if native is not None else None
+    if not callable(fn):
+        return None
+    try:
+        return float(
+            fn(
+                float(base_importance),
+                float(age_days),
+                float(half_life_days),
+                max(0, int(access_count)),
+            )
+        )
+    except Exception:
+        return None
 
 
 def memory_kernel_status() -> dict[str, Any]:

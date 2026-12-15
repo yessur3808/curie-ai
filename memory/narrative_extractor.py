@@ -409,6 +409,71 @@ def _extract_narrative_via_llm(
         return {}
 
 
+_RELATION_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
+    (
+        re.compile(
+            r"\b(?P<src>(?:(?:Dr|Prof|Mr|Ms|Mrs)\.\s+)?[A-Z][a-z']+(?:\s+[A-Z][a-z']+)?)\s+"
+            r"(?:works?\s+on|is\s+leading|leads?|is\s+building|runs?)\s+"
+            r"(?P<tgt>[A-Z][A-Za-z0-9'\- ]{2,45})(?=[.,;!?]|$)",
+        ),
+        "works_on",
+        "person",
+        "project",
+    ),
+    (
+        re.compile(
+            r"\b(?P<src>(?:(?:Dr|Prof|Mr|Ms|Mrs)\.\s+)?[A-Z][a-z']+(?:\s+[A-Z][a-z']+)?)\s+"
+            r"(?:lives?\s+in|moved\s+to|is\s+based\s+in)\s+"
+            r"(?P<tgt>[A-Z][A-Za-z'\- ]{2,40})(?=[.,;!?]|$)",
+        ),
+        "lives_in",
+        "person",
+        "place",
+    ),
+    (
+        re.compile(
+            r"\b(?P<src>(?:(?:Dr|Prof|Mr|Ms|Mrs)\.\s+)?[A-Z][a-z']+(?:\s+[A-Z][a-z']+)?)\s+"
+            r"is\s+my\s+(?P<role>wife|husband|partner|sister|brother|mother|mom|father|dad|"
+            r"friend|boss|manager|mentor|dentist|doctor|therapist|trainer|coworker|colleague)\b",
+            re.I,
+        ),
+        "role_of_owner",
+        "person",
+        "person",
+    ),
+)
+
+
+def _extract_relations_deterministic(text: str) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for pattern, rel, src_kind, tgt_kind in _RELATION_PATTERNS:
+        for m in pattern.finditer(text):
+            src = _clean_phrase(m.group("src"), 80)
+            if rel == "role_of_owner":
+                role = str(m.group("role")).strip().casefold()
+                tgt = "Owner"
+                rel_name = f"is_{role}_of"
+            else:
+                tgt = _clean_phrase(m.group("tgt"), 80)
+                rel_name = rel
+            key = (src.casefold(), rel_name, tgt.casefold())
+            if not src or not tgt or src.casefold() == tgt.casefold() or key in seen:
+                continue
+            seen.add(key)
+            found.append(
+                {
+                    "source": src,
+                    "relation": rel_name,
+                    "target": tgt,
+                    "source_kind": src_kind,
+                    "target_kind": tgt_kind,
+                    "summary": _clean_phrase(m.group(0), 180),
+                }
+            )
+    return found[:6]
+
+
 def extract_and_persist_narrative(
     internal_id: str,
     user_message: str,
@@ -473,6 +538,7 @@ def extract_and_persist_narrative(
 
     graph = PersonalMemoryGraph()
     entity_count = 0
+    relation_count = 0
     thread_count = 0
     resolved_count = 0
 
@@ -492,6 +558,19 @@ def extract_and_persist_narrative(
             entity_count += 1
             if record_id_hint:
                 graph.link_entity(owner, saved.entity_id, record_id_hint)
+
+    for rel in _extract_relations_deterministic(text):
+        saved_rel = graph.upsert_relation(
+            owner,
+            rel["source"],
+            rel["relation"],
+            rel["target"],
+            summary=rel.get("summary", ""),
+            source_kind=rel.get("source_kind", "other"),
+            target_kind=rel.get("target_kind", "other"),
+        )
+        if saved_rel is not None:
+            relation_count += 1
 
     for thr in threads[:5]:
         saved_thr = graph.upsert_thread(
@@ -538,6 +617,7 @@ def extract_and_persist_narrative(
 
     return {
         "entities": entity_count,
+        "relations": relation_count,
         "threads": thread_count,
         "resolved": resolved_count,
     }

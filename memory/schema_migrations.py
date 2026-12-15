@@ -217,6 +217,77 @@ MIGRATIONS = (
             "DROP TABLE IF EXISTS memory_embeddings",
         ),
     ),
+    Migration(
+        9,
+        "cognitive_learning_playbooks_relations_bandit",
+        (
+            "CREATE TABLE IF NOT EXISTS procedural_playbooks ("
+            "owner_id TEXT NOT NULL, playbook_id TEXT NOT NULL, "
+            "category TEXT NOT NULL DEFAULT 'workflow', "
+            "trigger_context TEXT NOT NULL, instruction TEXT NOT NULL, "
+            "fingerprint TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'active', "
+            "source TEXT NOT NULL DEFAULT 'explicit_instruction', "
+            "evidence_count INTEGER NOT NULL DEFAULT 1, "
+            "confidence REAL NOT NULL DEFAULT 0.85, "
+            "use_count INTEGER NOT NULL DEFAULT 0, "
+            "positive_count INTEGER NOT NULL DEFAULT 0, "
+            "negative_count INTEGER NOT NULL DEFAULT 0, "
+            "embedding_blob BLOB, embedding_dim INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_used_at TEXT, "
+            "PRIMARY KEY(owner_id, playbook_id), "
+            "UNIQUE(owner_id, fingerprint))",
+            "CREATE INDEX IF NOT EXISTS idx_procedural_playbooks_owner_status "
+            "ON procedural_playbooks(owner_id, status, updated_at)",
+            "CREATE TABLE IF NOT EXISTS tool_trajectories ("
+            "owner_id TEXT NOT NULL, trajectory_id TEXT NOT NULL, "
+            "query_preview TEXT NOT NULL, tools_json TEXT NOT NULL, "
+            "outcome TEXT NOT NULL, latency_ms REAL NOT NULL DEFAULT 0.0, "
+            "embedding_blob BLOB, embedding_dim INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, trajectory_id))",
+            "CREATE INDEX IF NOT EXISTS idx_tool_trajectories_owner_created "
+            "ON tool_trajectories(owner_id, created_at)",
+            "CREATE TABLE IF NOT EXISTS memory_entity_relations ("
+            "owner_id TEXT NOT NULL, source_entity_id TEXT NOT NULL, "
+            "relation TEXT NOT NULL, target_entity_id TEXT NOT NULL, "
+            "summary TEXT NOT NULL DEFAULT '', "
+            "confidence REAL NOT NULL DEFAULT 0.85, "
+            "valid_from TEXT NOT NULL, valid_until TEXT, "
+            "updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, source_entity_id, relation, target_entity_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_entity_relations_owner_src "
+            "ON memory_entity_relations(owner_id, source_entity_id)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_entity_relations_owner_tgt "
+            "ON memory_entity_relations(owner_id, target_entity_id)",
+            "CREATE TABLE IF NOT EXISTS memory_salience ("
+            "owner_id TEXT NOT NULL, record_id TEXT NOT NULL, "
+            "access_count INTEGER NOT NULL DEFAULT 0, "
+            "last_accessed_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, record_id))",
+            "CREATE INDEX IF NOT EXISTS idx_memory_salience_owner "
+            "ON memory_salience(owner_id, last_accessed_at)",
+            "CREATE TABLE IF NOT EXISTS proactive_bandit_stats ("
+            "owner_id TEXT NOT NULL, bucket_key TEXT NOT NULL, "
+            "alpha REAL NOT NULL DEFAULT 1.0, beta REAL NOT NULL DEFAULT 1.0, "
+            "impressions INTEGER NOT NULL DEFAULT 0, "
+            "engagements INTEGER NOT NULL DEFAULT 0, "
+            "updated_at TEXT NOT NULL, "
+            "PRIMARY KEY(owner_id, bucket_key))",
+        ),
+        (
+            "DROP TABLE IF EXISTS proactive_bandit_stats",
+            "DROP INDEX IF EXISTS idx_memory_salience_owner",
+            "DROP TABLE IF EXISTS memory_salience",
+            "DROP INDEX IF EXISTS idx_memory_entity_relations_owner_tgt",
+            "DROP INDEX IF EXISTS idx_memory_entity_relations_owner_src",
+            "DROP TABLE IF EXISTS memory_entity_relations",
+            "DROP INDEX IF EXISTS idx_tool_trajectories_owner_created",
+            "DROP TABLE IF EXISTS tool_trajectories",
+            "DROP INDEX IF EXISTS idx_procedural_playbooks_owner_status",
+            "DROP TABLE IF EXISTS procedural_playbooks",
+        ),
+    ),
 )
 
 
