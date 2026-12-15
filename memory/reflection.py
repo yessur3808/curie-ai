@@ -110,9 +110,10 @@ def _llm_reflection_summary(
     ]
     entity_lines = [f"- {e.name} ({e.kind}): {e.summary[:100]}" for e in entities[:6]]
     prompt = (
-        "Write a concise 2-3 sentence private memory reflection summarizing what matters "
+        "Write a concise 1-2 sentence private memory reflection summarizing what matters "
         "most in this user's recent life/work threads and open loops. Be grounded strictly "
-        "in the supplied items, plain prose, no bullets or advice.\n\n"
+        "in the supplied items, plain prose, no bullets or advice, and do not mention "
+        "missing or empty categories.\n\n"
         f"Threads:\n{chr(10).join(thread_lines) or '- none'}\n"
         f"Entities:\n{chr(10).join(entity_lines) or '- none'}\n"
         f"Recent episodes:\n{chr(10).join(episode_lines) or '- none'}\n"
@@ -150,6 +151,11 @@ def run_owner_reflection(
 
     plan = service.consolidate(owner, dry_run=False)
     indexed_fts = graph.backfill_owner_fts(owner)
+    indexed_embeddings = 0
+    try:
+        indexed_embeddings = graph.backfill_owner_embeddings(owner, max_records=40)
+    except Exception as exc:
+        logger.debug("Reflection embedding backfill skipped: %s", exc)
 
     records = [r for r in service.inspect(owner) if r.active]
     episodes = [
@@ -187,6 +193,7 @@ def run_owner_reflection(
         "owner_id": owner,
         "consolidation_actions": len(plan.actions),
         "fts_indexed": indexed_fts,
+        "embeddings_indexed": indexed_embeddings,
         "reflection_id": reflection.reflection_id if reflection else None,
         "source_count": source_count,
     }

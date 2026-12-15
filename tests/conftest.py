@@ -77,6 +77,7 @@ def isolated_runtime(monkeypatch, tmp_path):
         "CURIE_EMBEDDING_PORT",
         "CURIE_DISCORD_STREAMING",
         "CURIE_SLACK_STREAMING",
+        "CURIE_PROACTIVE_NATURALIZE_LLM",
     ):
         monkeypatch.delenv(_host_tuning_var, raising=False)
     # The production circuit breaker defaults to ~/.curie so it survives

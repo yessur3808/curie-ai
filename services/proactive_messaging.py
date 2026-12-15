@@ -173,6 +173,9 @@ class ProactiveMessagingService:
         self._generation_topics: dict[str, str] = {}
         self._generation_finding_ids: dict[str, str] = {}
         self._generation_autonomy_report_ids: dict[str, str] = {}
+        self._generation_open_loops: dict[str, tuple[str, str]] = {}
+        self._reflection_threads: dict[str, threading.Thread] = {}
+        self._reflection_threads_lock = threading.Lock()
         self._research_threads: dict[str, threading.Thread] = {}
         self._research_threads_lock = threading.Lock()
         self._open_source_threads: dict[str, threading.Thread] = {}
@@ -321,6 +324,8 @@ class ProactiveMessagingService:
                 self._get_open_source_contribution_users()
             )
             self._run_bounded_autonomy(self._get_bounded_autonomy_users())
+            if self.running and users:
+                self._run_memory_reflections(users)
 
             from agent.task_engine import (
                 claim_scheduled,
@@ -651,6 +656,46 @@ class ProactiveMessagingService:
         except Exception as exc:
             logger.error("Error querying eligible users: %s", exc, exc_info=True)
             return []
+
+    def _run_memory_reflections(self, users: list[dict]) -> None:
+        """Schedule daily episodic reflection + embedding backfill per active owner."""
+        seen: set[str] = set()
+        for user_info in users:
+            owner_id = str(user_info.get("internal_id") or "").strip()
+            if not owner_id or owner_id in seen:
+                continue
+            seen.add(owner_id)
+            with self._reflection_threads_lock:
+                active = self._reflection_threads.get(owner_id)
+                if active is not None and active.is_alive():
+                    continue
+                thread = threading.Thread(
+                    target=self._run_memory_reflection_owner,
+                    args=(owner_id,),
+                    daemon=True,
+                    name=f"curie-reflection-{owner_id[:8]}",
+                )
+                self._reflection_threads[owner_id] = thread
+                thread.start()
+
+    def _run_memory_reflection_owner(self, owner_id: str) -> None:
+        try:
+            from memory.reflection import run_owner_reflection
+
+            result = run_owner_reflection(owner_id, period="daily")
+            if result.get("ran"):
+                logger.info(
+                    "Daily reflection completed for %s (fts=%s, emb=%s, sources=%s)",
+                    owner_id,
+                    result.get("fts_indexed", 0),
+                    result.get("embeddings_indexed", 0),
+                    result.get("source_count", 0),
+                )
+        except Exception as exc:
+            logger.debug("Daily memory reflection skipped for %s: %s", owner_id, exc)
+        finally:
+            with self._reflection_threads_lock:
+                self._reflection_threads.pop(owner_id, None)
 
     def _get_autonomous_learning_users(self) -> list[dict]:
         """Return one identity row per owner opted into autonomous research."""
@@ -1390,6 +1435,7 @@ class ProactiveMessagingService:
             self._generation_topics.pop(str(internal_id), None)
             self._generation_finding_ids.pop(str(internal_id), None)
             self._generation_autonomy_report_ids.pop(str(internal_id), None)
+            self._generation_open_loops.pop(str(internal_id), None)
             logger.debug(
                 "No eligible proactive message was available for user %s", internal_id
             )
@@ -1399,6 +1445,7 @@ class ProactiveMessagingService:
         autonomy_report_id = self._generation_autonomy_report_ids.pop(
             str(internal_id), None
         )
+        sent_open_loop = self._generation_open_loops.pop(str(internal_id), None)
         allowed, _reason = delivery_allowed(user_profile, topic, now)
         if not allowed:
             self._generation_reasons.pop(str(internal_id), None)
@@ -1477,6 +1524,18 @@ class ProactiveMessagingService:
                     self._autonomous_learning.mark_shared(
                         str(internal_id), finding_id, now
                     )
+                if sent_open_loop is not None:
+                    try:
+                        from services.proactive_loops import mark_open_loop_checked_in
+
+                        mark_open_loop_checked_in(
+                            str(internal_id),
+                            sent_open_loop[0],
+                            sent_open_loop[1],
+                            now=now,
+                        )
+                    except Exception as exc:
+                        logger.debug("Open-loop check-in mark skipped: %s", exc)
                 logger.info(
                     f"✅ Sent proactive message to user {internal_id} on {platform}"
                 )
@@ -1550,6 +1609,7 @@ class ProactiveMessagingService:
                 build_cross_signal_candidates,
                 build_open_loop_candidates,
                 engagement_weight_for_hour,
+                has_outdoor_or_travel_event,
             )
 
             hour_weight = engagement_weight_for_hour(user_profile, local_hour)
@@ -1561,6 +1621,30 @@ class ProactiveMessagingService:
                 )
                 candidates.append(loop_candidate)
             weather_note = str(user_profile.get("last_weather_alert") or "").strip()
+            if (
+                not weather_note
+                and calendar_rows
+                and has_outdoor_or_travel_event(calendar_rows)
+            ):
+                owner_loc = str(user_profile.get("location") or "").strip()
+                if owner_loc:
+                    try:
+                        from utils.weather import get_weather
+
+                        wx = await asyncio.wait_for(
+                            get_weather(owner_loc, day_offset=0), timeout=4.0
+                        )
+                        if isinstance(wx, dict):
+                            wx_parts = [
+                                str(wx.get("condition") or wx.get("description") or ""),
+                                str(wx.get("warning") or wx.get("alert") or ""),
+                                str(wx.get("summary") or ""),
+                            ]
+                            weather_note = " ".join(
+                                p.strip() for p in wx_parts if p.strip()
+                            )
+                    except Exception as exc:
+                        logger.debug("Proactive live weather refresh skipped: %s", exc)
             portfolio_note = str(user_profile.get("last_portfolio_alert") or "").strip()
             for signal_candidate in build_cross_signal_candidates(
                 str(internal_id),
@@ -1712,12 +1796,37 @@ class ProactiveMessagingService:
             )
         else:
             self._generation_finding_ids.pop(str(internal_id), None)
+        if (
+            selected.get("kind") == "open_loop"
+            and selected.get("thread_id")
+            and selected.get("open_loop")
+        ):
+            self._generation_open_loops[str(internal_id)] = (
+                str(selected["thread_id"]),
+                str(selected["open_loop"]),
+            )
+        else:
+            self._generation_open_loops.pop(str(internal_id), None)
+        selected_message = str(selected["message"])
+        if selected.get("kind") in {
+            "open_loop",
+            "cross_signal_weather",
+            "cross_signal_portfolio",
+        }:
+            try:
+                from services.proactive_loops import naturalize_proactive_candidate
+
+                selected_message = await asyncio.to_thread(
+                    naturalize_proactive_candidate, selected, user_profile
+                )
+            except Exception as exc:
+                logger.debug("Proactive candidate naturalization skipped: %s", exc)
         logger.info(
             "Selected proactive candidate for %s: %s",
             internal_id,
             selected["ranking_reason"],
         )
-        return str(selected["message"])
+        return selected_message
 
     async def _generate_conversational_candidate(
         self, internal_id: str, profile: dict, history: list[tuple[str, str]]

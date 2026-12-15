@@ -16,7 +16,10 @@ _DURATIONS = {"1h": 1, "8h": 8, "1d": 24, "1w": 168}
 _KIND_WEIGHT = {
     "deadline": 1.0,
     "reminder": 0.95,
+    "cross_signal_weather": 0.92,
     "travel_disruption": 0.9,
+    "open_loop": 0.86,
+    "cross_signal_portfolio": 0.84,
     "commitment": 0.82,
     "device_health": 0.75,
     "tracked_goal": 0.7,
@@ -31,7 +34,10 @@ _PROACTIVE_CATEGORIES = ("help", "assist", "ease", "fun", "companion")
 _DEFAULT_CATEGORY_BY_KIND = {
     "deadline": "help",
     "reminder": "help",
+    "cross_signal_weather": "help",
     "travel_disruption": "help",
+    "open_loop": "assist",
+    "cross_signal_portfolio": "assist",
     "commitment": "help",
     "device_health": "help",
     "tracked_goal": "help",
@@ -170,9 +176,15 @@ def rank_candidates(candidates: list[dict], profile: dict) -> list[dict]:
             + 0.12 * priority
             + 0.08 * _KIND_WEIGHT.get(kind, 0.4)
         )
+        extra_meta = {
+            key: raw_candidate[key]
+            for key in ("thread_id", "open_loop", "finding_id")
+            if raw_candidate.get(key)
+        }
         ranked.append(
             {
                 **candidate.as_dict(),
+                **extra_meta,
                 "score": round(score, 4),
                 "ranking_reason": f"kind={kind}; urgency={urgency:.2f}; usefulness={usefulness:.2f}; confidence={confidence:.2f}; priority={priority:.2f}",
             }

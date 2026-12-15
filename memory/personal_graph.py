@@ -212,6 +212,74 @@ class PersonalMemoryGraph:
                     indexed += 1
         return indexed
 
+    def backfill_owner_embeddings(self, owner_id: str, *, max_records: int = 40) -> int:
+        """Compute dense embeddings for active SQLite memory records missing a fresh vector."""
+        from memory.embeddings import (
+            active_embedding_model,
+            embed_text,
+            embeddings_enabled,
+            text_digest,
+        )
+
+        if not embeddings_enabled():
+            return 0
+        owner = str(owner_id).strip()
+        if not owner:
+            return 0
+        model_name = active_embedding_model()
+        store = self._local_store()
+        pending: list[tuple[str, str, str]] = []
+        with store._LOCK, store._managed_read_connection() as conn:
+            existing_rows = conn.execute(
+                "SELECT record_id, model, text_hash FROM memory_embeddings WHERE owner_id=?",
+                (owner,),
+            ).fetchall()
+            existing_map = {
+                str(r["record_id"]): (str(r["model"]), str(r["text_hash"]))
+                for r in existing_rows
+            }
+            rows = conn.execute(
+                "SELECT record_id, subject, predicate, document_json, tombstone "
+                "FROM memory_records WHERE owner_id=? ORDER BY updated_at DESC",
+                (owner,),
+            ).fetchall()
+            for row in rows:
+                if len(pending) >= max(1, int(max_records)):
+                    break
+                doc = json.loads(row["document_json"])
+                state = str(doc.get("confirmation_state") or "confirmed")
+                active = not bool(row["tombstone"]) and state not in {
+                    "conflicted",
+                    "invalidated",
+                }
+                if not active:
+                    continue
+                rid = str(row["record_id"])
+                text = " ".join(
+                    part
+                    for part in (
+                        str(row["subject"] or ""),
+                        str(row["predicate"] or ""),
+                        _record_body(doc.get("value"), str(doc.get("evidence") or "")),
+                    )
+                    if part
+                ).strip()
+                if not text:
+                    continue
+                digest = text_digest(text)
+                if existing_map.get(rid) == (model_name, digest):
+                    continue
+                pending.append((rid, text, digest))
+        indexed = 0
+        for rid, text, digest in pending:
+            vec = embed_text(text)
+            if vec is not None:
+                self.upsert_embedding(
+                    owner, rid, vec, model=model_name, text_hash=digest
+                )
+                indexed += 1
+        return indexed
+
     def search_fts_ids(
         self, owner_id: str, query: str, *, limit: int = 32
     ) -> list[tuple[str, float]]:

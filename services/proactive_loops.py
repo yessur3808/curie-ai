@@ -12,9 +12,11 @@ context-grounded moments:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
+import os
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,71 @@ def _avoids_topic(text: str, user_profile: Mapping[str, Any]) -> bool:
     return any(str(t).strip().casefold() in low for t in avoid if str(t).strip())
 
 
+def open_loop_signature(thread_id: str, loop_text: str) -> str:
+    """Return a stable dedupe signature for an (owner thread, open loop) pair."""
+    norm = " ".join(str(loop_text or "").casefold().split())
+    raw = f"{str(thread_id).strip()}:{norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def is_open_loop_on_cooldown(
+    user_profile: Mapping[str, Any],
+    thread_id: str,
+    loop_text: str,
+    *,
+    now: datetime | None = None,
+    cooldown_hours: float = 72.0,
+) -> bool:
+    """Return True if Curie already checked in on this open loop recently."""
+    checked = user_profile.get("proactive_checked_loops")
+    if not isinstance(checked, Mapping):
+        return False
+    sig = open_loop_signature(thread_id, loop_text)
+    last = _parse_iso(checked.get(sig))
+    if last is None:
+        return False
+    current = now or datetime.now(timezone.utc)
+    return (current - last) < timedelta(hours=max(1.0, float(cooldown_hours)))
+
+
+def mark_open_loop_checked_in(
+    owner_id: str,
+    thread_id: str,
+    loop_text: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, str]:
+    """Persist a check-in timestamp so Curie won't nag twice about the same loop."""
+    from memory import UserManager
+
+    current = now or datetime.now(timezone.utc)
+    profile = UserManager.get_user_profile(str(owner_id)) or {}
+    checked = dict(profile.get("proactive_checked_loops") or {})
+    sig = open_loop_signature(thread_id, loop_text)
+    checked[sig] = current.isoformat()
+    # Keep only the 40 most recent loop check-ins to bound profile size.
+    if len(checked) > 40:
+        ordered = sorted(checked.items(), key=lambda kv: str(kv[1]))[-40:]
+        checked = dict(ordered)
+    try:
+        UserManager.update_user_profile(
+            str(owner_id), {"proactive_checked_loops": checked}
+        )
+    except Exception as exc:
+        logger.debug("Could not persist checked open loop: %s", exc)
+    return checked
+
+
+def has_outdoor_or_travel_event(calendar_events: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True if any upcoming calendar event involves outdoor/travel plans."""
+    return any(
+        _OUTDOOR_OR_TRAVEL_RE.search(
+            f"{ev.get('title', '')} {ev.get('summary', '')} {ev.get('location', '')}"
+        )
+        for ev in calendar_events
+    )
+
+
 def build_open_loop_candidates(
     owner_id: str,
     user_profile: Mapping[str, Any] | None = None,
@@ -59,13 +126,14 @@ def build_open_loop_candidates(
     min_age_hours: float = 12.0,
     max_age_days: float = 14.0,
 ) -> list[dict[str, Any]]:
-    """Build thoughtful follow-up candidates from aged active open loops."""
+    """Build thoughtful, policy-compliant follow-up candidates from aged active open loops."""
     from memory.personal_graph import PersonalMemoryGraph
 
     profile = dict(user_profile or {})
     current = now or datetime.now(timezone.utc)
     min_delta = timedelta(hours=max(0.0, float(min_age_hours)))
     max_delta = timedelta(days=max(1.0, float(max_age_days)))
+    cooldown_hours = float(profile.get("proactive_topic_cooldown_hours", 72))
 
     candidates: list[dict[str, Any]] = []
     threads = PersonalMemoryGraph().list_threads(
@@ -80,7 +148,22 @@ def build_open_loop_candidates(
         age = current - last_active
         if age < min_delta or age > max_delta:
             continue
-        loop = thread.open_loops[0]
+        loop = next(
+            (
+                item
+                for item in thread.open_loops
+                if not is_open_loop_on_cooldown(
+                    profile,
+                    thread.thread_id,
+                    item,
+                    now=current,
+                    cooldown_hours=cooldown_hours,
+                )
+            ),
+            None,
+        )
+        if not loop:
+            continue
         combined = f"{thread.title} {loop}"
         if _avoids_topic(combined, profile):
             continue
@@ -89,9 +172,17 @@ def build_open_loop_candidates(
             if thread.title.casefold() not in loop.casefold()
             else f"Quick check-in: how did things go with {loop}?"
         )
+        topic = f"open loop: {thread.title[:56]}"
+        reason = (
+            f"You have an active open loop in '{thread.title}' ('{loop[:80]}') "
+            f"that hasn't been updated for {int(age.total_seconds() // 3600)}h."
+        )
         candidates.append(
             {
                 "kind": "open_loop",
+                "category": "assist",
+                "topic": topic,
+                "reason": reason,
                 "thread_id": thread.thread_id,
                 "title": thread.title,
                 "open_loop": loop,
@@ -102,6 +193,14 @@ def build_open_loop_candidates(
                 "priority": 0.86,
                 "grounded": True,
                 "source": "personal_memory_threads",
+                "evidence": [
+                    {
+                        "source": "personal_memory_threads",
+                        "reference": f"{thread.title}: {loop}"[:160],
+                        "confidence": 0.92,
+                        "observed_at": str(thread.last_active_at),
+                    }
+                ],
             }
         )
     return candidates[:3]
@@ -114,11 +213,13 @@ def build_cross_signal_candidates(
     weather_summary: str | None = None,
     calendar_events: Sequence[Mapping[str, Any]] = (),
     portfolio_note: str | None = None,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Correlate weather, calendar, portfolio, and active threads for timely nudges."""
     from memory.personal_graph import PersonalMemoryGraph
 
     profile = dict(user_profile or {})
+    observed = (now or datetime.now(timezone.utc)).isoformat()
     candidates: list[dict[str, Any]] = []
 
     if weather_summary and _SEVERE_WEATHER_RE.search(weather_summary):
@@ -146,6 +247,13 @@ def build_cross_signal_candidates(
                 candidates.append(
                     {
                         "kind": "cross_signal_weather",
+                        "category": "help",
+                        "topic": f"weather alert: {title[:56]}",
+                        "reason": (
+                            f"Severe weather ('{weather_summary.strip()[:80]}') overlaps "
+                            f"with your upcoming calendar event '{title[:60]}'."
+                        ),
+                        "title": title,
                         "message": msg,
                         "confidence": 0.95,
                         "urgency": 0.92,
@@ -153,6 +261,20 @@ def build_cross_signal_candidates(
                         "priority": 0.94,
                         "grounded": True,
                         "source": "weather+calendar",
+                        "evidence": [
+                            {
+                                "source": "weather",
+                                "reference": weather_summary.strip()[:160],
+                                "confidence": 0.95,
+                                "observed_at": observed,
+                            },
+                            {
+                                "source": "calendar",
+                                "reference": title[:160],
+                                "confidence": 0.95,
+                                "observed_at": observed,
+                            },
+                        ],
                     }
                 )
 
@@ -179,7 +301,14 @@ def build_cross_signal_candidates(
                 candidates.append(
                     {
                         "kind": "cross_signal_portfolio",
+                        "category": "assist",
+                        "topic": f"portfolio alert: {inv_thread.title[:56]}",
+                        "reason": (
+                            f"Portfolio update relates directly to your active thread "
+                            f"'{inv_thread.title[:60]}'."
+                        ),
                         "thread_id": inv_thread.thread_id,
+                        "title": inv_thread.title,
                         "message": msg,
                         "confidence": 0.9,
                         "urgency": 0.78,
@@ -187,10 +316,125 @@ def build_cross_signal_candidates(
                         "priority": 0.85,
                         "grounded": True,
                         "source": "portfolio+thread",
+                        "evidence": [
+                            {
+                                "source": "portfolio",
+                                "reference": portfolio_note.strip()[:160],
+                                "confidence": 0.9,
+                                "observed_at": observed,
+                            },
+                            {
+                                "source": "personal_memory_threads",
+                                "reference": inv_thread.title[:160],
+                                "confidence": 0.9,
+                                "observed_at": str(inv_thread.last_active_at),
+                            },
+                        ],
                     }
                 )
 
     return candidates
+
+
+def naturalize_proactive_candidate(
+    candidate: Mapping[str, Any],
+    user_profile: Mapping[str, Any] | None = None,
+    *,
+    llm_ask: Callable[..., str] | None = None,
+) -> str:
+    """Rewrite an open-loop or cross-signal template into warm, natural Dot-style prose.
+
+    Runs on the CPU ``fast`` tier (zero GPU contention) only when explicitly
+    enabled via ``CURIE_PROACTIVE_NATURALIZE_LLM=true`` or when *llm_ask* is
+    injected in tests. Always falls back safely to the deterministic message.
+    """
+    fallback = str(candidate.get("message") or "").strip()
+    kind = str(candidate.get("kind") or "").strip()
+    if not fallback or kind not in {
+        "open_loop",
+        "cross_signal_weather",
+        "cross_signal_portfolio",
+    }:
+        return fallback
+
+    if llm_ask is None:
+        if os.getenv("CURIE_PROACTIVE_NATURALIZE_LLM", "false").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return fallback
+        try:
+            from llm import manager as llm_manager
+            from llm.chat_prompt import ChatPrompt
+
+            def _ask_fast(prompt_text: str) -> str:
+                prompt = ChatPrompt(
+                    prompt_text, [{"role": "user", "content": prompt_text}]
+                )
+                return llm_manager.ask_llm(
+                    prompt,
+                    temperature=0.45,
+                    max_tokens=110,
+                    role="fast",
+                )
+
+            llm_ask = _ask_fast
+        except Exception:
+            return fallback
+
+    owner_name = str(
+        (user_profile or {}).get("preferred_name")
+        or (user_profile or {}).get("name")
+        or ""
+    ).strip()
+    name_hint = f"Friend's name: {owner_name}\n" if owner_name else ""
+    item_detail = str(candidate.get("open_loop") or fallback).strip()
+    topic_label = str(candidate.get("title") or "").strip()
+    detail_line = (
+        f"Topic: {topic_label} — {item_detail}"
+        if topic_label
+        else f"Note: {item_detail}"
+    )
+    prompt_text = (
+        "Write a single casual, warm check-in message from Curie (a relaxed, perceptive friend).\n"
+        "Rules:\n"
+        "- 1 short natural sentence in plain prose (no bullets, no labels, no colons like 'Quick check-in:').\n"
+        "- NEVER use system jargon like 'open loop', 'thread', 'updated in X hours', or 'As an AI'.\n"
+        "- Stick strictly to the supplied fact; never invent sensory claims ('I saw', 'I noticed', 'I felt').\n"
+        '- Good example: "Hey Alex, how did your Wednesday appointment with Dr. O\'Brien go?"\n'
+        f"{name_hint}"
+        f"{detail_line}\n"
+        f"Base draft: {fallback}\n"
+        "Message only:\n"
+    )
+    try:
+        raw = llm_ask(prompt_text)
+        if not isinstance(raw, str):
+            return fallback
+        cleaned = " ".join(raw.strip().strip('"').strip("'").split())
+        if (
+            not cleaned
+            or len(cleaned) < 12
+            or len(cleaned) > 360
+            or cleaned.startswith("[Error")
+        ):
+            return fallback
+        if re.search(
+            r"\b(?:open loop|memory thread|hasn't been updated|active thread)\b",
+            cleaned,
+            re.I,
+        ):
+            return fallback
+        from services.proactive_policy import _UNSUPPORTED_PERSONAL_CLAIM
+
+        if _UNSUPPORTED_PERSONAL_CLAIM.search(cleaned):
+            return fallback
+        return cleaned
+    except Exception as exc:
+        logger.debug("Proactive naturalization skipped: %s", exc)
+        return fallback
 
 
 def record_engagement_hour(owner_id: str, local_hour: int) -> dict[str, int]:
@@ -277,5 +521,10 @@ __all__ = [
     "build_cross_signal_candidates",
     "build_open_loop_candidates",
     "engagement_weight_for_hour",
+    "has_outdoor_or_travel_event",
+    "is_open_loop_on_cooldown",
+    "mark_open_loop_checked_in",
+    "naturalize_proactive_candidate",
+    "open_loop_signature",
     "record_engagement_hour",
 ]
