@@ -603,6 +603,15 @@ async def _search_searxng_urls(query: str) -> list[str]:
     base_url = os.getenv("CURIE_SEARXNG_URL", "").strip()
     if not base_url:
         return []
+    parsed_base = urlparse(base_url)
+    if (
+        parsed_base.scheme not in {"http", "https"}
+        or not parsed_base.hostname
+        or parsed_base.username is not None
+        or parsed_base.password is not None
+    ):
+        logger.warning("Ignoring invalid CURIE_SEARXNG_URL configuration")
+        return []
     from utils.circuit_breaker import get_circuit_breaker
 
     breaker = get_circuit_breaker(

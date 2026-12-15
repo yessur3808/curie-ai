@@ -1,6 +1,8 @@
 import asyncio
+import html
 import os
 import datetime
+import tempfile
 import uuid
 import json
 import logging
@@ -482,6 +484,33 @@ async def schwab_oauth_start(
         ) from None
 
 
+_OAUTH_HTML_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+
+
+def _safe_upload_suffix(filename: str | None) -> str:
+    """Return a strictly alphanumeric file extension (max 12 chars) or '.bin'."""
+    raw = str(filename or "attachment")
+    if "\x00" in raw:
+        return ".bin"
+    base = os.path.basename(raw)
+    ext = os.path.splitext(base)[1].lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,12}", ext) else ".bin"
+
+
+def _create_private_temp_file(prefix: str, suffix: str) -> str:
+    """Create an owner-only (0600) temporary file safely via tempfile."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    try:
+        os.chmod(path, 0o600)
+    finally:
+        os.close(fd)
+    return path
+
+
 @app.get("/oauth/schwab/callback")
 async def schwab_oauth_callback(state: str, code: str):
     from connectors.schwab import exchange_authorization_code
@@ -491,10 +520,13 @@ async def schwab_oauth_callback(state: str, code: str):
     except Exception:
         # Do not log callback codes, tokens, response bodies or exception URLs.
         return HTMLResponse(
-            "Schwab connection failed. Restart setup in Curie.", status_code=400
+            "Schwab connection failed. Restart setup in Curie.",
+            status_code=400,
+            headers=_OAUTH_HTML_HEADERS,
         )
     return HTMLResponse(
-        "Schwab connected for portfolio reading. You can close this window."
+        "Schwab connected for portfolio reading. You can close this window.",
+        headers=_OAUTH_HTML_HEADERS,
     )
 
 
@@ -509,8 +541,13 @@ async def google_oauth_callback(state: str, code: str):
         return HTMLResponse(
             "Google connection failed. Return to Curie and retry setup.",
             status_code=400,
+            headers=_OAUTH_HTML_HEADERS,
         )
-    return HTMLResponse(f"Google {product} connected. You can close this window.")
+    safe_product = html.escape(str(product), quote=True)
+    return HTMLResponse(
+        f"Google {safe_product} connected. You can close this window.",
+        headers=_OAUTH_HTML_HEADERS,
+    )
 
 
 @app.get("/oauth/x/start")
@@ -534,9 +571,14 @@ async def x_oauth_callback(state: str, code: str):
     except Exception:
         logger.exception("X OAuth callback failed")
         return HTMLResponse(
-            "X connection failed. Return to Curie and retry setup.", status_code=400
+            "X connection failed. Return to Curie and retry setup.",
+            status_code=400,
+            headers=_OAUTH_HTML_HEADERS,
         )
-    return HTMLResponse("X connected. You can close this window.")
+    return HTMLResponse(
+        "X connected. You can close this window.",
+        headers=_OAUTH_HTML_HEADERS,
+    )
 
 
 @app.get("/oauth/status")
@@ -810,9 +852,8 @@ async def transcribe_audio_api(
     try:
         from utils.voice import transcribe_audio
 
-        # Save uploaded file temporarily with sanitized name
-        safe_filename = f"upload_{uuid.uuid4()}{file_ext}"
-        temp_path = os.path.join("/tmp", safe_filename)
+        # Save uploaded file temporarily with owner-only permissions
+        temp_path = _create_private_temp_file("curie_upload_", file_ext)
 
         # Read file in chunks and enforce size limit
         total_size = 0
@@ -858,8 +899,8 @@ async def analyze_attachment_api(
     """Analyze an image, readable document, or voice note through Curie's chat workflow."""
     if not _workflow:
         raise HTTPException(status_code=500, detail="System not initialized")
-    suffix = os.path.splitext(file.filename or "attachment")[1]
-    temp_path = os.path.join("/tmp", f"curie_media_{uuid.uuid4()}{suffix}")
+    suffix = _safe_upload_suffix(file.filename)
+    temp_path = _create_private_temp_file("curie_media_", suffix)
     total_size = 0
     try:
         with open(temp_path, "wb") as output:

@@ -19,6 +19,17 @@ def extract_github_repo(main_repo_url):
     raise ValueError("Could not extract GitHub repo from URL")
 
 
+def _resolve_repo_file(repo_path: str, filename: str) -> str:
+    """Resolve *filename* strictly inside *repo_path*, blocking path traversal."""
+    if not filename or os.path.isabs(filename):
+        raise ValueError(f"Refusing path outside repository: {filename!r}")
+    root = os.path.realpath(repo_path)
+    target = os.path.realpath(os.path.join(root, filename))
+    if os.path.commonpath([root, target]) != root or target == root:
+        raise ValueError(f"Path traversal outside repository blocked: {filename!r}")
+    return target
+
+
 def lint_and_format_file(file_path):
     if not file_path.endswith(".py"):
         return "No linting applied (not a Python file)."
@@ -28,11 +39,12 @@ def lint_and_format_file(file_path):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
+            timeout=60,
         )
         if result.returncode == 0:
             out = "✔️ Black: No formatting needed."
         else:
-            subprocess.run(["black", file_path])
+            subprocess.run(["black", file_path], timeout=60, check=False)
             out = "❗ Black: Reformatted file.\n" + result.stdout
         return out
     except Exception as e:
@@ -42,9 +54,9 @@ def lint_and_format_file(file_path):
 def get_code_context(files_to_edit, repo_path, max_lines=40):
     context = ""
     for filename in files_to_edit:
-        file_path = os.path.join(repo_path, filename)
         try:
-            with open(file_path) as f:
+            file_path = _resolve_repo_file(repo_path, filename)
+            with open(file_path, encoding="utf-8") as f:
                 lines = f.readlines()
             snippet = "".join(lines[:max_lines])
             context += f"\n---\nFilename: {filename}\n{snippet}\n"
@@ -61,8 +73,8 @@ def enhance_and_lint_files(goal, files_to_edit, repo_path, code_context, coding_
     changes = {}
     lint_results = {}
     for filename in files_to_edit:
-        file_path = os.path.join(repo_path, filename)
-        with open(file_path) as f:
+        file_path = _resolve_repo_file(repo_path, filename)
+        with open(file_path, encoding="utf-8") as f:
             old_code = f.read()
         prompt = (
             f"You are an expert developer. {goal}\n"
@@ -73,7 +85,7 @@ def enhance_and_lint_files(goal, files_to_edit, repo_path, code_context, coding_
             "Do not introduce new features unless they directly support the stated goal."
         )
         new_code = llm.manager.ask_llm(prompt, model_name=coding_model, max_tokens=2048)
-        with open(file_path, "w") as f:
+        with open(file_path, "w", encoding="utf-8") as f:
             f.write(new_code)
         changes[filename] = new_code
         lint_results[filename] = lint_and_format_file(file_path)

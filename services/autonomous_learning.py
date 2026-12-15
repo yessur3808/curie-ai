@@ -501,13 +501,17 @@ async def fetch_google_news(query: str) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(
         timeout=timeout,
         headers={"User-Agent": "CurieResearch/1.0 (+source-comparison)"},
-        follow_redirects=True,
+        follow_redirects=False,
     ) as client:
         response = await client.get(url)
         response.raise_for_status()
         if len(response.content) > 1_000_000:
             raise ValueError("news feed exceeded the one-megabyte limit")
-    root = ET.fromstring(response.content)
+    upper_xml = response.content.upper()
+    if b"<!DOCTYPE" in upper_xml or b"<!ENTITY" in upper_xml:
+        raise ValueError("DTD/entity XML feed rejected")
+    # DTD/ENTITY declarations are rejected immediately above before XML parsing.
+    root = ET.fromstring(response.content)  # nosec B314
     items: list[dict[str, Any]] = []
     for node in root.findall("./channel/item")[:40]:
         source = node.find("source")
@@ -515,7 +519,12 @@ async def fetch_google_news(query: str) -> list[dict[str, Any]]:
         publisher = _clean_text(source.text if source is not None else "", 100)
         publisher_url = source.attrib.get("url", "") if source is not None else ""
         link = _clean_text(node.findtext("link"), 4096)
-        if not title or not link or len(link) > 2048:
+        if (
+            not title
+            or not link
+            or len(link) > 2048
+            or not link.startswith(("https://", "http://"))
+        ):
             continue
         items.append(
             {

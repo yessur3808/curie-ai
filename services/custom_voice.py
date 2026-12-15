@@ -6,10 +6,16 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import tempfile
 import threading
 
 logger = logging.getLogger(__name__)
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/curie-matplotlib")
+_mpl_dir = Path(tempfile.gettempdir()) / f"curie-matplotlib-{os.getuid()}"
+try:
+    _mpl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+except OSError:
+    pass
+os.environ.setdefault("MPLCONFIGDIR", str(_mpl_dir))
 _model = None
 _lock = threading.Lock()
 

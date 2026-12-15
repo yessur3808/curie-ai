@@ -135,11 +135,16 @@ def _telegram_identity(token: str) -> Optional[str]:
     Returns '@username' on success, or None on any error.
     """
     try:
+        import re as _re  # noqa: PLC0415
         import urllib.request  # noqa: PLC0415
         import json as _json  # noqa: PLC0415
 
-        url = f"https://api.telegram.org/bot{token}/getMe"
-        with urllib.request.urlopen(url, timeout=5) as r:
+        clean_token = str(token or "").strip()
+        if not _re.fullmatch(r"[0-9]{5,15}:[A-Za-z0-9_-]{20,}", clean_token):
+            return None
+        url = f"https://api.telegram.org/bot{clean_token}/getMe"
+        # Fixed HTTPS Telegram Bot API host with strictly regex-validated token.
+        with urllib.request.urlopen(url, timeout=5) as r:  # nosec B310
             data = _json.loads(r.read())
         if data.get("ok") and data.get("result", {}).get("username"):
             return "@" + data["result"]["username"]

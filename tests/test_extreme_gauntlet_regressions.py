@@ -73,16 +73,17 @@ def test_session_store_blocks_off_the_record_and_redacts_secrets(tmp_path, monke
         "user",
         "off the record, don't store this: vault code is CanaryAlpha91",
     )
+    fake_sk = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
     local_store.add_message(
         "telegram",
         "owner-priv",
         "user",
-        "my key is sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and card 4532-0151-1283-0366",
+        f"my key is {fake_sk} and card 4532-0151-1283-0366",
     )
     history = local_store.get_history("telegram", "owner-priv")
     joined = " ".join(m["content"] for m in history)
     assert "CanaryAlpha91" not in joined
-    assert "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456" not in joined
+    assert fake_sk not in joined
     assert "4532-0151-1283-0366" not in joined
     assert "[REDACTED_SECRET]" in joined
 

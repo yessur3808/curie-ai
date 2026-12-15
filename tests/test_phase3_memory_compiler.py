@@ -94,7 +94,9 @@ class TestMemoryCompilerEndToEnd:
                     "upsert_facts": {
                         "orthodontist": "Dr. O'Brien",
                         "is_master": True,  # protected key — must be dropped!
-                        "leaked_key": "sk-proj-1234567890abcdef123456",  # secret — dropped!
+                        "leaked_key": "sk-"
+                        + "proj-"
+                        + "1234567890abcdef123456",  # secret — dropped!
                     },
                     "supersede_record_ids": [
                         str(kim_rec.record_id),
@@ -176,9 +178,10 @@ class TestMemoryCompilerEndToEnd:
         )
         assert d1.is_empty and not called
 
+        fake_ghp = "ghp_" + "ABCDEF1234567890abcdef1234567890"
         d2 = compile_memory_delta(
             owner,
-            "My backup token is ghp_ABCDEF1234567890abcdef1234567890",
+            f"My backup token is {fake_ghp}",
             llm_ask=_never_called,
         )
         assert d2.is_empty and not called

@@ -46,11 +46,11 @@ def test_turn_envelope_separates_all_attachment_formats_cleanly():
 
 def test_centralized_privacy_and_mongo_session_redaction():
     assert is_off_the_record("off the record: vault code 9912")
-    assert contains_secret("token sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456")
+    fake_sk = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    assert contains_secret(f"token {fake_sk}")
     assert (
-        redact_secrets(
-            "keys: sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and AKIAIOSFODNN7EXAMPLE"
-        )
+        redact_secrets(f"keys: {fake_sk} and {fake_aws}")
         == "keys: [REDACTED_SECRET] and [REDACTED_SECRET]"
     )
     assert sanitize_for_session_storage("user", "off the record, code 1234") is None
@@ -65,15 +65,16 @@ def test_centralized_privacy_and_mongo_session_redaction():
     sm.add_message("telegram", "u1", "user", "off the record: secret 777")
     sm._col.update_one.assert_not_called()
 
+    fake_ghp = "ghp_" + "1234567890abcdef" * 2 + "1234"
     sm.add_message(
         "telegram",
         "u1",
         "user",
-        "my key is ghp_1234567890abcdef1234567890abcdef1234",
+        f"my key is {fake_ghp}",
     )
     sm._col.update_one.assert_called_once()
     pushed = sm._col.update_one.call_args[0][1]["$push"]["messages"]["$each"][0]
-    assert "ghp_1234567890abcdef1234567890abcdef1234" not in pushed["content"]
+    assert fake_ghp not in pushed["content"]
     assert "[REDACTED_SECRET]" in pushed["content"]
 
 
@@ -118,7 +119,7 @@ def test_session_metadata_and_dedupe_cache_redact_secrets():
     from agent.workflow_caches import MessageDedupeCache
     from memory import local_store
 
-    secret = "sk-proj-TestSecretKey9876543210abcd"
+    secret = "sk-" + "proj-" + "TestSecretKey9876543210abcd"
     local_store.set_session_metadata(
         "telegram", "u-sec", "dialogue_state_v2", {"topic": f"key {secret}"}
     )

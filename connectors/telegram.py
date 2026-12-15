@@ -945,8 +945,14 @@ async def handle_voice_message(update: Update, persona: dict) -> Optional[str]:
     """
     from utils.voice import transcribe_audio, get_voice_config_from_persona
 
+    import tempfile
+
     voice = update.message.voice
-    audio_path = f"/tmp/telegram_voice_{voice.file_id}.ogg"
+    fd, audio_path = tempfile.mkstemp(prefix="telegram_voice_", suffix=".ogg")
+    try:
+        os.chmod(audio_path, 0o600)
+    finally:
+        os.close(fd)
 
     try:
         voice_file = await voice.get_file()

@@ -31,6 +31,7 @@ layer (e.g. IP allowlist) rather than relying on application-layer secrets.
 
 import datetime
 import logging
+import os
 import uuid
 from typing import Optional
 
@@ -83,6 +84,30 @@ def _build_skill_response(text: str) -> dict:
     }
 
 
+def _verify_kakao_webhook(request: Request) -> tuple[bool, int, str]:
+    """Fail-closed shared-secret verification for KakaoTalk webhook requests."""
+    import secrets
+
+    configured = os.getenv("KAKAO_WEBHOOK_SECRET", "").strip()
+    if not configured:
+        if os.getenv("KAKAO_ALLOW_UNVERIFIED", "").strip().lower() == "true":
+            return True, 200, ""
+        logger.error(
+            "KAKAO_WEBHOOK_SECRET is not set. Rejecting KakaoTalk webhook request. "
+            "Set KAKAO_ALLOW_UNVERIFIED=true only for local development."
+        )
+        return False, 500, "KAKAO_WEBHOOK_SECRET not configured"
+    auth = str(request.headers.get("authorization") or "").strip()
+    provided = (
+        auth[7:].strip()
+        if auth.lower().startswith("bearer ")
+        else str(request.headers.get("x-kakao-webhook-secret") or "").strip()
+    )
+    if not provided or not secrets.compare_digest(configured, provided):
+        return False, 401, "Unauthorized"
+    return True, 200, ""
+
+
 @kakao_app.post("/webhook")
 async def kakao_webhook(request: Request) -> JSONResponse:
     """
@@ -96,6 +121,10 @@ async def kakao_webhook(request: Request) -> JSONResponse:
             content=_build_skill_response("❌ System not initialized."),
             status_code=503,
         )
+
+    ok, status_code, detail = _verify_kakao_webhook(request)
+    if not ok:
+        return JSONResponse(content={"error": detail}, status_code=status_code)
 
     try:
         body = await request.json()
