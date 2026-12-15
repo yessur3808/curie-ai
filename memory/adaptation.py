@@ -16,6 +16,8 @@ _MIN_IMPLICIT_SAMPLES = 3
 _DEFAULTS = {
     "verbosity": "balanced",
     "tone": "warm",
+    "humor": "default",
+    "sarcasm": "default",
     "notification_cadence_hours": 24,
     "research_depth": "balanced",
     "response_layout": "adaptive",
@@ -34,6 +36,8 @@ _DEFAULTS = {
 _ALLOWED = {
     "verbosity": {"concise", "balanced", "detailed"},
     "tone": {"warm", "neutral", "professional"},
+    "humor": {"off", "low", "default", "high"},
+    "sarcasm": {"off", "low", "default", "high"},
     "research_depth": {"quick", "balanced", "deep"},
     "response_layout": {"adaptive", "structured"},
     "voice_speed": {"slow", "normal", "fast"},
@@ -61,6 +65,24 @@ _CORRECTION = re.compile(r"\b(?:actually|correction|i meant|use this instead)\b"
 _STYLE = re.compile(
     r"\buse (?:a |this )?(warm|neutral|professional) (?:tone|style)\b", re.I
 )
+_MORE_SARCASM = re.compile(
+    r"\b(?:more sarcastic|more sarcasm|turn up (?:the )?sarcasm|use more sarcasm)\b",
+    re.I,
+)
+_LESS_SARCASM = re.compile(
+    r"\b(?:less sarcastic|less sarcasm|tone down (?:the )?sarcasm)\b", re.I
+)
+_NO_SARCASM = re.compile(
+    r"\b(?:no sarcasm|stop being sarcastic|cut (?:the )?sarcasm|drop (?:the )?sarcasm)\b",
+    re.I,
+)
+_MORE_HUMOR = re.compile(
+    r"\b(?:more humor|be funnier|more playful|use more humor|lighten up)\b", re.I
+)
+_LESS_HUMOR = re.compile(
+    r"\b(?:less humor|tone down (?:the )?humor|be more serious)\b", re.I
+)
+_NO_HUMOR = re.compile(r"\b(?:no jokes|no humor|stop joking)\b", re.I)
 _STRUCTURED = re.compile(
     r"\b(?:format|structure)\b.{0,60}\b(?:cleaner|better|clearly|bullets?|tables?)\b|"
     r"\buse\b.{0,40}\b(?:bullets?|tables?)\b.{0,40}\b(?:when needed|as needed|where useful)\b",
@@ -304,6 +326,18 @@ def record_explicit_feedback(owner_id: str, text: str) -> dict | None:
         signal, setting, value = "too_short", "verbosity", "detailed"
     elif _STRUCTURED.search(text):
         signal, setting, value = "structured_layout", "response_layout", "structured"
+    elif _NO_SARCASM.search(text):
+        signal, setting, value = "sarcasm_preference", "sarcasm", "off"
+    elif _LESS_SARCASM.search(text):
+        signal, setting, value = "sarcasm_preference", "sarcasm", "low"
+    elif _MORE_SARCASM.search(text):
+        signal, setting, value = "sarcasm_preference", "sarcasm", "high"
+    elif _NO_HUMOR.search(text):
+        signal, setting, value = "humor_preference", "humor", "off"
+    elif _LESS_HUMOR.search(text):
+        signal, setting, value = "humor_preference", "humor", "low"
+    elif _MORE_HUMOR.search(text):
+        signal, setting, value = "humor_preference", "humor", "high"
     else:
         style = _STYLE.search(text)
         if style:

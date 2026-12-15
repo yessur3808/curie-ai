@@ -89,6 +89,8 @@ def test_response_time_is_clamped_and_never_changes_authority(tmp_path, monkeypa
     assert set(preferences) == {
         "verbosity",
         "tone",
+        "humor",
+        "sarcasm",
         "notification_cadence_hours",
         "research_depth",
         "response_layout",

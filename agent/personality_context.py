@@ -3,6 +3,11 @@ from typing import Dict, List, Optional
 
 from agent.personality_adapter import PersonalityAdapter
 from agent.personality_speech import PersonalitySpeechEngine
+from agent.human_traits import (
+    build_live_trait_summary,
+    build_trait_directives,
+    build_voice_line,
+)
 from agent.response_planner import plan_response, planner_directives
 from agent.french_presentation import french_touches, recent_assistant_messages
 from agent.conversation_contract import bare_casual_update, repetition_feedback
@@ -294,6 +299,9 @@ class PersonalityContext:
                     if language_directive:
                         directives.append("- Language: " + language_directive)
 
+        directives.extend(
+            build_trait_directives(self.persona, runtime, user_text, compact=False)
+        )
         directives.extend(self._curie_wit_directives(user_text, runtime))
         from services.trained_voice.affect import cue_guidance
 
@@ -318,11 +326,11 @@ class PersonalityContext:
             planner_directives(response_plan)[0],
             "Preserve uncertainty; partial progress is not completion. "
             "Guesses aren't evidence; never invent facts or outcomes.",
-            "Be warm and precise. No teasing in distress, sensitive topics, errors or corrections. "
+            "No teasing in distress, sensitive topics, errors or corrections. "
             + (
                 "Omit humor this turn."
                 if restrained
-                else "Dry wit is optional and brief; never mock the user or force affection."
+                else build_live_trait_summary(self.persona, runtime, user_text)
             ),
         ]
         if bare_casual_update(user_text):
@@ -359,8 +367,7 @@ class PersonalityContext:
         directives = [
             f"- Active mode: {mode}; interaction={runtime.get('interaction_kind', 'conversation')}; depth={depth}.",
             f"- Length: {length}; honor any explicit format or length exactly.",
-            "- Voice: warm, calm, candid, precise, and natural. Lead with the answer. "
-            "Keep formatting professional and clean; use structure only when it helps.",
+            build_voice_line(self.persona),
             "- Truth: distinguish evidence from inference. Never invent facts, memories, "
             "reasons, live state, tool results, or completed actions.",
             "- Current facts: use live research for changeable information. A registered "
@@ -379,6 +386,9 @@ class PersonalityContext:
         language = self._french_turn_directive(user_text, runtime, history)
         if language:
             directives.append("- Language: " + language)
+        directives.extend(
+            build_trait_directives(self.persona, runtime, user_text, compact=True)
+        )
         if str(self.persona.get("name", "")).casefold() == "curie":
             directives.extend(self._natural_conversation_directives(runtime))
             directives.extend(

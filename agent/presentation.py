@@ -23,7 +23,21 @@ def voice_spec(persona: Mapping) -> str:
         return str(configured)
     # Never silently assign Curie's nationality/personality to another persona.
     style = persona.get("response_style", {})
-    return f"{persona.get('name', 'Assistant')}: {style.get('tone', 'clear and helpful')}. {style.get('humor', '')}".strip()
+    traits = persona.get("human_traits")
+    parts = [
+        f"{persona.get('name', 'Assistant')}: {style.get('tone', 'clear and helpful')}"
+    ]
+    if isinstance(traits, Mapping):
+        humor_style = str(traits.get("humor_style") or "").strip()
+        sarcasm_level = float(traits.get("sarcasm_level", 0) or 0)
+        sarcasm_style = str(traits.get("sarcasm_style") or "").strip()
+        if humor_style:
+            parts.append(humor_style)
+        if sarcasm_level >= 0.25 and sarcasm_style:
+            parts.append(sarcasm_style)
+    elif style.get("humor"):
+        parts.append(str(style["humor"]))
+    return ". ".join(part.rstrip(".") for part in parts if part).strip() + "."
 
 
 def message(kind: str, *, persona=None, seed="", english_only=False, **values) -> str:

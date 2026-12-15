@@ -84,6 +84,7 @@ def normalize_persona(persona: Dict) -> Dict:
         "settings",
         "memory_preferences",
         "relationship_dynamics",
+        "human_traits",
     )
     personality_block = normalized.get("personality")
     if isinstance(personality_block, dict):
@@ -101,6 +102,9 @@ def normalize_persona(persona: Dict) -> Dict:
     normalized.setdefault("memory_preferences", {})
     normalized.setdefault("relationship_dynamics", {})
     normalized.setdefault("settings", {})
+    from agent.human_traits import normalize_human_traits
+
+    normalized["human_traits"] = normalize_human_traits(normalized)
 
     # Ensure response_style is a dict before calling setdefault
     response_style = normalized.get("response_style")

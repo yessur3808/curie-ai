@@ -10,6 +10,17 @@ class PersonalityAdapter:
         r"\b(help|scared|afraid|anxious|panic|overwhelmed|stressed|hurt|sad|depressed|crisis)\b",
         re.IGNORECASE,
     )
+    _FRUSTRATION_PATTERNS = re.compile(
+        r"\b(?:ugh+|annoying|annoyed|frustrat(?:ed|ing)|wiped me out|exhausted|"
+        r"drives me crazy|fed up|sick of|hate when|what a day|can['’]t catch a break)\b",
+        re.IGNORECASE,
+    )
+    _BANTER_PATTERNS = re.compile(
+        r"\b(?:lol|lmao|haha+|hehe+|rofl|send help|roast (?:this|that|my)|"
+        r"be sarcastic|give me (?:some )?sarcasm|tease me|hot take|"
+        r"terrible idea or visionary)\b",
+        re.IGNORECASE,
+    )
     _TECHNICAL_PATTERNS = re.compile(
         r"\b(code|python|bug|error|stack|api|database|algorithm|optimi[sz]e|debug|architecture|model)\b",
         re.IGNORECASE,
@@ -81,7 +92,20 @@ class PersonalityAdapter:
 
         user_emotion = "neutral"
         if self._DISTRESS_PATTERNS.search(text):
-            user_emotion = "distress"
+            # Playful cries like "coffee machine broke, send help lol" are banter,
+            # not genuine crisis distress.
+            if self._BANTER_PATTERNS.search(text) and not re.search(
+                r"\b(?:scared|afraid|anxious|panic|overwhelmed|hurt|sad|depressed|crisis)\b",
+                text,
+                re.IGNORECASE,
+            ):
+                user_emotion = "banter"
+            else:
+                user_emotion = "distress"
+        elif self._FRUSTRATION_PATTERNS.search(text):
+            user_emotion = "frustration"
+        elif self._BANTER_PATTERNS.search(text):
+            user_emotion = "banter"
         elif self._CELEBRATION_PATTERNS.search(text):
             user_emotion = "celebratory"
         elif self._TECHNICAL_PATTERNS.search(text):
@@ -155,6 +179,8 @@ class PersonalityAdapter:
             "interaction_kind": interaction_kind,
             "explicitly_formal": explicitly_formal,
             "adaptation_tone": adaptation.get("tone"),
+            "adaptation_humor": adaptation.get("humor"),
+            "adaptation_sarcasm": adaptation.get("sarcasm"),
             "preferred_tools": list(adaptation.get("preferred_tools", [])),
             "user_profile_keys": sorted(list((user_profile or {}).keys())),
         }
