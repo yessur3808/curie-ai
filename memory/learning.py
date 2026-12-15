@@ -441,35 +441,22 @@ def learn_from_exchange(
         return
     if not internal_id or not user_message:
         return
+    from agent.turn_envelope import (
+        contains_secret,
+        is_off_the_record,
+        parse_turn_envelope,
+    )
     from memory.adaptive import _DO_NOT_REMEMBER
 
-    if _DO_NOT_REMEMBER.search(user_message):
+    envelope = parse_turn_envelope(user_message)
+    clean_user_message = envelope.user_text
+    if (
+        _DO_NOT_REMEMBER.search(user_message)
+        or is_off_the_record(clean_user_message)
+        or contains_secret(clean_user_message)
+        or contains_secret(user_message)
+    ):
         return
-    try:
-        from memory.adaptive import propose_learned_ability, record_conversation_episode
-
-        propose_learned_ability(internal_id, user_message)
-        record_conversation_episode(
-            internal_id,
-            user_message,
-            source_message_id=source_message_id,
-            source_channel=source_channel,
-        )
-    except Exception as exc:
-        logger.debug("Ability or episodic memory capture skipped: %s", exc)
-    try:
-        from memory.narrative_extractor import extract_and_persist_narrative
-
-        extract_and_persist_narrative(
-            internal_id,
-            user_message,
-            assistant_reply,
-            source_channel=source_channel,
-            source_message_id=source_message_id,
-            history=history,
-        )
-    except Exception as exc:
-        logger.debug("Narrative entity/thread extraction skipped: %s", exc)
     try:
         from services.media_ingestion import record_multimodal_memory_from_prompt
 
@@ -481,10 +468,37 @@ def learn_from_exchange(
         )
     except Exception as exc:
         logger.debug("Multimodal attachment memory indexing skipped: %s", exc)
-    is_correction = bool(_CORRECTION_OR_UPDATE_CUE.search(user_message))
+    if not clean_user_message:
+        return
+    try:
+        from memory.adaptive import propose_learned_ability, record_conversation_episode
+
+        propose_learned_ability(internal_id, clean_user_message)
+        record_conversation_episode(
+            internal_id,
+            clean_user_message,
+            source_message_id=source_message_id,
+            source_channel=source_channel,
+        )
+    except Exception as exc:
+        logger.debug("Ability or episodic memory capture skipped: %s", exc)
+    try:
+        from memory.narrative_extractor import extract_and_persist_narrative
+
+        extract_and_persist_narrative(
+            internal_id,
+            clean_user_message,
+            assistant_reply,
+            source_channel=source_channel,
+            source_message_id=source_message_id,
+            history=history,
+        )
+    except Exception as exc:
+        logger.debug("Narrative entity/thread extraction skipped: %s", exc)
+    is_correction = bool(_CORRECTION_OR_UPDATE_CUE.search(clean_user_message))
     fact_source = "explicit_correction" if is_correction else "explicit_user_statement"
 
-    life_updates, rejected_items = _extract_explicit_life_updates(user_message)
+    life_updates, rejected_items = _extract_explicit_life_updates(clean_user_message)
     if rejected_items:
         _invalidate_replaced_memories(internal_id, rejected_items)
     if life_updates:
@@ -494,7 +508,7 @@ def learn_from_exchange(
             record_memories(
                 internal_id,
                 life_updates,
-                evidence=user_message,
+                evidence=clean_user_message,
                 source="explicit_correction",
                 source_message_id=source_message_id,
                 source_channel=source_channel,
@@ -502,7 +516,7 @@ def learn_from_exchange(
         except Exception as exc:
             logger.debug("Explicit life update capture skipped: %s", exc)
 
-    deterministic_facts = _extract_explicit_trip_facts(user_message, history)
+    deterministic_facts = _extract_explicit_trip_facts(clean_user_message, history)
     if deterministic_facts:
         try:
             from memory.adaptive import record_memories
@@ -514,18 +528,38 @@ def learn_from_exchange(
                 record_memories(
                     internal_id,
                     to_store,
-                    evidence=user_message,
+                    evidence=clean_user_message,
                     source=fact_source,
                     source_message_id=source_message_id,
                     source_channel=source_channel,
                 )
         except Exception as exc:
             logger.debug("Deterministic trip memory capture skipped: %s", exc)
-    if not _should_attempt_extraction(user_message):
+
+    # Async CPU-tier Structured Memory Compiler (role="fast", zero GPU contention).
+    try:
+        from memory.memory_compiler import (
+            compile_and_apply_memory_delta,
+            memory_compiler_enabled,
+        )
+
+        if memory_compiler_enabled():
+            compile_and_apply_memory_delta(
+                internal_id,
+                clean_user_message,
+                assistant_reply,
+                source_message_id=source_message_id,
+                source_channel=source_channel,
+            )
+            return
+    except Exception as exc:
+        logger.debug("Structured memory compiler skipped: %s", exc)
+
+    if not _should_attempt_extraction(clean_user_message):
         return
 
     try:
-        new_facts = _extract_facts_via_llm(user_message)
+        new_facts = _extract_facts_via_llm(clean_user_message)
         if not new_facts:
             return
 
@@ -540,7 +574,7 @@ def learn_from_exchange(
                 record_memories(
                     internal_id,
                     to_store,
-                    evidence=user_message,
+                    evidence=clean_user_message,
                     source=fact_source,
                     source_message_id=source_message_id,
                     source_channel=source_channel,
