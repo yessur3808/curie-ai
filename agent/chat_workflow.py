@@ -794,77 +794,24 @@ class ChatWorkflow:
         # operational dispatch when a user explicitly asks to synthesize across
         # multiple read-only domains (e.g., live weather + personal memory),
         # while mutating requests always stay on the strict approval pipeline.
-        if os.getenv("CURIE_REACT_READ_LOOP", "false").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
-            try:
-                from agent.react_loop import (
-                    BoundedReadAgent,
-                    should_invoke_read_loop,
-                )
-                from agent.tooling.contracts import ToolContext
-                from agent.tooling.registry import get_runtime_registry
+        # Bounded multi-step read-only ReAct tool loop (extracted to workflow_react.py).
+        from agent.workflow_react import maybe_run_pre_routing_react
 
-                try:
-                    recent_history = get_session_manager().get_recent_history(
-                        platform, internal_id, limit=6
-                    )
-                except Exception:
-                    recent_history = []
-                if should_invoke_read_loop(user_text, history=recent_history):
-                    user_profile = UserManager.get_user_profile(internal_id) or {}
-                    react_ctx = ToolContext(
-                        internal_id=str(internal_id),
-                        profile=dict(user_profile),
-                        platform=str(platform),
-                        approved=False,
-                    )
-                    with trace.stage("tool"):
-                        loop_res = await BoundedReadAgent(get_runtime_registry()).run(
-                            user_text,
-                            react_ctx,
-                            history=recent_history,
-                        )
-                    if loop_res.handled and loop_res.answer:
-                        react_reply = self.response_policy.finalize(
-                            loop_res.answer, user_text, profile=user_profile
-                        )
-                        sm = get_session_manager()
-                        sm.add_message(platform, internal_id, "user", user_text)
-                        sm.add_message(platform, internal_id, "assistant", react_reply)
-                        self.learning_service.submit(
-                            internal_id,
-                            user_text,
-                            react_reply,
-                            source_message_id=message_id,
-                            source_channel=platform,
-                        )
-                        self.dedupe_cache.set(
-                            platform,
-                            str(external_chat_id),
-                            dedupe_message_id,
-                            react_reply,
-                        )
-                        processing_time = (time.time() - start_time) * 1000
-                        return {
-                            "text": react_reply,
-                            "timestamp": datetime.now(timezone.utc),
-                            "model_used": "bounded_read_react",
-                            "processing_time_ms": round(processing_time, 2),
-                            "timings_ms": trace.finish(),
-                            "coordination": {
-                                "mode": "bounded_read_react",
-                                "steps": len(loop_res.steps),
-                                "tools": [s.tool for s in loop_res.steps],
-                                "planner_turns": loop_res.planner_turns,
-                                "parallel_batches": loop_res.parallel_batches,
-                            },
-                        }
-            except Exception as exc:
-                logger.debug("Bounded read loop skipped before routing: %s", exc)
+        pre_react_response = await maybe_run_pre_routing_react(
+            workflow=self,
+            user_text=user_text,
+            platform=platform,
+            internal_id=internal_id,
+            external_chat_id=external_chat_id,
+            message_id=message_id,
+            dedupe_message_id=dedupe_message_id,
+            start_time=start_time,
+            trace=trace,
+            session_manager_fn=get_session_manager,
+            user_manager=UserManager,
+        )
+        if pre_react_response is not None:
+            return pre_react_response
 
         # Explicit operational work bypasses personality memory, adaptive recall,
         # prompt construction, and model inference. The typed plan is created by
@@ -1019,196 +966,18 @@ class ChatWorkflow:
                     "timings_ms": timings,
                 }
 
-        try:
-            from services.personal_ops import handle_personal_ops_command
+        # Deterministic control-plane handlers (extracted to workflow_controls.py).
+        from agent.workflow_controls import dispatch_deterministic_controls
 
-            from services.research_presentation import requested_sources
-
-            source_response = requested_sources(str(internal_id), user_text)
-            if source_response is not None:
-                return {
-                    "text": source_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "research_sources",
-                }
-
-            personal_response = handle_personal_ops_command(str(internal_id), user_text)
-            if personal_response is not None:
-                return {
-                    "text": personal_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "personal_ops_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process personal operations controls: %s", exc)
-
-        try:
-            from services.audit import handle_audit_command
-
-            audit_response = handle_audit_command(str(internal_id), user_text)
-            if audit_response is not None:
-                return {
-                    "text": audit_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "audit_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process audit controls: %s", exc)
-
-        try:
-            from services.security import handle_security_command
-
-            security_response = handle_security_command(str(internal_id), user_text)
-            if security_response is not None:
-                return {
-                    "text": security_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "security_privacy_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process security/privacy controls: %s", exc)
-
-        try:
-            from services.open_source_contributions import handle_open_source_command
-
-            open_source_response = handle_open_source_command(
-                str(internal_id), user_text
-            )
-            if open_source_response is not None:
-                return {
-                    "text": open_source_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "open_source_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process open-source controls: %s", exc)
-
-        try:
-            from services.bounded_autonomy import handle_bounded_autonomy_command
-
-            autonomy_response = await handle_bounded_autonomy_command(
-                str(internal_id),
-                user_text,
-                {
-                    **(UserManager.get_user_profile(internal_id) or {}),
-                    "_connector": str(platform or "unknown"),
-                },
-            )
-            if autonomy_response is not None:
-                return {
-                    "text": autonomy_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "bounded_autonomy_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process bounded-autonomy controls: %s", exc)
-
-        try:
-            from services.self_diagnostics import handle_diagnostics_command
-            from services.self_recovery import handle_recovery_command
-
-            recovery_response = handle_recovery_command(user_text)
-            if recovery_response is not None:
-                return {
-                    "text": recovery_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "self_recovery",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-
-            diagnostic_response = handle_diagnostics_command(
-                user_text, owner_id=str(internal_id)
-            )
-            if diagnostic_response is not None:
-                return {
-                    "text": diagnostic_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "self_diagnostics",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process self-diagnostics controls: %s", exc)
-
-        try:
-            from services.resource_governor import handle_resource_budget_command
-
-            budget_response = handle_resource_budget_command(
-                user_text, owner_id=str(internal_id)
-            )
-            if budget_response is not None:
-                return {
-                    "text": budget_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "resource_governor",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process resource-budget controls: %s", exc)
-
-        try:
-            from services.runtime_health import handle_health_command
-
-            health_response = handle_health_command(user_text, workflow_ready=True)
-            if health_response is not None:
-                return {
-                    "text": health_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "runtime_health",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process health controls: %s", exc)
-
-        try:
-            from contracts.catalog import handle_capabilities_command
-
-            capability_response = handle_capabilities_command(user_text)
-            if capability_response is not None:
-                return {
-                    "text": capability_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "capability_discovery",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process capability discovery: %s", exc)
-
-        try:
-            from services.proactive_policy import handle_proactive_command
-
-            proactive_response = handle_proactive_command(str(internal_id), user_text)
-            if proactive_response is not None:
-                return {
-                    "text": proactive_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "proactive_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process proactive controls: %s", exc)
-
-        try:
-            from services.autonomous_learning import (
-                handle_autonomous_learning_command,
-            )
-
-            autonomous_response = handle_autonomous_learning_command(
-                str(internal_id), user_text
-            )
-            if autonomous_response is not None:
-                return {
-                    "text": autonomous_response,
-                    "timestamp": datetime.now(timezone.utc),
-                    "model_used": "autonomous_learning_controls",
-                    "processing_time_ms": round((time.time() - start_time) * 1000, 2),
-                }
-        except Exception as exc:
-            logger.debug("Could not process autonomous-learning controls: %s", exc)
+        control_response = await dispatch_deterministic_controls(
+            internal_id=str(internal_id),
+            user_text=user_text,
+            platform=str(platform),
+            start_time=start_time,
+            user_manager=UserManager,
+        )
+        if control_response is not None:
+            return control_response
 
         try:
             from memory.adaptive import capture_proactive_feedback
@@ -1524,92 +1293,24 @@ class ChatWorkflow:
         # semantic tool discovery so implicit requests ("Should I wear a hoodie?",
         # "Am I free around 3pm?", "Did Clara get back to me?") can still invoke
         # bounded READ-ONLY tools (in parallel when 2+ match) before plain chat.
-        if os.getenv("CURIE_REACT_READ_LOOP", "false").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
-            try:
-                from agent.conversation_context import discussion_only
-                from agent.react_loop import (
-                    BoundedReadAgent,
-                    detect_anaphoric_read_followup,
-                )
-                from agent.tooling.contracts import ToolContext
-                from agent.tooling.registry import get_runtime_registry
-                from agent.tooling.semantic_discovery import discover_semantic_tools
+        # Post-routing zero-keyword semantic & anaphoric read-only ReAct fallback.
+        from agent.workflow_react import maybe_run_semantic_react
 
-                if not discussion_only(user_text):
-                    try:
-                        recent_history = get_session_manager().get_recent_history(
-                            platform, internal_id, limit=6
-                        )
-                    except Exception:
-                        recent_history = []
-                    sem_matches = discover_semantic_tools(user_text, min_score=0.68)
-                    hinted = tuple(m.tool_name for m in sem_matches)
-                    if not hinted and recent_history:
-                        hinted = detect_anaphoric_read_followup(
-                            user_text, recent_history
-                        )
-                    if hinted:
-                        user_profile = UserManager.get_user_profile(internal_id) or {}
-                        react_ctx = ToolContext(
-                            internal_id=str(internal_id),
-                            profile=dict(user_profile),
-                            platform=str(platform),
-                            approved=False,
-                        )
-                        with trace.stage("tool"):
-                            loop_res = await BoundedReadAgent(
-                                get_runtime_registry()
-                            ).run(
-                                user_text,
-                                react_ctx,
-                                hinted_tools=hinted,
-                                history=recent_history,
-                            )
-                        if loop_res.handled and loop_res.answer:
-                            react_reply = self.response_policy.finalize(
-                                loop_res.answer, user_text, profile=user_profile
-                            )
-                            sm = get_session_manager()
-                            sm.add_message(platform, internal_id, "user", user_text)
-                            sm.add_message(
-                                platform, internal_id, "assistant", react_reply
-                            )
-                            self.learning_service.submit(
-                                internal_id,
-                                user_text,
-                                react_reply,
-                                source_message_id=message_id,
-                                source_channel=platform,
-                            )
-                            self.dedupe_cache.set(
-                                platform,
-                                str(external_chat_id),
-                                dedupe_message_id,
-                                react_reply,
-                            )
-                            processing_time = (time.time() - start_time) * 1000
-                            return {
-                                "text": react_reply,
-                                "timestamp": datetime.now(timezone.utc),
-                                "model_used": "bounded_read_react",
-                                "processing_time_ms": round(processing_time, 2),
-                                "timings_ms": trace.finish(),
-                                "coordination": {
-                                    "mode": "semantic_read_react",
-                                    "steps": len(loop_res.steps),
-                                    "tools": [s.tool for s in loop_res.steps],
-                                    "planner_turns": loop_res.planner_turns,
-                                    "parallel_batches": loop_res.parallel_batches,
-                                    "semantic_hints": list(hinted),
-                                },
-                            }
-            except Exception as exc:
-                logger.debug("Semantic read-only fallback skipped: %s", exc)
+        semantic_react_response = await maybe_run_semantic_react(
+            workflow=self,
+            user_text=user_text,
+            platform=platform,
+            internal_id=internal_id,
+            external_chat_id=external_chat_id,
+            message_id=message_id,
+            dedupe_message_id=dedupe_message_id,
+            start_time=start_time,
+            trace=trace,
+            session_manager_fn=get_session_manager,
+            user_manager=UserManager,
+        )
+        if semantic_react_response is not None:
+            return semantic_react_response
 
         # ── Task tracking ─────────────────────────────────────────────────
         # Registered here — after input validation, dedupe, and session-command

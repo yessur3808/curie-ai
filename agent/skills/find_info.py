@@ -598,9 +598,58 @@ def _compact_search_query(query: str) -> str:
     return (cleaned or str(query or "").strip())[:180]
 
 
+async def _search_searxng_urls(query: str) -> list[str]:
+    """Query an operator-configured self-hosted SearXNG instance when CURIE_SEARXNG_URL is set."""
+    base_url = os.getenv("CURIE_SEARXNG_URL", "").strip()
+    if not base_url:
+        return []
+    from utils.circuit_breaker import get_circuit_breaker
+
+    breaker = get_circuit_breaker(
+        "search:searxng", failure_threshold=2, recovery_timeout_seconds=120.0
+    )
+    if not breaker.allow_request():
+        return []
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/search"):
+        endpoint = f"{endpoint}/search"
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0),
+            headers={"User-Agent": "CurieAI/1.0 (local personal assistant)"},
+            follow_redirects=False,
+        ) as client:
+            resp = await client.get(
+                endpoint,
+                params={"q": str(query)[:400], "format": "json"},
+            )
+            if resp.status_code != 200:
+                breaker.record_failure(f"http_{resp.status_code}")
+                return []
+            payload = resp.json()
+            results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(results, list):
+                breaker.record_failure("invalid_payload")
+                return []
+            urls = list(
+                dict.fromkeys(
+                    str(item.get("url") or "").strip()
+                    for item in results
+                    if isinstance(item, dict) and str(item.get("url") or "").strip()
+                )
+            )[:6]
+            breaker.record_success()
+            return urls
+    except Exception as exc:
+        breaker.record_failure(type(exc).__name__)
+        logger.debug("SearXNG search skipped: %s", type(exc).__name__)
+        return []
+
+
 async def _fallback_public_search_urls(query: str) -> list[str]:
     """Fallback public source discovery when DuckDuckGo rate-limits."""
     from urllib.parse import quote_plus
+    from utils.circuit_breaker import get_circuit_breaker
 
     compact = _compact_search_query(query)
     if not compact:
@@ -618,6 +667,11 @@ async def _fallback_public_search_urls(query: str) -> list[str]:
             "https://news.google.com/rss/search"
             f"?q={quote_plus(compact)}&hl=en-US&gl=US&ceid=US:en"
         )
+    hn_breaker = get_circuit_breaker(
+        "search:hn_algolia", failure_threshold=3, recovery_timeout_seconds=180.0
+    )
+    if not hn_breaker.allow_request():
+        return urls[:8]
     headers = {"User-Agent": "CurieAI/1.0 (local personal assistant)"}
     try:
         async with httpx.AsyncClient(
@@ -627,6 +681,7 @@ async def _fallback_public_search_urls(query: str) -> list[str]:
         ) as client:
             # 2. Hacker News Algolia Search API returns direct primary article URLs.
             # Prefer recent high-signal stories without assuming host clock matches UTC.
+            hn_ok = False
             for endpoint, params in (
                 (
                     "https://hn.algolia.com/api/v1/search_by_date",
@@ -650,6 +705,7 @@ async def _fallback_public_search_urls(query: str) -> list[str]:
                 try:
                     resp = await client.get(endpoint, params=params)
                     if resp.status_code == 200:
+                        hn_ok = True
                         data = resp.json()
                         for hit in data.get("hits") or ():
                             candidate = str(hit.get("url") or "").strip()
@@ -659,15 +715,26 @@ async def _fallback_public_search_urls(query: str) -> list[str]:
                     continue
                 if len(urls) >= MAX_SOURCES * 2:
                     break
+            if hn_ok:
+                hn_breaker.record_success()
+            else:
+                hn_breaker.record_failure("no_200_response")
     except Exception as exc:
+        hn_breaker.record_failure(type(exc).__name__)
         logger.debug("Fallback public search unavailable: %s", type(exc).__name__)
     return urls[:8]
 
 
 async def search_sources_web(query):
-    """Bounded public search with the same SSRF boundary as page fetching."""
+    """Bounded public search with per-provider circuit breakers and SSRF validation."""
+    from utils.circuit_breaker import get_circuit_breaker
 
     compact = _compact_search_query(query)
+    urls: list[str] = await _search_searxng_urls(compact or str(query or ""))
+
+    ddg_breaker = get_circuit_breaker(
+        "search:duckduckgo", failure_threshold=2, recovery_timeout_seconds=180.0
+    )
 
     def search():
         try:
@@ -678,15 +745,22 @@ async def search_sources_web(query):
         with DDGS(timeout=12) as client:
             return list(client.text(str(compact or query)[:1800], max_results=6))
 
-    urls: list[str] = []
-    try:
-        results = await asyncio.wait_for(asyncio.to_thread(search), timeout=16)
-        urls = list(dict.fromkeys(str(item.get("href") or "") for item in results))[:6]
-    except ImportError as exc:
-        logger.warning("Live search unavailable: %s", type(exc).__name__)
-        return []
-    except Exception as exc:
-        logger.warning("Live search unavailable: %s", type(exc).__name__)
+    if not urls and ddg_breaker.allow_request():
+        try:
+            results = await asyncio.wait_for(asyncio.to_thread(search), timeout=16)
+            urls = list(dict.fromkeys(str(item.get("href") or "") for item in results))[
+                :6
+            ]
+            if urls:
+                ddg_breaker.record_success()
+            else:
+                ddg_breaker.record_failure("empty_results")
+        except ImportError as exc:
+            logger.warning("Live search unavailable: %s", type(exc).__name__)
+            return []
+        except Exception as exc:
+            ddg_breaker.record_failure(type(exc).__name__)
+            logger.warning("Live search unavailable: %s", type(exc).__name__)
 
     if not urls:
         urls = await _fallback_public_search_urls(query)
@@ -737,9 +811,18 @@ async def find_info(query, *, return_metadata: bool = False):
         message = "Sorry, I couldn't find any sources for that."
         return {"answer": message, "sources": []} if return_metadata else message
 
-    # 2. Scrape with AdaptiveScraper (using pattern learning)
+    # 2. Scrape with AdaptiveScraper (using pattern learning + per-host breaker)
+    from utils.circuit_breaker import get_circuit_breaker
+
     async def scrape_and_learn(url):
         domain = urlparse(url).netloc
+        host_breaker = get_circuit_breaker(
+            f"scrape:{domain or url}",
+            failure_threshold=2,
+            recovery_timeout_seconds=300.0,
+        )
+        if not host_breaker.allow_request():
+            return f"Error scraping {url}: circuit open for host {domain}"
         try:
             data = await adaptive.analyze_webpage(url, query)
             # Ensure data is a string to avoid TypeError when checking for "Error scraping"
@@ -748,6 +831,7 @@ async def find_info(query, *, return_metadata: bool = False):
             elif not isinstance(data, str):
                 data = f"Error scraping {url}: unexpected response type {type(data).__name__}"
             if "Error scraping" not in data:
+                host_breaker.record_success()
                 # Save the pattern (for demo, use main_selector=body or enhance with LLM)
                 example_pattern = {"main_selector": "body"}
                 await adaptive.save_scraper_pattern(
@@ -758,6 +842,7 @@ async def find_info(query, *, return_metadata: bool = False):
                     success=True,
                 )
             else:
+                host_breaker.record_failure(data[:120])
                 await adaptive.save_scraper_pattern(
                     url,
                     domain,
@@ -768,6 +853,7 @@ async def find_info(query, *, return_metadata: bool = False):
                 )
             return data
         except Exception as e:
+            host_breaker.record_failure(type(e).__name__)
             await adaptive.save_scraper_pattern(
                 url,
                 domain,

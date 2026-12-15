@@ -46,6 +46,9 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
         return cached
 
     try:
+        from urllib.parse import urlparse
+        from utils.circuit_breaker import get_circuit_breaker
+
         primary_url = (
             f"https://api.exchangerate.host/latest?base={base_currency.upper()}"
         )
@@ -54,13 +57,32 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
             f"https://open.er-api.com/v6/latest/{base_currency.upper()}",
             f"https://api.frankfurter.app/latest?from={base_currency.upper()}",
         )
+        endpoints = [
+            (
+                url,
+                get_circuit_breaker(
+                    f"fx:{urlparse(url).hostname or url}",
+                    failure_threshold=2,
+                    recovery_timeout_seconds=300.0,
+                ),
+            )
+            for url in fallback_urls
+        ]
+        # Prefer endpoints whose circuits are closed/half_open; if every circuit
+        # is open simultaneously, still allow probing the primary fallbacks so
+        # we never permanently lock out currency conversion.
+        eligible = [(url, brk) for url, brk in endpoints if brk.allow_request()]
+        if not eligible:
+            eligible = endpoints
+
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(10.0), follow_redirects=True
         ) as client:
-            for url in fallback_urls:
+            for url, breaker in eligible:
                 try:
                     response = await client.get(url)
                     if response.status_code != 200:
+                        breaker.record_failure(f"http_{response.status_code}")
                         logger.warning(
                             "Exchange rate endpoint %s returned HTTP %s",
                             url,
@@ -69,6 +91,7 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
                         continue
                     data = response.json()
                 except Exception as exc:
+                    breaker.record_failure(type(exc).__name__)
                     logger.warning(
                         "Exchange rate endpoint %s failed (%s), trying fallback",
                         url,
@@ -76,6 +99,7 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
                     )
                     continue
                 if not isinstance(data, dict):
+                    breaker.record_failure("non_dict_payload")
                     continue
                 ok = (
                     data.get("success", False)
@@ -83,12 +107,14 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
                     or ("rates" in data and "base" in data and "success" not in data)
                 )
                 if ok and isinstance(data.get("rates"), dict):
+                    breaker.record_success()
                     rates = data["rates"]
                     _rate_cache.set(base_currency, rates)
                     logger.info(
                         "Fetched %d exchange rates for %s", len(rates), base_currency
                     )
                     return rates
+                breaker.record_failure("unsuccessful_payload")
                 logger.warning(
                     "Exchange rate endpoint %s returned unsuccessful payload", url
                 )
