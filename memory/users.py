@@ -6,17 +6,23 @@ from datetime import datetime, timezone
 from .database import get_pg_conn, mongo_db
 
 # Allowlist of valid channel/platform names.
-# Channel names are interpolated into SQL column identifiers, so we must
-# validate them against a fixed set to prevent SQL injection.
-_ALLOWED_CHANNELS = frozenset(
+# PostgreSQL interpolates channel names into column identifiers (``{channel}_id``),
+# so Postgres queries strictly require ``_PG_ALLOWED_CHANNELS``.  SQLite stores
+# ``(channel, external_id)`` as parameterized row values and supports every
+# registered connector and modality channel.
+_PG_ALLOWED_CHANNELS = frozenset(
     ["telegram", "slack", "whatsapp", "signal", "discord", "api"]
+)
+_ALLOWED_CHANNELS = _PG_ALLOWED_CHANNELS | frozenset(
+    ["voice", "trained_voice", "line", "kakaotalk", "teams", "cli", "web"]
 )
 
 
-def _validate_channel(channel: str) -> None:
-    if channel not in _ALLOWED_CHANNELS:
+def _validate_channel(channel: str, *, postgres: bool = False) -> None:
+    allowed = _PG_ALLOWED_CHANNELS if postgres else _ALLOWED_CHANNELS
+    if channel not in allowed:
         raise ValueError(
-            f"Unknown channel {channel!r}. Must be one of: {sorted(_ALLOWED_CHANNELS)}"
+            f"Unknown channel {channel!r}. Must be one of: {sorted(allowed)}"
         )
 
 
@@ -24,8 +30,9 @@ class UserManager:
     @staticmethod
     def get_external_id(internal_id, channel):
         """Resolve an internal identity to one stored channel recipient ID."""
-        _validate_channel(channel)
-        if not os.getenv("POSTGRES_HOST"):
+        use_pg = bool(os.getenv("POSTGRES_HOST"))
+        _validate_channel(channel, postgres=use_pg)
+        if not use_pg:
             from .local_store import get_external_id
 
             return get_external_id(str(internal_id), channel)
@@ -74,8 +81,9 @@ class UserManager:
         An optional *display_name* (real name, nickname, or alias) can be stored
         on creation and is used by the AI assistant to address the user naturally.
         """
-        _validate_channel(channel)
-        if not os.getenv("POSTGRES_HOST"):
+        use_pg = bool(os.getenv("POSTGRES_HOST"))
+        _validate_channel(channel, postgres=use_pg)
+        if not use_pg:
             from .local_store import get_or_create_user
 
             return get_or_create_user(channel, str(external_id))
@@ -156,7 +164,13 @@ class UserManager:
         left unchanged.  If the column is currently NULL it is initialised to a
         single-element array.
         """
-        _validate_channel(channel)
+        use_pg = bool(os.getenv("POSTGRES_HOST"))
+        _validate_channel(channel, postgres=use_pg)
+        if not use_pg:
+            from .local_store import link_user_channel
+
+            link_user_channel(str(internal_id), channel, str(external_id))
+            return
         field = f"{channel}_id"
         with get_pg_conn() as conn:
             cur = conn.cursor()
@@ -352,6 +366,19 @@ class UserManager:
         if account_priority is not None:
             updates["facts.contact_channels.account_priority"] = dict(account_priority)
         if not updates:
+            return
+        if not os.getenv("MONGODB_URI"):
+            from .local_store import get_profile, update_profile
+
+            profile = get_profile(str(internal_id))
+            cc = dict(profile.get("contact_channels") or {})
+            if platform_priority is not None:
+                cc["platform_priority"] = list(platform_priority)
+            if blocked_platforms is not None:
+                cc["blocked_platforms"] = list(blocked_platforms)
+            if account_priority is not None:
+                cc["account_priority"] = dict(account_priority)
+            update_profile(str(internal_id), {"contact_channels": cc})
             return
         mongo_db.user_profiles.update_one(
             {"_id": str(internal_id)},

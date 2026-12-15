@@ -153,7 +153,7 @@ def weather_location_match(message: str):
         r"\b(?:in|for)\s+(?!(?:today|tomorrow|tonight|the|my|your|our|a|an|here|there)\b)"
         r"(?P<city>[\w][\w '\-]{0,70}?)"
         r"(?:,\s*(?P<region>[\w][\w '\-]{0,70}?))?"
-        r"(?=\s+(?:today|tomorrow|tonight|from|on|this|next|right now|for\s+(?:those dates|the trip|that trip))\b|[?.!,]|$)",
+        r"(?=\s+(?:today|tomorrow|tonight|from|on|this|next|right now|instead|though|either|too|as well|actually|please|rn|for\s+(?:those dates|the trip|that trip))\b|[?.!,]|$)",
         message,
         re.I,
     )

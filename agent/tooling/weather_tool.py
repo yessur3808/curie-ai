@@ -116,7 +116,8 @@ def _recent_weather_context(
 
 _BARE_CITY_NOISE = re.compile(
     r"\b(?:weather|forecast|temperature|temp|rain|raining|umbrella|conditions?|"
-    r"climate|humidity|wind|check|get|show|tell|me|what(?:'s| is)|how(?:'s| is)|"
+    r"climate|humidity|wind|check|get|show|tell|me|what(?:'s| is)?|how(?:'s| is)?|"
+    r"about|instead|though|either|too|actually|maybe|also|try|"
     r"like|right now|currently|today|tomorrow|tonight|this week|next week|"
     r"outside|there|here|in|for|at|of|the|a|an|please|now|will|it|be|going|to|"
     r"gonna|pour|storm|chilly|cold|hot|warm|dry|wet)\b",
@@ -262,7 +263,13 @@ class WeatherTool:
                     },
                     source=provider_name,
                 )
-            forecast = await get_weather_range(city, start, end)
+            try:
+                forecast = await get_weather_range(city, start, end)
+            except ValueError:
+                return ToolResult(
+                    f"I couldn't find a weather location matching {city!r}. "
+                    "Try a city name (or add a country)."
+                )
             days = list(forecast["days"])
             lows = [float(day["low"]) for day in days]
             highs = [float(day["high"]) for day in days]
@@ -303,7 +310,13 @@ class WeatherTool:
         if forward_rain_query:
             offset = 1 if "tomorrow" in query.casefold() else 0
             target = today + timedelta(days=offset)
-            forecast = await get_weather_range(city, target, target)
+            try:
+                forecast = await get_weather_range(city, target, target)
+            except ValueError:
+                return ToolResult(
+                    f"I couldn't find a weather location matching {city!r}. "
+                    "Try a city name (or add a country)."
+                )
             day = forecast["days"][0]
             raw_probability = day.get("precipitation_probability")
             probability = int(raw_probability) if raw_probability is not None else None
@@ -339,7 +352,13 @@ class WeatherTool:
             return ToolResult(text=text, data=forecast, source=forecast.get("source"))
 
         day_offset = 1 if "tomorrow" in query.lower() else 0
-        weather = await get_weather(city, day_offset=day_offset)
+        try:
+            weather = await get_weather(city, day_offset=day_offset)
+        except ValueError:
+            return ToolResult(
+                f"I couldn't find a weather location matching {city!r}. "
+                "Try a city name (or add a country)."
+            )
         preferences = " ".join(
             str(context.profile.get(key, ""))
             for key in (

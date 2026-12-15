@@ -24,6 +24,7 @@ from collections import OrderedDict
 import datetime
 import logging
 import os
+import re
 import threading
 import tempfile
 import uuid
@@ -129,7 +130,9 @@ def _download_slack_file(file_info: dict, bot_token: str) -> tuple[str, str, str
             "That Slack attachment is too large. The current limit is 20 MB."
         )
     filename = file_info.get("name") or f"slack_{file_info.get('id', uuid.uuid4())}"
-    fd, path = tempfile.mkstemp(prefix="curie_slack_", suffix=Path(filename).suffix)
+    raw_suffix = Path(os.path.basename(str(filename))).suffix.lower()
+    suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]{1,12}", raw_suffix) else ".bin"
+    fd, path = tempfile.mkstemp(prefix="curie_slack_", suffix=suffix)
     os.close(fd)
     total = 0
     try:

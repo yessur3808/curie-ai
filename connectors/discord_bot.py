@@ -9,6 +9,7 @@ import asyncio
 import datetime
 import os
 import logging
+import re
 import tempfile
 from dotenv import load_dotenv
 
@@ -205,7 +206,14 @@ if commands is not None:
                                 "source": "discord",
                             }
                         )
-                        suffix = os.path.splitext(attachment.filename)[1]
+                        raw_suffix = os.path.splitext(
+                            os.path.basename(str(attachment.filename or ""))
+                        )[1].lower()
+                        suffix = (
+                            raw_suffix
+                            if re.fullmatch(r"\.[a-z0-9]{1,12}", raw_suffix)
+                            else ".bin"
+                        )
                         fd, media_path = tempfile.mkstemp(
                             prefix="curie_discord_", suffix=suffix
                         )

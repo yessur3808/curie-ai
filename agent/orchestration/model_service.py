@@ -29,15 +29,33 @@ class ModelConversationService:
 
     @staticmethod
     def needs_draft_review(user_text, prompt):
+        text = str(user_text or "")
+        # Code/technical generation ("Write a Python class...", "Write a SQL query...")
+        # is not a human message/email prose draft; sending long fenced code to the
+        # prose-draft critic burns 2+ minutes and breaks JSON-escaped verifier output.
+        if re.search(
+            r"\b(?:python|rust|javascript|typescript|golang|java|c\+\+|sql|sqlite|"
+            r"bash|shell|html|css|json|yaml|regex|class|function|method|script|"
+            r"algorithm|snippet|unit\s+tests?|pytest|query|endpoint|component|"
+            r"dockerfile|program|code)\b",
+            text,
+            re.I,
+        ) and not re.search(
+            r"\b(?:email|text\s+to|message\s+to|reply\s+to|letter|apology|"
+            r"invite|announcement|note\s+to)\b",
+            text,
+            re.I,
+        ):
+            return False
         prefix = r"^\s*(?:(?:please|can you|could you|would you)\s+)?"
         if re.search(
             prefix
             + r"(?:draft|write|rewrite|rephrase|translate|shorten|edit|revise|proofread)\b",
-            user_text,
+            text,
             re.I,
         ):
             return True
-        if re.search(prefix + r"make\b", user_text, re.I):
+        if re.search(prefix + r"make\b", text, re.I):
             return any(
                 message["role"] == "user"
                 and re.search(

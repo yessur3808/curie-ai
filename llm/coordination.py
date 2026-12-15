@@ -229,12 +229,22 @@ def _compact_verifier_prompt(prompt, answer, user_text):
     if owner_context and owner_context[-1].strip() == str(user_text).strip():
         owner_context.pop()
     drafting_task = bool(
-        _DRAFT.search(user_text)
-        or re.search(
-            r"^\s*(?:(?:please|can you|could you|would you)\s+)?"
-            r"(?:write|edit|proofread|shorten|tell\s+\S+)\b",
-            user_text,
-            re.I,
+        (
+            _DRAFT.search(user_text)
+            or re.search(
+                r"^\s*(?:(?:please|can you|could you|would you)\s+)?"
+                r"(?:write|edit|proofread|shorten|tell\s+\S+)\b",
+                user_text,
+                re.I,
+            )
+        )
+        and not (
+            _CODING_OR_CONCEPT_REQUEST.search(user_text)
+            and not re.search(
+                r"\b(?:email|text\s+to|message\s+to|reply\s+to|letter|note\s+to)\b",
+                user_text,
+                re.I,
+            )
         )
     )
     payload = {

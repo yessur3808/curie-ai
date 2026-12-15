@@ -105,28 +105,28 @@ class TestConversionsCircuitBreaker:
 
             async def get(self, url: str):
                 called_urls.append(url)
-                if "exchangerate.host" in url:
+                if "open.er-api.com" in url:
                     return _FakeResp(200, json_exc=ValueError("Expecting value"))
                 return _FakeResp(
                     200, payload={"result": "success", "rates": {"EUR": 0.91}}
                 )
 
         with patch("utils.conversions.httpx.AsyncClient", return_value=_FakeClient()):
-            # Call 1 (USD): primary fails (1/2), falls back to open.er-api.com
+            # Call 1 (USD): primary fails (1/2), falls back to frankfurter.app
             r1 = asyncio.run(conversions.get_exchange_rates("USD"))
             assert r1 == {"EUR": 0.91}
 
             # Call 2 (GBP): primary fails (2/2) -> breaker trips OPEN!
             r2 = asyncio.run(conversions.get_exchange_rates("GBP"))
             assert r2 == {"EUR": 0.91}
-            assert get_circuit_breaker("fx:api.exchangerate.host").state == "open"
+            assert get_circuit_breaker("fx:open.er-api.com").state == "open"
 
             called_urls.clear()
-            # Call 3 (JPY): exchangerate.host is OPEN -> skipped completely!
+            # Call 3 (JPY): open.er-api.com is OPEN -> skipped completely!
             r3 = asyncio.run(conversions.get_exchange_rates("JPY"))
             assert r3 == {"EUR": 0.91}
-            assert not any("exchangerate.host" in u for u in called_urls)
-            assert any("open.er-api.com" in u for u in called_urls)
+            assert not any("open.er-api.com" in u for u in called_urls)
+            assert any("frankfurter.app" in u for u in called_urls)
 
 
 class TestFindInfoCircuitBreakersAndSearxng:

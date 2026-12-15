@@ -118,6 +118,22 @@ def has_outdoor_or_travel_event(calendar_events: Sequence[Mapping[str, Any]]) ->
     )
 
 
+_OBLIGATION_PREFIX_RE = re.compile(
+    r"^(?:(?:i\s+)?(?:still\s+)?(?:gotta|gonna|have\s+to|need\s+to|should|must|"
+    r"want\s+to|wanna|planning\s+to|supposed\s+to)\s+)+",
+    re.I,
+)
+
+
+def _humanize_loop_phrase(raw: str) -> str:
+    """Turn a raw self-note like 'gotta book my flight to Kyoto' into natural check-in phrasing."""
+    text = " ".join(str(raw or "").strip().split())
+    text = _OBLIGATION_PREFIX_RE.sub("", text).strip(" ,.;:-")
+    text = re.sub(r"\bmy\b", "your", text, flags=re.I)
+    text = re.sub(r"\bmyself\b", "yourself", text, flags=re.I)
+    return text or str(raw or "").strip()
+
+
 def build_open_loop_candidates(
     owner_id: str,
     user_profile: Mapping[str, Any] | None = None,
@@ -167,11 +183,24 @@ def build_open_loop_candidates(
         combined = f"{thread.title} {loop}"
         if _avoids_topic(combined, profile):
             continue
-        prompt_text = (
-            f"Quick check-in on {thread.title}: how did it go with {loop}?"
-            if thread.title.casefold() not in loop.casefold()
-            else f"Quick check-in: how did things go with {loop}?"
+        clean_loop = _humanize_loop_phrase(loop)
+        clean_title = _humanize_loop_phrase(thread.title)
+        starts_with_verb = bool(
+            re.match(
+                r"^(?:book|renew|email|call|message|text|finish|submit|pay|buy|"
+                r"fix|send|schedule|cancel|check|review|update|prepare|pack|pick)\b",
+                clean_loop,
+                re.I,
+            )
         )
+        if starts_with_verb:
+            prompt_text = f"Did you get a chance to {clean_loop}?"
+        elif clean_title.casefold() not in clean_loop.casefold():
+            prompt_text = (
+                f"Quick check-in on {clean_title}: how did it go with {clean_loop}?"
+            )
+        else:
+            prompt_text = f"Quick check-in: how did things go with {clean_loop}?"
         topic = f"open loop: {thread.title[:56]}"
         reason = (
             f"You have an active open loop in '{thread.title}' ('{loop[:80]}') "
@@ -390,20 +419,21 @@ def naturalize_proactive_candidate(
         or ""
     ).strip()
     name_hint = f"Friend's name: {owner_name}\n" if owner_name else ""
-    item_detail = str(candidate.get("open_loop") or fallback).strip()
-    topic_label = str(candidate.get("title") or "").strip()
+    item_detail = _humanize_loop_phrase(str(candidate.get("open_loop") or fallback))
+    topic_label = _humanize_loop_phrase(str(candidate.get("title") or ""))
     detail_line = (
         f"Topic: {topic_label} — {item_detail}"
-        if topic_label
+        if topic_label and topic_label.casefold() not in item_detail.casefold()
         else f"Note: {item_detail}"
     )
     prompt_text = (
         "Write a single casual, warm check-in message from Curie (a relaxed, perceptive friend).\n"
         "Rules:\n"
         "- 1 short natural sentence in plain prose (no bullets, no labels, no colons like 'Quick check-in:').\n"
+        "- Fix any raw shorthand or slang ('gotta', 'my') into natural second-person grammar.\n"
         "- NEVER use system jargon like 'open loop', 'thread', 'updated in X hours', or 'As an AI'.\n"
         "- Stick strictly to the supplied fact; never invent sensory claims ('I saw', 'I noticed', 'I felt').\n"
-        '- Good example: "Hey Alex, how did your Wednesday appointment with Dr. O\'Brien go?"\n'
+        '- Good example: "Hey Alex, did you get a chance to book your flight to Kyoto?"\n'
         f"{name_hint}"
         f"{detail_line}\n"
         f"Base draft: {fallback}\n"

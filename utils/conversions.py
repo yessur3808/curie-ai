@@ -49,13 +49,12 @@ async def get_exchange_rates(base_currency: str = "USD") -> Optional[Dict[str, f
         from urllib.parse import urlparse
         from utils.circuit_breaker import get_circuit_breaker
 
-        primary_url = (
-            f"https://api.exchangerate.host/latest?base={base_currency.upper()}"
-        )
+        # Put working keyless FX providers first; api.exchangerate.host now requires
+        # an access key on most tiers and stays last as a fallback.
         fallback_urls = (
-            primary_url,
             f"https://open.er-api.com/v6/latest/{base_currency.upper()}",
             f"https://api.frankfurter.app/latest?from={base_currency.upper()}",
+            f"https://api.exchangerate.host/latest?base={base_currency.upper()}",
         )
         endpoints = [
             (

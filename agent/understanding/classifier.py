@@ -118,7 +118,16 @@ _SIGNALS: tuple[tuple[re.Pattern[str], tuple[IntentLeaf, ...]], ...] = (
 
 _MEMORY_RECALL_QUESTION = re.compile(
     r"\bremind\s+me\s+(?:(?:again|quick|real\s+quick|please|one\s+more\s+time)\s+)?"
-    r"(?:who|what|where|why|how|which|if|whether|about\s+(?:who|what|where|why))\b",
+    r"(?:who|what|where|why|how|which|if|whether|about\s+(?:who|what|where|why))\b|"
+    r"\b(?:who|what|where|when|which)\b.{0,24}\b(?:was\s+i|am\s+i|were\s+we|did\s+i|have\s+i)\s+"
+    r"(?:supposed\s+to|meant\s+to|going\s+to|planning\s+to|say|tell\s+you|mention)\b|"
+    r"\b(?:do\s+you\s+remember|what(?:'s| is| was)\s+the\s+name\s+of|who\s+was\s+that)\b",
+    re.I,
+)
+_EXPLICIT_ACCOUNT_READ = re.compile(
+    r"\b(?:search|check|read|open|list|look\s+(?:in|at|through)|scan)\s+"
+    r"(?:my\s+)?(?:gmail|inbox|emails?|calendar|dms?|twitter|schwab|portfolio)\b|"
+    r"\b(?:in|from)\s+my\s+(?:gmail|inbox|emails?|calendar)\b",
     re.I,
 )
 
@@ -126,12 +135,15 @@ _MEMORY_RECALL_QUESTION = re.compile(
 def relevant_taxonomy_subset(text: str) -> tuple[IntentLeaf, ...]:
     selected: list[IntentLeaf] = [IntentLeaf.CONVERSATION, IntentLeaf.UNSUPPORTED]
     is_memory_recall = bool(_MEMORY_RECALL_QUESTION.search(text))
+    suppress_account = is_memory_recall and not _EXPLICIT_ACCOUNT_READ.search(text)
+    suppressed = {IntentLeaf.REMINDER, IntentLeaf.HEALTH}
+    if suppress_account:
+        suppressed.update(
+            {IntentLeaf.EXTERNAL_ACCOUNT_READ, IntentLeaf.EXTERNAL_MESSAGING}
+        )
     for pattern, leaves in _SIGNALS:
         if pattern.search(text):
-            if is_memory_recall and set(leaves) <= {
-                IntentLeaf.REMINDER,
-                IntentLeaf.HEALTH,
-            }:
+            if is_memory_recall and set(leaves) <= suppressed:
                 continue
             selected.extend(leaves)
 
@@ -144,7 +156,7 @@ def relevant_taxonomy_subset(text: str) -> tuple[IntentLeaf, ...]:
                 leaf = IntentLeaf(match.intent_leaf)
             except ValueError:
                 continue
-            if is_memory_recall and leaf in {IntentLeaf.REMINDER, IntentLeaf.HEALTH}:
+            if is_memory_recall and leaf in suppressed:
                 continue
             if leaf not in selected:
                 selected.append(leaf)
@@ -372,7 +384,7 @@ async def classify_schema_constrained(
     # Explicit account domains constrain read-tool selection. Generic "messages"
     # remain ambiguous; requests mentioning multiple domains retain each one.
     account_domains = {
-        "gmail_search": r"\b(?:gmail|emails?|inbox)\b",
+        "gmail_search": r"\b(?:gmail|inbox|emails)\b|(?<!\bto\s)\bemail\b",
         "calendar_list": r"\b(?:calendar|events?|appointments?)\b",
         "x_dm_read": r"\b(?:twitter|x|dms?|direct messages?)\b",
         "schwab_portfolio": r"\b(?:schwab|portfolio|brokerage|investments?)\b",

@@ -404,6 +404,16 @@ def list_users_with_profiles() -> list[dict]:
         ]
 
 
+def link_user_channel(internal_id: str, channel: str, external_id: str) -> None:
+    """Associate an external channel identity with an existing internal_id (idempotent)."""
+    with _LOCK, _managed_connection() as conn:
+        conn.execute(
+            "INSERT INTO users(channel, external_id, internal_id) VALUES(?,?,?) "
+            "ON CONFLICT(channel, external_id) DO UPDATE SET internal_id=excluded.internal_id",
+            (str(channel), str(external_id), str(internal_id)),
+        )
+
+
 def get_external_id(internal_id: str, channel: str) -> str | None:
     with _LOCK, _managed_read_connection() as conn:
         row = conn.execute(
