@@ -4,6 +4,14 @@ from __future__ import annotations
 
 import asyncio
 
+from agent.capability_labels import (  # noqa: F401
+    INTERNAL_TOOL_LABELS,
+    NO_ARTICLE_LABELS as _NO_ARTICLE_LABELS,
+    PLURAL_LABELS as _PLURAL_LABELS,
+    humanize_capability_name,
+    sanitize_internal_tool_identifiers,
+)
+
 
 class ToolExecutionError(RuntimeError):
     """An operational tool failure with a message safe to show to a user."""
@@ -33,11 +41,17 @@ class CapabilityUnavailableError(ToolExecutionError):
     error_code = "capability_unavailable"
 
     def __init__(self, capability: str):
-        label = capability.replace("_", " ")
+        label = humanize_capability_name(capability)
+        subject = (
+            label
+            if (label[0].isupper() or label in _NO_ARTICLE_LABELS)
+            else f"the {label}"
+        )
+        verb = "are" if label in _PLURAL_LABELS else "is"
         super().__init__(
             f"Capability {capability!r} is unavailable",
             user_message=(
-                f"The {label} tool is currently unavailable, so it did not run. "
+                f"{subject[0].upper() + subject[1:]} {verb} currently unavailable, so it did not run. "
                 "Check its connection or configuration before trying again."
             ),
         )
@@ -74,15 +88,22 @@ def user_facing_tool_error(exc: BaseException, capability: str = "tool") -> str:
     """Return a bounded error that does not leak internals or imply background work."""
     if isinstance(exc, ToolExecutionError):
         return exc.user_message
-    label = capability.replace("_skill", "").replace("_", " ").strip() or "tool"
+    label = (
+        "tool"
+        if str(capability or "").strip().casefold() in {"", "tool"}
+        else humanize_capability_name(capability)
+    )
+    subject = label if label[0].isupper() else f"The {label}"
+    if label == "tool":
+        subject = "The tool"
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return (
-            f"The {label} tool timed out before it finished. It has stopped and "
+            f"{subject} timed out before it finished. It has stopped and "
             "nothing is still running. Please try again."
         )
     if isinstance(exc, PermissionError):
-        return f"The {label} tool was blocked by its safety policy, so nothing ran."
+        return f"{subject} was blocked by its safety policy, so nothing ran."
     return (
-        f"The {label} tool ran into an internal error and stopped. "
+        f"{subject} ran into an internal error and stopped. "
         "Nothing is still running. Please try again."
     )

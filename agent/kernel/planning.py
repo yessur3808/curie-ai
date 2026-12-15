@@ -572,12 +572,14 @@ class PlanExecutor:
                     break
                 if retry.delay_seconds:
                     await asyncio.sleep(retry.delay_seconds)
+        from agent.capability_labels import humanize_capability_name
+
         return StepOutcome(
             step.id,
             step.capability,
             "failed",
             "failed",
-            f"I couldn't complete {step.capability.replace('_', ' ')}. Nothing else dependent on it ran.",
+            f"I couldn't complete {humanize_capability_name(step.capability)}. Nothing else dependent on it ran.",
             "planner:execution_error",
             retryable=bool(getattr(last_error, "retryable", False)),
             error_type=type(last_error).__name__ if last_error else "RuntimeError",
@@ -607,13 +609,15 @@ class PlanExecutor:
                 collected: list[StepOutcome] = []
                 for step in plan.steps:
                     if cancellation_event and cancellation_event.is_set():
+                        from agent.capability_labels import humanize_capability_name
+
                         collected.append(
                             StepOutcome(
                                 step.id,
                                 step.capability,
                                 "cancelled_before_start",
                                 "not_run",
-                                f"I didn't run {step.capability.replace('_', ' ')} because the task was cancelled.",
+                                f"I didn't run {humanize_capability_name(step.capability)} because the task was cancelled.",
                                 "planner:cancellation",
                                 attempts=0,
                             )

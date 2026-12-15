@@ -216,3 +216,75 @@ class TestConnectorSuffixSanitization:
         # Confirm regex rejects traversal & oversized extensions
         for bad in (".pdf/../../evil", ".tar.gz", ".toolongextensionname", ""):
             assert not re.fullmatch(r"\.[a-z0-9]{1,12}", bad)
+
+
+class TestInternalToolIdentifierSanitization:
+    def test_capability_unavailable_error_uses_plain_english(self):
+        from agent.tooling.errors import CapabilityUnavailableError
+
+        err = CapabilityUnavailableError("gmail_send")
+        assert "gmail_send" not in err.user_message
+        assert err.user_message.startswith("Gmail is currently unavailable")
+
+        home_err = CapabilityUnavailableError("home_control")
+        assert "home_control" not in home_err.user_message
+        assert home_err.user_message.startswith(
+            "The smart-home control is currently unavailable"
+        )
+
+        rem_err = CapabilityUnavailableError("reminder_create")
+        assert "reminder_create" not in rem_err.user_message
+        assert rem_err.user_message.startswith("Reminders are currently unavailable")
+
+    def test_user_facing_tool_error_humanizes_capability(self):
+        from agent.tooling.errors import user_facing_tool_error
+
+        msg = user_facing_tool_error(RuntimeError("boom"), "calendar_create")
+        assert "calendar_create" not in msg
+        assert "Google Calendar" in msg
+
+    def test_sanitizer_rewrites_leaked_identifiers_in_prose(self):
+        from agent.tooling.errors import sanitize_internal_tool_identifiers
+
+        raw = (
+            "I cannot send emails as the `gmail_send` tool is currently unavailable "
+            "due to missing configuration, and the `home_control` capability isn't set up."
+        )
+        cleaned = sanitize_internal_tool_identifiers(
+            raw, user_text="Send an email to my boss"
+        )
+        assert "gmail_send" not in cleaned
+        assert "home_control" not in cleaned
+        assert "Gmail is currently unavailable" in cleaned
+        assert "the smart-home control isn't set up" in cleaned
+
+    def test_sanitizer_preserves_fenced_code_and_explicit_developer_mentions(self):
+        from agent.tooling.errors import sanitize_internal_tool_identifiers
+
+        code_reply = "Here is an example:\n```python\ngmail_send(to='a@b.com')\n```"
+        assert (
+            sanitize_internal_tool_identifiers(code_reply, user_text="Show code")
+            == code_reply
+        )
+        dev_reply = (
+            "The `gmail_send` tool is registered in agent/tooling/account_tools.py."
+        )
+        assert (
+            sanitize_internal_tool_identifiers(
+                dev_reply, user_text="Where is gmail_send defined?"
+            )
+            == dev_reply
+        )
+
+    def test_response_policy_finalize_strips_leaked_tool_ids(self):
+        from agent.orchestration.response_policy import ResponsePolicy
+        from agent.personality_context import PersonalityContext
+
+        persona = {"name": "Curie", "language_profile": {}}
+        policy = ResponsePolicy(persona, PersonalityContext(persona))
+        out = policy.finalize(
+            "I can't check your inbox because the `gmail_search` tool isn't connected.",
+            "Check my email from Sarah",
+        )
+        assert "gmail_search" not in out
+        assert "Gmail" in out

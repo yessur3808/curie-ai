@@ -2436,6 +2436,11 @@ class ChatWorkflow:
                     "Tool completion or failure must be reported in the current response."
                 )
                 lines.append(
+                    "- Never expose raw internal snake_case tool or capability identifiers in "
+                    "replies; refer to integrations in plain English (e.g., Gmail, Google Calendar, "
+                    "smart-home controls, reminders)."
+                )
+                lines.append(
                     "- Presentation policy: lead with the answer or outcome. For everyday "
                     "conversation, personal updates, or simple questions, reply in crisp, warm "
                     "plain prose (typically 1–3 natural sentences) without headings, bulleted "

@@ -531,7 +531,7 @@ class BoundedReadAgent:
             "- Respond with ONLY a single JSON object:\n"
             '- Parallel batch (preferred for 2+ independent checks): {"action": "tools", "calls": [{"tool": "<name1>", "arguments": {...}}, {"tool": "<name2>", "arguments": {...}}]}\n'
             '- Single tool call: {"action": "tool", "tool": "<name>", "arguments": {...}}\n'
-            '- When ready to answer: {"action": "final", "answer": "<direct helpful answer grounded strictly in observations>"}\n'
+            '- When ready to answer: {"action": "final", "answer": "<direct helpful answer grounded strictly in observations; refer to integrations in plain English, never raw internal tool names>"}\n'
             f"{history_block}"
             f"\n{budget_note}\n"
             f"User request: {user_text}\n"

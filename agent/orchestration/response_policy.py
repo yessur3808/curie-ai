@@ -403,6 +403,11 @@ class ResponsePolicy:
         if exact.startswith("```") and exact.endswith("```"):
             return exact
         sanitized = self.sanitize(response)
+        from agent.capability_labels import sanitize_internal_tool_identifiers
+
+        sanitized = sanitize_internal_tool_identifiers(
+            sanitized, user_text=str(user_text or "")
+        )
         allow_contextual_french = bool(
             self.persona.get("language_profile", {})
             .get("french_integration", {})
