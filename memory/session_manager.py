@@ -232,12 +232,17 @@ class SessionManager:
         content : str   message text
         extra   : dict  optional extra fields stored on the message document
         """
+        from agent.turn_envelope import sanitize_for_session_storage
+
+        sanitized = sanitize_for_session_storage(role, content)
+        if sanitized is None:
+            return
         key = self._session_key(channel, user_id)
         self._get_or_create(channel, user_id)  # ensure document exists
 
         message: dict[str, Any] = {
             "role": role,
-            "content": content,
+            "content": sanitized,
             "ts": self._now(),
         }
         if extra:

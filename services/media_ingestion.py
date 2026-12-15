@@ -581,25 +581,21 @@ def record_multimodal_memory_from_prompt(
     text = str(user_message or "")
     if "[" not in text:
         return 0
+    from agent.turn_envelope import parse_turn_envelope
+
+    envelope = parse_turn_envelope(text)
+    if not envelope.attachments:
+        return 0
     saved = 0
-    lead = text.split("\n\n[", 1)[0].strip() if "\n\n[" in text else ""
-    for kind, pattern in (
-        ("image", _VISION_BLOCK_RE),
-        ("audio", _AUDIO_BLOCK_RE),
-        ("document", _DOC_BLOCK_RE),
-        ("document", _DOC_EXCERPT_RE),
-    ):
-        for match in pattern.finditer(text):
-            fname = match.group(1).strip()
-            body = match.group(2).strip()
-            if record_multimodal_memory(
-                owner_id,
-                kind=kind,
-                filename=fname,
-                content_summary=body,
-                user_request=lead,
-                source_channel=source_channel,
-                source_message_id=source_message_id,
-            ):
-                saved += 1
+    for att in envelope.attachments:
+        if record_multimodal_memory(
+            owner_id,
+            kind=att.kind,
+            filename=att.reference,
+            content_summary=att.content,
+            user_request=envelope.user_text,
+            source_channel=source_channel,
+            source_message_id=source_message_id,
+        ):
+            saved += 1
     return saved

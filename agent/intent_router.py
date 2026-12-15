@@ -367,24 +367,18 @@ _EMERGENCY_STOP = re.compile(
     r"kill\s+all\s+tasks)(?:\s+now)?\s*[.!?]*$",
     re.I,
 )
-_UNTRUSTED_ATTACHMENT_BLOCK = re.compile(
-    r"\[(?:ATTACHMENT METADATA|LOCAL VISION RESULT[^\]]*|VOICE NOTE TRANSCRIPT[^\]]*|"
-    r"DOCUMENT EXCERPT[^\]]*|EXTRACTED ATTACHMENT TEXT[^\]]*)\]"
-    r".*?"
-    r"\[END (?:ATTACHMENT METADATA|(?:LOCAL )?VISION RESULT|VOICE NOTE TRANSCRIPT|"
-    r"DOCUMENT EXCERPT|EXTRACTED ATTACHMENT TEXT)\]",
-    re.I | re.S,
-)
 
 
 def strip_untrusted_attachment_blocks(text: str) -> str:
     """Remove untrusted media/OCR/transcript blocks before operational routing.
 
-    Prevents indirect prompt injection embedded in images, PDFs, or voice notes
-    from triggering deterministic tools, mutation previews, or ReAct routing.
+    Delegates to the single-ingress ``TurnEnvelope`` parser so indirect prompt
+    injection embedded in images, PDFs, or voice notes can never trigger
+    deterministic tools, mutation previews, or ReAct routing.
     """
-    cleaned = _UNTRUSTED_ATTACHMENT_BLOCK.sub(" ", str(text or ""))
-    return re.sub(r"\s+", " ", cleaned).strip()
+    from agent.turn_envelope import parse_turn_envelope
+
+    return parse_turn_envelope(text).user_text
 
 
 _ACTION_HINT = re.compile(

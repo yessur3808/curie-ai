@@ -1403,16 +1403,23 @@ def _sanity_filter_response(response: str) -> str:
     if not response or len(response.strip()) == 0:
         return "I'm having trouble formulating a response. Could you rephrase that?"
 
+    # Strip fenced code blocks before gibberish/repetition checks so valid code
+    # indentation, ASCII diagrams, or repeated numeric tokens are never wiped.
+    prose_only = re.sub(r"```.*?```", " ", response, flags=re.S)
+
     # Check for excessive gibberish repetition (e.g., "aaaaaaaaaaa"), while
     # allowing legitimate digits (e.g., IEEE-754 "0.30000000000000004"),
     # whitespace indentation, and Markdown dividers ("-----------").
-    if re.search(r"([^\s\d\-=_*`~#.|])\1{10,}", response):
+    if re.search(r"([^\s\d\-=_*`~#.|])\1{10,}", prose_only):
         return "I apologize, I seem to have generated an invalid response. Could you try asking again?"
 
-    # Check for excessive word repetition
-    words = response.split()
+    # Catch degenerate n-gram phrase loops (same 3-6 word phrase repeated 4+ times).
+    if re.search(r"\b(\w+(?:\s+\w+){2,5})\b(?:\s+\1){3,}", prose_only, re.I):
+        return "I apologize, I seem to have generated an invalid response. Could you try asking again?"
+
+    # Check for excessive consecutive word repetition in prose
+    words = prose_only.split()
     if len(words) > 5:
-        # Count consecutive repeated words
         max_consecutive = 1
         current_consecutive = 1
         for i in range(1, len(words)):

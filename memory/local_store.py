@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import sqlite3
 import threading
@@ -415,32 +414,10 @@ def get_external_id(internal_id: str, channel: str) -> str | None:
         return str(row["external_id"]) if row else None
 
 
-_OFF_THE_RECORD_SESSION = re.compile(
-    r"\b(?:do\s+not|don't|dont|never)\s+(?:save|store|remember|memorize)\b|"
-    r"\boff\s+the\s+record\b",
-    re.I,
-)
-_SESSION_SECRET_TOKEN = re.compile(
-    r"-----BEGIN [A-Z ]+PRIVATE KEY-----.*?-----END [A-Z ]+PRIVATE KEY-----|"
-    r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_-]{16,}|"
-    r"xox[baprs]-[A-Za-z0-9_-]{16,})\b|"
-    r"\b(?:\d{4}[-\s]){3}\d{4}\b",
-    re.S,
-)
-
-
-def _sanitize_session_content(role: str, content: str) -> str | None:
-    """Block off-the-record user secrets and redact high-risk credentials in session logs."""
-    text = str(content or "")
-    if str(role).casefold() == "user" and _OFF_THE_RECORD_SESSION.search(text):
-        return None
-    if _SESSION_SECRET_TOKEN.search(text):
-        text = _SESSION_SECRET_TOKEN.sub("[REDACTED_SECRET]", text)
-    return text
-
-
 def add_message(platform: str, internal_id: str, role: str, content: str) -> None:
-    sanitized = _sanitize_session_content(role, content)
+    from agent.turn_envelope import sanitize_for_session_storage
+
+    sanitized = sanitize_for_session_storage(role, content)
     if sanitized is None:
         return
     with _LOCK, _managed_connection() as conn:

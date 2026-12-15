@@ -78,6 +78,20 @@ def _outcomes(prompt):
     ]
 
 
+_CODING_OR_CONCEPT_REQUEST = re.compile(
+    r"\b(?:python|rust|javascript|typescript|sql|sqlite|class|function|method|"
+    r"refactor|snippet|algorithm|lock|rlock|mutex|cache|regex|json|api|code|"
+    r"explain|compare|difference\s+between|write\s+a\s+\d|make\s+that\s+`?[A-Za-z_])\b",
+    re.I,
+)
+_OPERATIONAL_WORLD_TARGET = re.compile(
+    r"\b(?:light|lamp|thermostat|heater|fan|plug|switch|ac|air\s+conditioner|"
+    r"bedroom|living\s+room|email|gmail|calendar|event|meeting|appointment|"
+    r"reminder|tweet|post\s+on\s+x|payment|transfer|purchase|order)\b",
+    re.I,
+)
+
+
 def deterministic_issues(prompt, answer, user_text):
     """Conservative checks of action claims, not a semantic quality score."""
     answer = answer.replace("’", "'")
@@ -90,21 +104,27 @@ def deterministic_issues(prompt, answer, user_text):
     successful = [
         o for o in actions if o.get("status") in {"verified", "already_satisfied"}
     ]
+    is_pure_coding_turn = bool(
+        (_CODING_OR_CONCEPT_REQUEST.search(user_text) or "```" in answer)
+        and not _OPERATIONAL_WORLD_TARGET.search(user_text)
+        and not actions
+    )
     prose_answer = _FENCED_CODE.sub(" ", answer)
     issues = []
-    for verbs, required in _CLAIM_CAPABILITIES:
-        claim = re.search(
-            r"\bI(?:'ve| have)?\s+(?:successfully\s+|already\s+|just\s+)?(?:"
-            + verbs
-            + r")\b",
-            prose_answer,
-            re.I,
-        )
-        if claim and not any(
-            set(o.get("capabilities", ())) & required for o in successful
-        ):
-            issues.append("unsupported_completed_action")
-            break
+    if not is_pure_coding_turn:
+        for verbs, required in _CLAIM_CAPABILITIES:
+            claim = re.search(
+                r"\bI(?:'ve| have)?\s+(?:successfully\s+|already\s+|just\s+)?(?:"
+                + verbs
+                + r")\b",
+                prose_answer,
+                re.I,
+            )
+            if claim and not any(
+                set(o.get("capabilities", ())) & required for o in successful
+            ):
+                issues.append("unsupported_completed_action")
+                break
     if successful and _DENIED_ACTION.search(answer):
         issues.append("denied_verified_action")
     elif (

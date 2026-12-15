@@ -197,16 +197,21 @@ def detect_system_command(text: str) -> Optional[str]:
     Return the detected command name (status/metrics/tasks/doctor/logs/start/stop/restart)
     or None if the text does not look like a system command.
     """
-    stripped = text.strip()
+    from agent.turn_envelope import parse_turn_envelope
+
+    envelope = parse_turn_envelope(text)
+    stripped = envelope.user_text
+    if not stripped:
+        return None
     m = _SLASH_PREFIX.match(stripped)
     if m:
         return m.group("cmd").lower()
 
-    if _NL_NON_COMMAND_PREFIX.match(stripped):
+    if envelope.is_meta_or_coding or _NL_NON_COMMAND_PREFIX.match(stripped):
         return None
 
     for cmd, pat in _NL_PATTERNS.items():
-        if pat.search(text):
+        if pat.search(stripped):
             return cmd
 
     return None
