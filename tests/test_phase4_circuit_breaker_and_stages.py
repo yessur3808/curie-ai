@@ -236,13 +236,14 @@ class TestFindInfoCircuitBreakersAndSearxng:
         ):
             asyncio.run(find_info_mod.find_info("test 1"))
             asyncio.run(find_info_mod.find_info("test 2"))
-            assert analyze_calls == 2
+            asyncio.run(find_info_mod.find_info("test 3"))
+            assert analyze_calls == 3
             assert get_circuit_breaker("scrape:huge.example.com").state == "open"
 
-            # 3rd call fast-fails without calling analyze_webpage
-            res3 = asyncio.run(find_info_mod.find_info("test 3"))
-            assert analyze_calls == 2
-            assert "couldn't find any sources" in res3.lower()
+            # 4th call fast-fails without calling analyze_webpage
+            res4 = asyncio.run(find_info_mod.find_info("test 4"))
+            assert analyze_calls == 3
+            assert "couldn't find any sources" in res4.lower()
 
 
 class TestDecomposedWorkflowStages:

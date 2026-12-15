@@ -818,7 +818,7 @@ async def find_info(query, *, return_metadata: bool = False):
         domain = urlparse(url).netloc
         host_breaker = get_circuit_breaker(
             f"scrape:{domain or url}",
-            failure_threshold=2,
+            failure_threshold=3,
             recovery_timeout_seconds=300.0,
         )
         if not host_breaker.allow_request():
