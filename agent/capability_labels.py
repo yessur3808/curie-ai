@@ -29,6 +29,7 @@ INTERNAL_TOOL_LABELS: dict[str, str] = {
     "x_dm_send": "X messages",
     "x_search": "X search",
     "x_timeline": "X timeline",
+    "market_research": "Market research and option analysis",
     "schwab_portfolio": "Charles Schwab portfolio",
     "reminder_create": "reminders",
     "reminder_list": "reminders",

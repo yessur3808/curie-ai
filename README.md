@@ -304,6 +304,10 @@ Bot:   ⚖️ Unit Conversion (Mass):
 
 ## 🤖 AI Assistant Capabilities
 
+[Market research](docs/MARKET_RESEARCH.md) supports stock and ETF comparisons,
+option chains and hypothetical long call or put payoffs. Try `/market SPY QQQ`
+or `/options put 100 2 90`. No brokerage connection is required.
+
 ### What C.U.R.I.E. Can Do
 
 | Category | Capability |

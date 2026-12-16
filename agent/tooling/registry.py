@@ -67,6 +67,11 @@ def _schema_for(name: str) -> Mapping[str, Any]:
             "properties": {"query": {"type": "string"}},
             "required": ["query"],
         },
+        "market_research": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
         "calculator": {
             "type": "object",
             "properties": {"query": {"type": "string"}},
@@ -729,6 +734,7 @@ def _build_runtime_registry() -> ToolRegistry:
     from agent.tooling.observatory_tool import ObservatoryProjectAnalyticsTool
     from agent.tooling.weather_tool import WeatherTool
     from agent.tooling.memory_tool import MemorySearchTool
+    from agent.tooling.market_research import MarketResearchTool
     from agent.tooling.schwab_tool import SchwabPortfolioTool
     from services.observatory_analytics import observatory_analytics_available
 
@@ -762,6 +768,15 @@ def _build_runtime_registry() -> ToolRegistry:
             ),
             resource_policy=ResourcePolicy(timeout_seconds=5, concurrency_limit=4),
             tags=("memory", "personal", "search", "read"),
+        ),
+        definition(
+            MarketResearchTool(),
+            description="Read price history, trend and risk for stocks, ETFs and funds with /market SYMBOL [SYMBOL ...]. Use /options SYMBOL for option chains (owner token or historical AAPL demo), /options call|put STRIKE PREMIUM FINAL_PRICE for hypothetical long payoff. No account access or trading.",
+            examples=("/market SPY QQQ", "Research NVDA stock", "/options AAPL"),
+            resource_policy=ResourcePolicy(
+                timeout_seconds=12, concurrency_limit=3, network=True
+            ),
+            tags=("markets", "stocks", "options", "etf", "read"),
         ),
         definition(
             SchwabPortfolioTool(),
