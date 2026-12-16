@@ -46,7 +46,9 @@ def test_turn_envelope_separates_all_attachment_formats_cleanly():
 
 def test_centralized_privacy_and_mongo_session_redaction():
     assert is_off_the_record("off the record: vault code 9912")
-    fake_sk = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    fake_sk = (
+        "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"  # pragma: allowlist secret
+    )
     fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
     assert contains_secret(f"token {fake_sk}")
     assert (
@@ -65,7 +67,7 @@ def test_centralized_privacy_and_mongo_session_redaction():
     sm.add_message("telegram", "u1", "user", "off the record: secret 777")
     sm._col.update_one.assert_not_called()
 
-    fake_ghp = "ghp_" + "1234567890abcdef" * 2 + "1234"
+    fake_ghp = "ghp_" + "1234567890abcdef" * 2 + "1234"  # pragma: allowlist secret
     sm.add_message(
         "telegram",
         "u1",
@@ -119,7 +121,7 @@ def test_session_metadata_and_dedupe_cache_redact_secrets():
     from agent.workflow_caches import MessageDedupeCache
     from memory import local_store
 
-    secret = "sk-" + "proj-" + "TestSecretKey9876543210abcd"
+    secret = "sk-" + "proj-" + "TestSecretKey9876543210abcd"  # pragma: allowlist secret
     local_store.set_session_metadata(
         "telegram", "u-sec", "dialogue_state_v2", {"topic": f"key {secret}"}
     )

@@ -89,6 +89,7 @@ def test_time_and_data_unit_conversions_work():
     assert data_res is not None and data_res["converted_value"] == 2048.0
 
 
+@pytest.mark.security
 @pytest.mark.asyncio
 async def test_memory_search_tool_is_registered_and_owner_scoped(isolated_wave_c):
     cap = get_runtime_registry().get("memory_search")
@@ -114,6 +115,7 @@ async def test_memory_search_tool_is_registered_and_owner_scoped(isolated_wave_c
     assert "640" not in res_other.text
 
 
+@pytest.mark.security
 @pytest.mark.asyncio
 async def test_bounded_read_agent_executes_read_tools_and_blocks_mutations():
     calls = []

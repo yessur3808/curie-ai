@@ -89,6 +89,13 @@ def test_startup_registers_commands_before_unknown_command_fallback(monkeypatch)
 def test_startup_publishes_concise_menu_even_without_startup_notification(monkeypatch):
     monkeypatch.setenv("NOTIFY_MASTER_ON_STARTUP", "false")
     monkeypatch.setattr(telegram, "_runtime", telegram.TelegramRuntime())
+    monkeypatch.setattr(
+        telegram,
+        "BotCommand",
+        lambda command, description: SimpleNamespace(
+            command=command, description=description
+        ),
+    )
     bot = SimpleNamespace(set_my_commands=AsyncMock(), send_message=AsyncMock())
     asyncio.run(telegram.notify_master_awake(SimpleNamespace(bot=bot)))
     published = bot.set_my_commands.await_args.args[0]

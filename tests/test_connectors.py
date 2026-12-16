@@ -64,7 +64,7 @@ class TestTelegramGetInternalId:
         mock_um.get_or_create_user_internal_id.assert_called_once_with(
             channel="telegram",
             external_id=12345,
-            secret_username="telegram_12345",
+            secret_username="telegram_12345",  # pragma: allowlist secret
             updated_by="telegram_bot",
         )
 
@@ -108,7 +108,7 @@ class TestDiscordGetInternalId:
         mock_um.get_or_create_user_internal_id.assert_called_once_with(
             channel="discord",
             external_id="99",
-            secret_username="discord_99",
+            secret_username="discord_99",  # pragma: allowlist secret
             updated_by="discord_bot",
         )
 

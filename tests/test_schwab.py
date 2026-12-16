@@ -37,7 +37,7 @@ def configured(monkeypatch):
     for key, value in {
         "MASTER_USER_ID": "owner",
         "SCHWAB_CLIENT_ID": "test-key",
-        "SCHWAB_CLIENT_SECRET": "test-secret",
+        "SCHWAB_CLIENT_SECRET": "test-secret",  # pragma: allowlist secret
         "SCHWAB_REDIRECT_URI": "https://example.com/oauth/schwab/callback",
     }.items():
         monkeypatch.setenv(key, value)
@@ -143,7 +143,10 @@ async def test_oauth_state_single_use(configured, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,payload", [(403, {"secret": "private"}), (200, None)])
+@pytest.mark.parametrize(
+    "status,payload",
+    [(403, {"secret": "private"}), (200, None)],  # pragma: allowlist secret
+)
 async def test_provider_errors_are_safe(configured, monkeypatch, status, payload):
     monkeypatch.setattr(
         schwab,

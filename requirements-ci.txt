@@ -23,3 +23,7 @@ psutil==7.2.2
 
 # Bounded public AI-news XML feeds.
 defusedxml==0.7.1
+
+# Static/security scanners exercised by self-enhancement offline unit tests.
+flake8==7.2.0
+bandit==1.9.4

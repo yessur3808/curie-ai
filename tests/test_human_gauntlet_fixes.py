@@ -53,7 +53,7 @@ class TestMultiChannelAndVoiceIdentity:
         uid = UserManager.get_or_create_user_internal_id(
             channel="telegram",
             external_id="tg-alex",
-            secret_username="tg_alex",
+            secret_username="tg_alex",  # pragma: allowlist secret
             updated_by="test",
         )
         UserManager.add_platform_id(uid, "whatsapp", "wa-alex")

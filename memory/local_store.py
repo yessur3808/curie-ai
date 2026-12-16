@@ -15,7 +15,7 @@ import uuid
 
 _PATH = Path(os.getenv("CURIE_LOCAL_MEMORY_DB", ".curie_memory.sqlite3"))
 _LOCK = threading.RLock()
-_NATIVE_SCHEMA_READY: set[str] = set()
+_NATIVE_SCHEMA_READY: set[tuple[str, int]] = set()
 _PYTHON_SCHEMA_READY: set[tuple[str, int]] = set()
 _AUDIT_PRUNE_STATE: dict[str, tuple[int, float]] = {}
 
@@ -161,6 +161,7 @@ def _connect() -> sqlite3.Connection:
     from memory.schema_migrations import apply_migrations
 
     apply_migrations(conn)
+    conn.commit()
     try:
         inode = os.stat(resolved).st_ino
         if inode:
@@ -176,12 +177,22 @@ def _managed_read_connection():
     from services.runtime_kernel import persistence_connection, use_native
 
     if use_native():
-        schema_path = str(_PATH.resolve())
-        if schema_path not in _NATIVE_SCHEMA_READY:
+        resolved = _PATH.resolve()
+        try:
+            inode = os.stat(resolved).st_ino
+        except OSError:
+            inode = 0
+        schema_key = (str(resolved), inode)
+        if inode == 0 or schema_key not in _NATIVE_SCHEMA_READY:
             bootstrap = _connect()
             bootstrap.commit()
             bootstrap.close()
-            _NATIVE_SCHEMA_READY.add(schema_path)
+            try:
+                inode = os.stat(resolved).st_ino
+                if inode:
+                    _NATIVE_SCHEMA_READY.add((str(resolved), inode))
+            except OSError:
+                pass
         yield persistence_connection(_PATH)
         return
     connection = _connect()
@@ -199,12 +210,22 @@ def _managed_connection():
     if use_native():
         # Python migrations remain the compatibility authority. They run once
         # before Rust takes ownership of the process-resident connection.
-        schema_path = str(_PATH.resolve())
-        if schema_path not in _NATIVE_SCHEMA_READY:
+        resolved = _PATH.resolve()
+        try:
+            inode = os.stat(resolved).st_ino
+        except OSError:
+            inode = 0
+        schema_key = (str(resolved), inode)
+        if inode == 0 or schema_key not in _NATIVE_SCHEMA_READY:
             bootstrap = _connect()
             bootstrap.commit()
             bootstrap.close()
-            _NATIVE_SCHEMA_READY.add(schema_path)
+            try:
+                inode = os.stat(resolved).st_ino
+                if inode:
+                    _NATIVE_SCHEMA_READY.add((str(resolved), inode))
+            except OSError:
+                pass
         connection = persistence_connection(_PATH)
         with connection:
             yield connection

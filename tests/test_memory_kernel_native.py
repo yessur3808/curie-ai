@@ -210,3 +210,26 @@ def test_native_kernel_cache_metrics_are_exposed(monkeypatch):
     assert warm["cache_hits"] == len(memories)
     assert warm["kernel"]["active"] == "rust"
     assert warm["native_queries"] == 1
+
+
+def test_native_top_k_cosine_and_salience_score(monkeypatch):
+    from memory.hierarchy import native_salience_score, native_top_k_cosine_f32
+
+    monkeypatch.setenv("CURIE_MEMORY_KERNEL", "rust")
+    hits = native_top_k_cosine_f32(
+        [1.0, 0.0, 0.0],
+        ["r1", "r2", "r3"],
+        [0.1, 0.9, 0.0, 0.98, 0.2, 0.0, 0.6, 0.8, 0.0],
+        3,
+        top_k=2,
+        min_score=0.5,
+    )
+    assert hits is not None
+    assert hits[0][0] == "r2"
+    assert hits[1][0] == "r3"
+
+    fresh = native_salience_score(1.0, 0.0, 90.0, 0)
+    aged = native_salience_score(1.0, 90.0, 90.0, 0)
+    boosted = native_salience_score(1.0, 90.0, 90.0, 12)
+    assert fresh is not None and aged is not None and boosted is not None
+    assert fresh > aged and boosted > aged

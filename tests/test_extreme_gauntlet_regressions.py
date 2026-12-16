@@ -73,7 +73,9 @@ def test_session_store_blocks_off_the_record_and_redacts_secrets(tmp_path, monke
         "user",
         "off the record, don't store this: vault code is CanaryAlpha91",
     )
-    fake_sk = "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    fake_sk = (
+        "sk-" + "proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"  # pragma: allowlist secret
+    )
     local_store.add_message(
         "telegram",
         "owner-priv",

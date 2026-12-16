@@ -16,6 +16,7 @@ import pytest
 # ── #2A: Deterministic Math & Elapsed-Time Calculator ──────────────────────
 
 
+@pytest.mark.security
 class TestDeterministicCalculator:
     def test_multi_shift_elapsed_time_exact(self):
         from agent.tooling.math_tool import solve_deterministic_math
