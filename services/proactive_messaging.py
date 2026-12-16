@@ -1465,14 +1465,31 @@ class ProactiveMessagingService:
                 from services.self_enhancement import (
                     get_run_report,
                     render_enhancement_digest,
+                    self_enhancement as _se_svc,
                 )
 
                 report = get_run_report(str(internal_id), pending_enhancement)
                 if report is None:
                     raise LookupError("self-enhancement report not found")
+                # Drop stale reports from superseded commits or non-urgent tracking-only scans.
+                se_svc = getattr(self, "_self_enhancement", None) or _se_svc
+                head_res = se_svc._git("rev-parse", "HEAD")
+                current_head = (
+                    head_res["output"].strip().splitlines()[-1]
+                    if head_res.get("returncode") == 0 and head_res.get("output")
+                    else ""
+                )
+                report_sha = str(report.get("base_sha") or "").strip()
+                if current_head and report_sha and report_sha != current_head:
+                    raise LookupError("stale self-enhancement report from older commit")
+                if report.get("status") == "findings_tracked" and not (
+                    int((report.get("by_severity") or {}).get("high", 0))
+                    + int((report.get("by_severity") or {}).get("critical", 0))
+                ):
+                    raise LookupError("non-urgent findings_tracked report skipped")
                 message = render_enhancement_digest(report)
                 self._generation_reasons[str(internal_id)] = (
-                    "Continuous self-enhancement found actionable vulnerabilities/issues or prepared a verified patch."
+                    "Continuous self-enhancement prepared a verified fix or detected a high-severity issue."
                 )
                 self._generation_topics[str(internal_id)] = "Curie self-enhancement"
                 self._generation_enhancement_report_ids[str(internal_id)] = (

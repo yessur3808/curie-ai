@@ -971,12 +971,28 @@ class ChatWorkflow:
         # Deterministic control-plane handlers (extracted to workflow_controls.py).
         from agent.workflow_controls import dispatch_deterministic_controls
 
+        reply_to_text = str(normalized_input.get("reply_to_text") or "").strip()[:1000]
+        recent_assistant_texts: tuple[str, ...] = ()
+        if not user_text.lstrip().startswith("/"):
+            try:
+                sm_ctrl = get_session_manager()
+                recent_assistant_texts = tuple(
+                    str(m.get("content") or "")
+                    for m in reversed(sm_ctrl.get_history(platform, internal_id)[-10:])
+                    if str(m.get("role") or "").casefold() == "assistant"
+                    and str(m.get("content") or "").strip()
+                )[:5]
+            except Exception:
+                recent_assistant_texts = ()
+
         control_response = await dispatch_deterministic_controls(
             internal_id=str(internal_id),
             user_text=user_text,
             platform=str(platform),
             start_time=start_time,
             user_manager=UserManager,
+            reply_to_text=reply_to_text,
+            recent_assistant_messages=recent_assistant_texts,
         )
         if control_response is not None:
             return control_response
@@ -1369,6 +1385,12 @@ class ChatWorkflow:
                     else None
                 ),
             )
+
+            if reply_to_text:
+                user_profile = {
+                    **dict(user_profile or {}),
+                    "_reply_to_text": reply_to_text,
+                }
 
             # Build structured prompt — internal_id scopes the prompt cache per user
             with trace.stage("prompt"):
@@ -2711,6 +2733,16 @@ class ChatWorkflow:
                         lines.extend(cognitive_ctx.lines)
                 except Exception as exc:
                     logger.debug("Dynamic cognitive prompt context skipped: %s", exc)
+
+            quoted_reply = str((user_profile or {}).get("_reply_to_text") or "").strip()
+            if quoted_reply:
+                lines.append("\n[QUOTED MESSAGE THE USER REPLIED DIRECTLY TO]")
+                lines.append(f'"{quoted_reply[:500]}"')
+                lines.append(
+                    "- The user replied directly to this specific earlier message. "
+                    "Resolve words like 'this', 'these', or 'that' against THIS quoted "
+                    "message, not unrelated earlier messages."
+                )
 
             if history:
                 lines.append("\n[CONVERSATION HISTORY]")

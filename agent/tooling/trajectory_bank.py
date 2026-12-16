@@ -15,7 +15,7 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any, Sequence
+from typing import Sequence
 
 from agent.turn_envelope import contains_secret, is_off_the_record
 from memory.embeddings import (

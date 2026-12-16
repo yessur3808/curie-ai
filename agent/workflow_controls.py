@@ -35,6 +35,8 @@ async def dispatch_deterministic_controls(
     platform: str,
     start_time: float,
     user_manager: Any,
+    reply_to_text: str = "",
+    recent_assistant_messages: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Run deterministic control handlers in strict priority order.
 
@@ -158,11 +160,32 @@ async def dispatch_deterministic_controls(
         logger.debug("Could not process capability discovery: %s", exc)
 
     try:
-        from services.proactive_policy import handle_proactive_command
+        from services.ai_scout import controls as ai_scout_controls
+
+        scout_response = ai_scout_controls(owner, user_text)
+        if scout_response is not None:
+            return _reply(scout_response, "ai_scout_controls", start_time)
+    except Exception as exc:
+        logger.debug("Could not process AI scout controls: %s", exc)
+
+    try:
+        from services.proactive_policy import (
+            handle_proactive_command,
+            handle_targeted_brief_control,
+        )
 
         proactive_response = handle_proactive_command(owner, user_text)
         if proactive_response is not None:
             return _reply(proactive_response, "proactive_controls", start_time)
+
+        brief_response = handle_targeted_brief_control(
+            owner,
+            user_text,
+            reply_to_text=reply_to_text,
+            recent_assistant_messages=recent_assistant_messages,
+        )
+        if brief_response is not None:
+            return _reply(brief_response, "brief_controls", start_time)
     except Exception as exc:
         logger.debug("Could not process proactive controls: %s", exc)
 

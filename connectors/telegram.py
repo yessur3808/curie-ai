@@ -1004,6 +1004,8 @@ async def _process_and_reply(
     *,
     attachments: Optional[list[dict]] = None,
     force_voice: bool = False,
+    reply_to_text: str = "",
+    reply_to_from_bot: bool = False,
 ) -> None:
     normalized_input = {
         "platform": "telegram",
@@ -1015,6 +1017,14 @@ async def _process_and_reply(
         "internal_id": internal_id,
         "connector_account_id": os.getenv("TELEGRAM_BOT_USERNAME", "default"),
         "attachments": attachments or [],
+        **(
+            {
+                "reply_to_text": reply_to_text[:1000],
+                "reply_to_from_bot": bool(reply_to_from_bot),
+            }
+            if reply_to_text
+            else {}
+        ),
     }
     from memory.adaptation import apply_voice_modality_preference, text_reply_requested
 
@@ -1228,6 +1238,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # attachment. Re-download it for this turn instead of asking the model to
     # infer what “it” means from text-only history.
     replied = getattr(update.message, "reply_to_message", None)
+    replied_text = (
+        str(
+            getattr(replied, "text", None) or getattr(replied, "caption", None) or ""
+        ).strip()[:1000]
+        if replied
+        else ""
+    )
+    replied_from_bot = bool(
+        getattr(getattr(replied, "from_user", None), "is_bot", False)
+        if replied
+        else False
+    )
     replied_media = None
     replied_is_photo = False
     if replied:
@@ -1336,6 +1358,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         internal_id,
         attachments=attachment_descriptors,
         force_voice=bool(update.message.voice),
+        reply_to_text=replied_text,
+        reply_to_from_bot=replied_from_bot,
     )
 
 

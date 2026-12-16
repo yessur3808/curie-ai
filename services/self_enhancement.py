@@ -26,6 +26,7 @@ discovery-and-remediation loop:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections import Counter
 from datetime import datetime, timedelta
@@ -318,6 +319,7 @@ class SelfEnhancementService:
                             1500,
                         ),
                         "target_files": [rel],
+                        "line_number": int(line_no),
                         "auto_fixable": not _is_governance_path(rel),
                     }
                 )
@@ -440,6 +442,7 @@ class SelfEnhancementService:
                     "summary": f"{msg.strip()} at {rel}:{line_no}",
                     "evidence": f"{rel}:{line_no}: {code} {msg.strip()}",
                     "target_files": [rel],
+                    "line_number": int(line_no),
                     "auto_fixable": not _is_governance_path(rel),
                 }
             )
@@ -678,6 +681,8 @@ class SelfEnhancementService:
                 cur["evidence"] = raw.get("evidence") or cur.get("evidence") or ""
                 cur["summary"] = raw.get("summary") or cur.get("summary") or ""
                 cur["severity"] = raw.get("severity") or cur.get("severity") or "medium"
+                if raw.get("line_number"):
+                    cur["line_number"] = int(raw["line_number"])
                 if cur.get("status") == "resolved":
                     cur["status"] = (
                         "open" if raw.get("auto_fixable", True) else "needs_human"
@@ -738,39 +743,317 @@ class SelfEnhancementService:
 
     # ── Isolated Remediation & Multi-Gate Verification ────────────────────
 
-    def _propose(self, owner_id: str, request: str, worktree: Path) -> dict[str, Any]:
+    @staticmethod
+    def _build_proposal_from_edits(
+        worktree: Path,
+        edits_by_file: Mapping[str, str],
+        summary: str,
+        request: str,
+    ) -> dict[str, Any]:
+        files: list[dict[str, Any]] = []
+        diff_parts: list[str] = []
+        for raw_path, after in edits_by_file.items():
+            relative = _safe_relative_path(raw_path)
+            target = (worktree / relative).resolve()
+            target.relative_to(worktree.resolve())
+            existed = target.is_file()
+            before = target.read_text(encoding="utf-8") if existed else ""
+            if before == after:
+                continue
+            file_diff = "\n".join(
+                unified_diff(
+                    before.splitlines(),
+                    after.splitlines(),
+                    fromfile=f"a/{relative}",
+                    tofile=f"b/{relative}",
+                    lineterm="",
+                )
+            )
+            files.append(
+                {
+                    "path": relative,
+                    "existed": existed,
+                    "before": before,
+                    "after": after,
+                    "before_hash": hashlib.sha256(before.encode("utf-8")).hexdigest(),
+                }
+            )
+            if file_diff:
+                diff_parts.append(file_diff)
+        if not files:
+            raise ValueError("Surgical patch produced no textual changes")
+        return {
+            "root": str(worktree.resolve()),
+            "request": request[:4000],
+            "summary": summary[:600],
+            "files": files,
+            "diff": "\n\n".join(diff_parts),
+        }
+
+    @staticmethod
+    def _extract_finding_line_number(finding: Mapping[str, Any]) -> int:
+        raw = finding.get("line_number")
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        for field in (
+            finding.get("title"),
+            finding.get("evidence"),
+            finding.get("summary"),
+        ):
+            m = re.search(r"\.py:(\d+)\b", str(field or ""))
+            if m:
+                return int(m.group(1))
+        return 0
+
+    @staticmethod
+    def _deterministic_remediate_finding(
+        finding: Mapping[str, Any], worktree: Path
+    ) -> dict[str, Any] | None:
+        """AST-verified zero-hallucination micro-remediator for safe static findings."""
+        if str(finding.get("source") or "") != "flake8":
+            return None
+        rule = str(finding.get("rule") or "").upper()
+        if rule != "F401":
+            return None
+        targets = list(finding.get("target_files") or ())
+        if len(targets) != 1:
+            return None
+        relative = _safe_relative_path(str(targets[0]))
+        path = (worktree / relative).resolve()
+        if not path.is_file():
+            return None
+        evidence = str(finding.get("evidence") or "")
+        sym_match = re.search(r"'([^']+)'\s+imported\s+but\s+unused", evidence)
+        line_no = SelfEnhancementService._extract_finding_line_number(finding)
+        if not sym_match or line_no <= 0:
+            return None
+        unused_ref = sym_match.group(1).strip()
+        unused_leaf = unused_ref.rsplit(".", 1)[-1]
+
+        source = path.read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return None
+
+        target_node = None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                start = int(getattr(node, "lineno", 0))
+                end = int(getattr(node, "end_lineno", start))
+                if start <= line_no <= end:
+                    target_node = node
+                    break
+        if target_node is None:
+            return None
+
+        kept_aliases = []
+        removed = False
+        for alias in target_node.names:
+            bound_name = alias.asname or alias.name
+            full_name = (
+                f"{target_node.module}.{alias.name}"
+                if isinstance(target_node, ast.ImportFrom) and target_node.module
+                else alias.name
+            )
+            if (
+                bound_name == unused_leaf
+                or alias.name == unused_leaf
+                or full_name == unused_ref
+            ):
+                removed = True
+                continue
+            kept_aliases.append(alias)
+        if not removed:
+            return None
+
+        lines = source.splitlines(keepends=True)
+        start_idx = target_node.lineno - 1
+        end_idx = int(getattr(target_node, "end_lineno", target_node.lineno))
+        indent = re.match(r"^[ \t]*", lines[start_idx]).group(0)
+        newline = "\n" if lines[start_idx].endswith("\n") else ""
+
+        if not kept_aliases:
+            replacement_lines: list[str] = []
+        elif isinstance(target_node, ast.Import):
+            names_str = ", ".join(
+                f"{a.name} as {a.asname}" if a.asname else a.name for a in kept_aliases
+            )
+            replacement_lines = [f"{indent}import {names_str}{newline}"]
+        else:
+            dots = "." * int(getattr(target_node, "level", 0) or 0)
+            mod = target_node.module or ""
+            names_str = ", ".join(
+                f"{a.name} as {a.asname}" if a.asname else a.name for a in kept_aliases
+            )
+            replacement_lines = [
+                f"{indent}from {dots}{mod} import {names_str}{newline}"
+            ]
+
+        after = "".join([*lines[:start_idx], *replacement_lines, *lines[end_idx:]])
+        try:
+            ast.parse(after)
+        except SyntaxError:
+            return None
+        return SelfEnhancementService._build_proposal_from_edits(
+            worktree,
+            {relative: after},
+            f"Remove unused import '{unused_ref}' in {relative}:{line_no}",
+            f"Remove unused import {unused_ref} at {relative}:{line_no}",
+        )
+
+    @staticmethod
+    def _focused_file_excerpt(path: Path, line_number: int, *, radius: int = 45) -> str:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        total = len(lines)
+        if total <= 140:
+            return "\n".join(f"{i:4d}: {ln}" for i, ln in enumerate(lines, 1))
+        header_end = min(35, total)
+        win_start = max(1, (line_number or 1) - radius)
+        win_end = min(total, (line_number or 1) + radius)
+        out = [f"{i:4d}: {lines[i - 1]}" for i in range(1, header_end + 1)]
+        if win_start > header_end + 1:
+            out.append(f"... ({win_start - header_end - 1} lines omitted) ...")
+        start_at = max(header_end + 1, win_start)
+        for i in range(start_at, win_end + 1):
+            out.append(f"{i:4d}: {lines[i - 1]}")
+        if win_end < total:
+            out.append(f"... ({total - win_end} trailing lines omitted) ...")
+        return "\n".join(out)
+
+    def _propose_surgical_edit(
+        self,
+        finding: Mapping[str, Any],
+        request: str,
+        worktree: Path,
+    ) -> dict[str, Any]:
+        """Generate minimal search-and-replace edits over focused file excerpts (never full-file rewrites)."""
+        from llm.chat_prompt import ChatPrompt
+        from llm.manager import ask_llm
+
+        targets = [
+            _safe_relative_path(str(t))
+            for t in list(finding.get("target_files") or ())[:3]
+            if str(t).strip()
+        ]
+        line_no = self._extract_finding_line_number(finding)
+        excerpts: list[str] = []
+        for rel in targets:
+            full = (worktree / rel).resolve()
+            if full.is_file():
+                excerpts.append(
+                    f"=== {rel} ===\n" f"{self._focused_file_excerpt(full, line_no)}"
+                )
+        context_block = "\n\n".join(excerpts)[:12000]
+
+        prompt_text = (
+            "You are a surgical Python code fixer. Return ONLY a single JSON object:\n"
+            '{"summary": "short description", "edits": [{"path": "relative/path.py", '
+            '"target": "exact contiguous lines from the file (WITHOUT line numbers)", '
+            '"replacement": "exact replacement lines"}]}\n'
+            "Rules:\n"
+            "- Include ONLY the minimal localized lines needed to fix the issue (never rewrite the whole file).\n"
+            "- Copy 'target' verbatim from the file (strip the leading '  123: ' line number prefix) with enough surrounding lines to be unique.\n"
+            "- Never add secrets, .env changes, or weaken security/governance policies.\n\n"
+            f"Task:\n{request}\n\n"
+            f"Target file excerpts (line numbers are for reference only — omit them in JSON):\n{context_block}\n"
+        )
+        prompt = ChatPrompt(
+            prompt_text,
+            [{"role": "user", "content": prompt_text}],
+            json_output=True,
+        )
+        raw = ask_llm(prompt, role="coding", temperature=0.1, max_tokens=1800)
+        start = raw.find("{")
+        if start < 0:
+            raise ValueError("The coding model did not return a JSON edit object")
+        payload, _ = json.JSONDecoder().raw_decode(raw[start:])
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid surgical edit JSON payload")
+        raw_edits = payload.get("edits")
+        if not isinstance(raw_edits, list) or not 1 <= len(raw_edits) <= 10:
+            raise ValueError("Surgical proposal must contain 1 to 10 localized edits")
+
+        updated_files: dict[str, str] = {}
+        for edit in raw_edits:
+            if not isinstance(edit, Mapping):
+                raise ValueError("Invalid edit entry in surgical proposal")
+            rel = _safe_relative_path(str(edit.get("path") or ""))
+            target_str = str(edit.get("target") or "")
+            repl_str = str(edit.get("replacement") or "")
+            if not target_str:
+                raise ValueError("Surgical edit target cannot be empty")
+            if rel not in updated_files:
+                full = (worktree / rel).resolve()
+                full.relative_to(worktree.resolve())
+                if not full.is_file():
+                    raise ValueError(f"Target file does not exist: {rel}")
+                updated_files[rel] = full.read_text(encoding="utf-8")
+            current = updated_files[rel]
+            occurrences = current.count(target_str)
+            if occurrences != 1:
+                raise ValueError(
+                    f"Surgical edit target matched {occurrences} times in {rel} (must match exactly once)"
+                )
+            updated_files[rel] = current.replace(target_str, repl_str, 1)
+
+        summary = str(payload.get("summary") or finding.get("title") or "Surgical fix")
+        return self._build_proposal_from_edits(
+            worktree, updated_files, summary, request
+        )
+
+    def _propose(
+        self,
+        owner_id: str,
+        request: str,
+        worktree: Path,
+        *,
+        finding: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self._proposer is not None:
             proposal = self._proposer(request, worktree)
         else:
-            from agent.tooling.project_tools import _propose_project_change
-            from services.resource_governor import resource_governor
-            from services.self_diagnostics import diagnostic_monitor
+            proposal = (
+                self._deterministic_remediate_finding(finding, worktree)
+                if finding is not None
+                else None
+            )
+            if proposal is None:
+                from services.resource_governor import resource_governor
+                from services.self_diagnostics import diagnostic_monitor
 
-            decision = resource_governor.admit(
-                "self_enhancement",
-                owner_id,
-                6000,
-                preferred_model=os.getenv("LLM_CODING_MODEL", ""),
-                fallback_model=os.getenv("LLM_GENERAL_MODEL", ""),
-                diagnostics=diagnostic_monitor.snapshot(owner_id=owner_id, limit=50),
-            )
-            if not decision.allowed:
-                raise RuntimeError(
-                    f"Self-enhancement paused by resource governor: {decision.reason}"
+                decision = resource_governor.admit(
+                    "self_enhancement",
+                    owner_id,
+                    3000,
+                    preferred_model=os.getenv("LLM_CODING_MODEL", ""),
+                    fallback_model=os.getenv("LLM_GENERAL_MODEL", ""),
+                    diagnostics=diagnostic_monitor.snapshot(
+                        owner_id=owner_id, limit=50
+                    ),
                 )
-            started = time.perf_counter()
-            proposal = _propose_project_change(request, worktree)
-            generated_tokens = sum(
-                len(str(item.get("after") or "").split())
-                for item in list(proposal.get("files") or ())
-            )
-            resource_governor.record(
-                "self_enhancement",
-                owner_id,
-                tokens=max(1, int(generated_tokens * 1.33)),
-                wall_seconds=time.perf_counter() - started,
-                model=decision.model or "coding-role",
-            )
+                if not decision.allowed:
+                    raise RuntimeError(
+                        f"Self-enhancement paused by resource governor: {decision.reason}"
+                    )
+                started = time.perf_counter()
+                proposal = self._propose_surgical_edit(finding or {}, request, worktree)
+                generated_tokens = sum(
+                    len(str(item.get("after") or "").split())
+                    for item in list(proposal.get("files") or ())
+                )
+                resource_governor.record(
+                    "self_enhancement",
+                    owner_id,
+                    tokens=max(1, min(generated_tokens, 2400)),
+                    wall_seconds=time.perf_counter() - started,
+                    model=decision.model or "coding-role",
+                )
 
         files = list(proposal.get("files") or ())
         if not 1 <= len(files) <= 5:
@@ -968,7 +1251,7 @@ class SelfEnhancementService:
             "credentials, .env, governance/security policies, or weaken tests.\n\n"
             f"Evidence:\n{_safe_output(str(finding.get('evidence') or ''), 5000)}"
         )
-        proposal = self._propose(owner_id, request, worktree)
+        proposal = self._propose(owner_id, request, worktree, finding=finding)
         from agent.tooling.project_tools import _apply_project_proposal
 
         _apply_project_proposal(proposal, worktree)
@@ -1128,17 +1411,20 @@ class SelfEnhancementService:
                             target["status"] = "needs_human"
                         target["last_note"] = note
                         self._save_finding(owner_id, target)
+                        high_crit = report["by_severity"].get("high", 0) + report[
+                            "by_severity"
+                        ].get("critical", 0)
                         report.update(
                             {
                                 "status": "findings_tracked",
-                                "actionable": new_count > 0
-                                or report["by_severity"].get("high", 0)
-                                + report["by_severity"].get("critical", 0)
-                                > 0,
+                                # Only interrupt the owner proactively for verified patches
+                                # or genuinely new high/critical issues — never failed drafts.
+                                "actionable": bool(high_crit > 0 and new_count > 0),
                                 "summary": (
                                     f"Tracked {len(active_backlog)} active finding(s) "
                                     f"({new_count} new, {resolved_count} resolved). "
-                                    f"Attempt on '{target['title']}' did not pass verification: {note}"
+                                    f"Auto-fix for '{target['title']}' did not pass verification yet "
+                                    "and stays in the backlog."
                                 ),
                             }
                         )
@@ -1149,7 +1435,7 @@ class SelfEnhancementService:
                     report.update(
                         {
                             "status": "findings_tracked",
-                            "actionable": new_count > 0 or high_crit > 0,
+                            "actionable": bool(high_crit > 0 and new_count > 0),
                             "summary": (
                                 f"Scan complete: {len(active_backlog)} active finding(s) "
                                 f"({new_count} new, {resolved_count} resolved; "

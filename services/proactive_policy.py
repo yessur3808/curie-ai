@@ -483,3 +483,216 @@ def handle_proactive_command(internal_id: str, text: str) -> str | None:
             f"{', '.join(cfg['delivery_channels']) or 'identity-linked default'}."
         )
     return "Use /proactive, enable, disable, mode quiet|balanced|companion, concierge on|off, categories help assist ease fun companion, snooze 1d, exclude <topic>, channel <name>, or why."
+
+
+# ── Targeted Natural-Language Brief / Discovery Controls ──────────────────
+
+_BRIEF_STOP_INTENT_RE = re.compile(
+    r"\b(?:stop|pause|disable|turn\s+off|mute|cancel|unsubscribe\s+from|"
+    r"no\s+more|don['’]t\s+(?:send|want|need)|do\s+not\s+(?:send|want|need)|"
+    r"quit\s+sending|enough\s+(?:with|of))\b",
+    re.I,
+)
+_BRIEF_RESUME_INTENT_RE = re.compile(
+    r"\b(?:resume|re-?enable|turn\s+(?:back\s+)?on|enable|start\s+sending(?:\s+again)?|"
+    r"bring\s+back|unpause)\b",
+    re.I,
+)
+_DEMONSTRATIVE_RE = re.compile(r"\b(?:these|those|this|them)\b", re.I)
+
+# Ordered stream specs: (stream_id, profile_flag, human_label, explicit_text_re, message_signature_re)
+_BRIEF_STREAMS: tuple[tuple[str, str, str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "ai_scout",
+        "ai_scout_enabled",
+        "Curie's discoveries (AI & tech picks)",
+        re.compile(
+            r"\b(?:discover(?:y|ies)|tech\s+picks?|tech\s+espresso|ai\s+scout|"
+            r"ai\s+updates?|ai\s+discover(?:y|ies)|curie['’]?s\s+discover(?:y|ies))\b",
+            re.I,
+        ),
+        re.compile(
+            r"curie['’]?s\s+(?:discoveries|tech\s+picks)|tech\s+espresso|"
+            r"source\s+announcement|unverified\s+x\s+lead|not\s+independently\s+tested",
+            re.I,
+        ),
+    ),
+    (
+        "morning_weather",
+        "morning_weather_enabled",
+        "morning weather briefs",
+        re.compile(
+            r"\b(?:morning\s+weather|weather\s+(?:briefs?|updates?|alerts?|reports?)|"
+            r"daily\s+weather|forecasts?|weather)\b",
+            re.I,
+        ),
+        re.compile(
+            r"bonjour,\s*hong\s+kong|jacket\s+verdict|umbrella\s+verdict|"
+            r"light\s+jacket\s+weather|the\s+sky\s+has\s+submitted\s+its\s+plans|"
+            r"open-meteo\s+forecast|hong\s+kong\s+observatory",
+            re.I,
+        ),
+    ),
+    (
+        "portfolio_briefs",
+        "portfolio_briefs_enabled",
+        "portfolio analytics briefs",
+        re.compile(
+            r"\b(?:portfolio\s+(?:briefs?|updates?|analytics?)|website\s+analytics?|"
+            r"ga4\s+(?:briefs?|updates?))\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:portfolio\s+analytics|curie\s+observatory|ga4|page\s+views?)\b",
+            re.I,
+        ),
+    ),
+    (
+        "self_enhancement",
+        "self_enhancement_enabled",
+        "self-enhancement reports",
+        re.compile(
+            r"\b(?:self[- ]?enhancement(?:\s+(?:reports?|alerts?|updates?|scans?))?|"
+            r"findings\s+tracked)\b",
+            re.I,
+        ),
+        re.compile(
+            r"curie\s+self-enhancement|use\s+/enhance\s+list",
+            re.I,
+        ),
+    ),
+    (
+        "autonomous_news",
+        "autonomous_news_enabled",
+        "autonomous news updates",
+        re.compile(
+            r"\b(?:news\s+(?:briefs?|updates?|digest)|daily\s+news|autonomous\s+news)\b",
+            re.I,
+        ),
+        re.compile(
+            r"multiple\s+independent\s+outlets|autonomous\s+news|regional\s+news",
+            re.I,
+        ),
+    ),
+)
+
+_KEEP_EXCLUSION_RE = re.compile(
+    r"\b(?:keep|not|except|still\s+want|leave)\s+(?:the\s+|my\s+)?"
+    r"(?P<kept>weather|discover(?:y|ies)|tech\s+picks?|portfolio|news|self[- ]?enhancement)\b",
+    re.I,
+)
+
+
+def _classify_stream_from_message(message_text: str) -> str | None:
+    sample = str(message_text or "").strip()
+    if not sample:
+        return None
+    for stream_id, _, _, _, sig_re in _BRIEF_STREAMS:
+        if sig_re.search(sample):
+            return stream_id
+    return None
+
+
+def _explicit_streams_in_text(text: str) -> list[str]:
+    kept_streams: set[str] = set()
+    for m in _KEEP_EXCLUSION_RE.finditer(text):
+        kept_frag = m.group("kept")
+        for stream_id, _, _, exp_re, _ in _BRIEF_STREAMS:
+            if exp_re.search(kept_frag):
+                kept_streams.add(stream_id)
+    cleaned = _KEEP_EXCLUSION_RE.sub(" ", text)
+    matched: list[str] = []
+    for stream_id, _, _, exp_re, _ in _BRIEF_STREAMS:
+        if stream_id not in kept_streams and exp_re.search(cleaned):
+            matched.append(stream_id)
+    return matched
+
+
+def handle_targeted_brief_control(
+    internal_id: str,
+    text: str,
+    *,
+    reply_to_text: str = "",
+    recent_assistant_messages: tuple[str, ...] | list[str] = (),
+) -> str | None:
+    """Accurately stop or resume ONLY the specific brief/discovery stream requested.
+
+    Prevents conflating e.g. 'Curie's discoveries' (ai_scout) with morning weather
+    briefs, and mutates the actual persisted profile flag instead of letting the
+    LLM hallucinate an opt-out.
+    """
+    raw = str(text or "").strip()
+    if not raw or raw.startswith("/") or len(raw.split()) > 28:
+        return None
+
+    is_stop = bool(_BRIEF_STOP_INTENT_RE.search(raw))
+    is_resume = bool(_BRIEF_RESUME_INTENT_RE.search(raw)) and not is_stop
+    if not (is_stop or is_resume):
+        return None
+
+    # Ignore unrelated operational/chat commands ("stop the music", "turn off the lamp")
+    if re.search(
+        r"\b(?:light|lamp|plug|tv|music|fan|ac|heater|alarm|timer|reminder|task|bot)\b",
+        raw,
+        re.I,
+    ):
+        return None
+
+    targets = _explicit_streams_in_text(raw)
+
+    if not targets and _DEMONSTRATIVE_RE.search(raw):
+        # 1. Exact quoted Telegram/connector reply takes strict precedence.
+        quoted_stream = _classify_stream_from_message(reply_to_text)
+        if quoted_stream:
+            targets = [quoted_stream]
+        else:
+            # 2. Fall back ONLY to the single most recent brief/discovery message.
+            for msg in recent_assistant_messages:
+                stream_id = _classify_stream_from_message(msg)
+                if stream_id:
+                    targets = [stream_id]
+                    break
+
+    if not targets:
+        return None
+
+    by_id = {spec[0]: spec for spec in _BRIEF_STREAMS}
+    updates: dict[str, Any] = {}
+    labels: list[str] = []
+    target_val = False if is_stop else True
+    for sid in targets:
+        _, flag, label, _, _ = by_id[sid]
+        updates[flag] = target_val
+        labels.append(label)
+
+    # Clear legacy/hallucinated shadow keys so profile state stays consistent.
+    profile = UserManager.get_user_profile(internal_id) or {}
+    for stale_key in (
+        "weather_updates_disabled",
+        "news_updates_disabled",
+        "stop_weather_news_trigger",
+    ):
+        if stale_key in profile:
+            updates[stale_key] = False
+
+    UserManager.update_user_profile(internal_id, updates)
+
+    joined = " and ".join(labels)
+    if is_stop:
+        kept_note = ""
+        if (
+            "ai_scout" in targets
+            and "morning_weather" not in targets
+            and profile.get("morning_weather_enabled", False)
+        ):
+            kept_note = " Your morning weather briefs stay on."
+        elif (
+            "morning_weather" in targets
+            and "ai_scout" not in targets
+            and profile.get("ai_scout_enabled", False)
+        ):
+            kept_note = " Your other updates stay on."
+        else:
+            kept_note = " Your other updates remain unchanged."
+        return f"Stopped {joined}.{kept_note}"
+    return f"Resumed {joined}."
