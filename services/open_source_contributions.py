@@ -482,6 +482,8 @@ class OpenSourceContributionService:
         if last:
             try:
                 parsed = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
                 if now - parsed < timedelta(
                     hours=max(
                         6, float(profile.get("open_source_scan_interval_hours", 24))

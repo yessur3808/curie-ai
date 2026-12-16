@@ -142,11 +142,12 @@ if commands is not None:
             if message.author.bot:
                 return
 
-            # Process commands first
-            await self.process_commands(message)
-
-            # Only process non-command messages
-            if not message.content.startswith(self.command_prefix):
+            # Process registered commands first; unknown !-prefixed messages still
+            # fall through to normal chat instead of being silently dropped.
+            ctx = await self.get_context(message)
+            if ctx.valid:
+                await self.invoke(ctx)
+            else:
                 await self.handle_chat_message(message)
 
         async def handle_chat_message(self, message):
@@ -243,6 +244,18 @@ if commands is not None:
                 if not user_message:
                     return
 
+                # Forward quoted Discord reply context when available.
+                reply_to_text = ""
+                reply_to_from_bot = False
+                ref = getattr(message, "reference", None)
+                resolved_ref = getattr(ref, "resolved", None) if ref else None
+                if resolved_ref is not None:
+                    reply_to_text = str(
+                        getattr(resolved_ref, "content", "") or ""
+                    ).strip()[:1000]
+                    ref_author = getattr(resolved_ref, "author", None)
+                    reply_to_from_bot = bool(getattr(ref_author, "bot", False))
+
                 # Normalize to standard ChatWorkflow format
                 normalized_input = {
                     "platform": "discord",
@@ -254,6 +267,14 @@ if commands is not None:
                     "internal_id": internal_id,
                     "connector_account_id": str(getattr(self.user, "id", "default")),
                     "attachments": attachment_descriptors,
+                    **(
+                        {
+                            "reply_to_text": reply_to_text,
+                            "reply_to_from_bot": reply_to_from_bot,
+                        }
+                        if reply_to_text
+                        else {}
+                    ),
                 }
 
                 stream_editor = None
@@ -273,8 +294,9 @@ if commands is not None:
                             async def _edit_discord_preview(handle, preview_text: str):
                                 try:
                                     await handle.edit(content=preview_text[:1950])
+                                    return True
                                 except Exception:
-                                    pass
+                                    return False
 
                             stream_editor = ThrottledStreamEditor(
                                 _send_discord_preview,
@@ -293,12 +315,12 @@ if commands is not None:
                 # Send response (Discord has 2000 char limit)
                 response_text = result.get("text", "[Error: No response]")
 
-                if (
-                    stream_editor is not None
-                    and len(response_text) <= 1900
-                    and await stream_editor.finalize(response_text)
-                ):
-                    return
+                if stream_editor is not None:
+                    if len(response_text) <= 1900 and await stream_editor.finalize(
+                        response_text
+                    ):
+                        return
+                    await stream_editor.discard(lambda h: h.delete())
 
                 try:
                     from services.voice_delivery import (
@@ -372,7 +394,8 @@ if commands is not None:
         @bot.command(name="busy")
         async def busy_command(ctx):
             """Mark user as busy."""
-            set_busy_temporarily(ctx.author.id)
+            internal_id = get_internal_id(ctx.author.id, str(ctx.author))
+            set_busy_temporarily(ctx.author.id, internal_id=internal_id)
             await ctx.send(
                 "D'accord! I'll let you focus for a while. I'll check in again later, mon ami."
             )
@@ -380,7 +403,8 @@ if commands is not None:
         @bot.command(name="resume")
         async def resume_command(ctx):
             """Resume chat after being busy."""
-            clear_user_busy(ctx.author.id)
+            internal_id = get_internal_id(ctx.author.id, str(ctx.author))
+            clear_user_busy(ctx.author.id, internal_id=internal_id)
             await ctx.send("Bienvenue! I'm here and ready to chat again. 😊")
 
         @bot.command(name="identify")

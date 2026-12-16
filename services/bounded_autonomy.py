@@ -455,7 +455,11 @@ class BoundedAutonomyService:
         return report
 
     def run_cycle(
-        self, owner_id: str, profile: Mapping[str, Any] | None = None
+        self,
+        owner_id: str,
+        profile: Mapping[str, Any] | None = None,
+        *,
+        queue_proactive: bool = True,
     ) -> dict[str, Any]:
         """Run one non-overlapping cycle and persist its bounded evidence."""
         profile = dict(profile or UserManager.get_user_profile(owner_id) or {})
@@ -616,9 +620,9 @@ class BoundedAutonomyService:
                 "bounded_autonomy_last_run_at": saved["finished_at"],
                 "bounded_autonomy_last_status": saved["status"],
             }
-            if saved.get("actionable"):
+            if saved.get("actionable") and queue_proactive:
                 updates["bounded_autonomy_pending_report_id"] = saved["id"]
-            else:
+            elif not saved.get("actionable"):
                 # A clean later run supersedes an undelivered older alert.
                 updates["bounded_autonomy_pending_report_id"] = ""
             UserManager.update_user_profile(owner_id, updates)
@@ -633,7 +637,36 @@ class BoundedAutonomyService:
             return None
         pending = str(profile.get("bounded_autonomy_pending_report_id") or "")
         if pending:
-            return None
+            stale = False
+            pending_rep = get_report(str(owner_id), pending)
+            if pending_rep is None:
+                stale = True
+            else:
+                created = _parse_time(pending_rep.get("created_at"))
+                if created and _utcnow() - created > timedelta(hours=24):
+                    stale = True
+                head_res = self._git("rev-parse", "HEAD")
+                cur_head = (
+                    head_res["output"].strip().splitlines()[-1]
+                    if head_res.get("returncode") == 0 and head_res.get("output")
+                    else ""
+                )
+                rep_sha = str(pending_rep.get("base_sha") or "").strip()
+                if cur_head and rep_sha and rep_sha != cur_head:
+                    stale = True
+                if not stale and pending_rep.get("preview_id"):
+                    try:
+                        self.previews.load(
+                            str(owner_id), str(pending_rep["preview_id"])
+                        )
+                    except Exception:
+                        stale = True
+            if stale:
+                UserManager.update_user_profile(
+                    owner_id, {"bounded_autonomy_pending_report_id": ""}
+                )
+            else:
+                return None
         last = _parse_time(profile.get("bounded_autonomy_last_run_at"))
         interval = max(
             6.0, min(float(profile.get("bounded_autonomy_interval_hours", 24)), 168.0)
@@ -753,7 +786,13 @@ async def handle_bounded_autonomy_command(
         )
         return "Bounded autonomy is on: daily observe → reproduce → prepare → test. Applying any patch still needs your fresh approval."
     if lowered == "/autonomy off":
-        UserManager.update_user_profile(owner_id, {"bounded_autonomy_enabled": False})
+        UserManager.update_user_profile(
+            owner_id,
+            {
+                "bounded_autonomy_enabled": False,
+                "bounded_autonomy_pending_report_id": "",
+            },
+        )
         return "Bounded autonomy is off. Existing reports and previews remain reviewable until they expire."
     if lowered in {"/autonomy mode observe", "/autonomy mode prepare"}:
         prepare = lowered.endswith("prepare")
@@ -775,7 +814,9 @@ async def handle_bounded_autonomy_command(
         )
         return f"Bounded maintenance will run no more often than every {hours:g} hours."
     if lowered == "/autonomy run":
-        report = await asyncio.to_thread(bounded_autonomy.run_cycle, owner_id, profile)
+        report = await asyncio.to_thread(
+            bounded_autonomy.run_cycle, owner_id, profile, queue_proactive=False
+        )
         return render_report(report)
     if lowered == "/autonomy report":
         report = get_report(owner_id)

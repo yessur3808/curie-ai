@@ -173,7 +173,7 @@ def detect_anaphoric_read_followup(
             combined,
             available_tools=available_tools,
             min_score=0.66,
-            max_tools=3,
+            max_results=3,
         )
         for m in matches:
             if m.tool_name not in found:
@@ -186,6 +186,8 @@ def detect_anaphoric_read_followup(
 def should_invoke_read_loop(
     user_text: str,
     history: Sequence[Any] | None = None,
+    *,
+    owner_id: str = "",
 ) -> bool:
     """Return True for multi-domain read/synthesis asks (explicit or semantic, never mutations)."""
     from agent.intent_router import strip_untrusted_attachment_blocks
@@ -201,14 +203,14 @@ def should_invoke_read_loop(
     try:
         from agent.tooling.semantic_discovery import discover_semantic_tools
 
-        for match in discover_semantic_tools(text, min_score=0.68):
+        for match in discover_semantic_tools(text, min_score=0.68, owner_id=owner_id):
             matched_domains.add(match.domain)
         if len(matched_domains) < 2 and history and _ANAPHORIC_FOLLOWUP_RE.search(text):
             recent = _normalize_history_entries(history, max_turns=4, max_chars=200)
             recent_user = " ".join(msg for role, msg in recent if role == "user")
             if recent_user:
                 for match in discover_semantic_tools(
-                    f"{recent_user} {text}", min_score=0.68
+                    f"{recent_user} {text}", min_score=0.68, owner_id=owner_id
                 ):
                     matched_domains.add(match.domain)
     except Exception:

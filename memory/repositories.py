@@ -383,13 +383,27 @@ class ExternalProfileRepository:
                 continue
             with get_pg_conn() as conn:
                 cur = conn.cursor()
-                cur.execute(
-                    "SELECT telegram_id,discord_id,whatsapp_id,api_id FROM users WHERE internal_id=%s",
-                    (internal_id,),
-                )
+                try:
+                    cur.execute(
+                        "SELECT telegram_id,discord_id,whatsapp_id,slack_id,signal_id,api_id "
+                        "FROM users WHERE internal_id=%s",
+                        (internal_id,),
+                    )
+                except Exception:
+                    cur.execute(
+                        "SELECT telegram_id,discord_id,whatsapp_id,api_id FROM users WHERE internal_id=%s",
+                        (internal_id,),
+                    )
                 row = cur.fetchone()
             row = dict(row) if row else {}
-            for platform in ("telegram", "discord", "whatsapp", "api"):
+            for platform in (
+                "telegram",
+                "discord",
+                "whatsapp",
+                "slack",
+                "signal",
+                "api",
+            ):
                 values = row.get(f"{platform}_id") or []
                 if not isinstance(values, (list, tuple)):
                     values = [values]

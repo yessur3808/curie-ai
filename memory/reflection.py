@@ -9,11 +9,25 @@ embedding indexes fresh without interrupting active chat.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import os
+import threading
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+_OWNER_LOCKS_GUARD = threading.Lock()
+_OWNER_LOCKS: dict[str, threading.Lock] = {}
+_LAST_ATTEMPT_AT: dict[str, datetime] = {}
+
+
+def _owner_lock(owner_id: str) -> threading.Lock:
+    with _OWNER_LOCKS_GUARD:
+        lock = _OWNER_LOCKS.get(owner_id)
+        if lock is None:
+            lock = threading.Lock()
+            _OWNER_LOCKS[owner_id] = lock
+        return lock
 
 
 def _parse_iso(raw: str | None) -> datetime | None:
@@ -29,13 +43,18 @@ def _parse_iso(raw: str | None) -> datetime | None:
 def _reflection_due(owner_id: str, *, interval_hours: float) -> bool:
     from memory.personal_graph import PersonalMemoryGraph
 
+    now = datetime.now(timezone.utc)
     recent = PersonalMemoryGraph().list_reflections(owner_id, limit=1)
-    if not recent:
-        return True
-    last = _parse_iso(recent[0].created_at)
-    if last is None:
-        return True
-    return datetime.now(timezone.utc) - last >= timedelta(hours=interval_hours)
+    if recent:
+        last = _parse_iso(recent[0].created_at)
+        if last is not None and now - last < timedelta(hours=interval_hours):
+            return False
+    last_attempt = _LAST_ATTEMPT_AT.get(str(owner_id))
+    if last_attempt is not None and now - last_attempt < timedelta(
+        hours=interval_hours
+    ):
+        return False
+    return True
 
 
 def _deterministic_reflection(
@@ -259,7 +278,10 @@ def _sleep_consolidate_semantic_and_episodes(owner: str) -> dict[str, int]:
             try:
                 from memory.adaptive import record_memories
 
-                key = f"recurring_pattern_{abs(hash(summary_val.casefold())) % 100000}"
+                digest_id = hashlib.sha256(
+                    summary_val.casefold().encode("utf-8")
+                ).hexdigest()[:10]
+                key = f"recurring_pattern_{digest_id}"
                 record_memories(
                     owner,
                     {key: summary_val},
@@ -290,8 +312,24 @@ def run_owner_reflection(
         return {"ran": False, "reason": "empty_owner"}
 
     interval_hours = max(1.0, float(os.getenv("CURIE_REFLECTION_INTERVAL_HOURS", "12")))
-    if not force and not _reflection_due(owner, interval_hours=interval_hours):
-        return {"ran": False, "reason": "cooldown"}
+    lock = _owner_lock(owner)
+    if not lock.acquire(blocking=False):
+        return {"ran": False, "reason": "in_progress"}
+    try:
+        if not force and not _reflection_due(owner, interval_hours=interval_hours):
+            return {"ran": False, "reason": "cooldown"}
+        return _run_owner_reflection_locked(owner, period=period, llm_ask=llm_ask)
+    finally:
+        lock.release()
+
+
+def _run_owner_reflection_locked(
+    owner: str,
+    *,
+    period: str = "daily",
+    llm_ask: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    _LAST_ATTEMPT_AT[owner] = datetime.now(timezone.utc)
 
     from memory.personal_graph import PersonalMemoryGraph
     from memory.service import MemoryTier, get_memory_service

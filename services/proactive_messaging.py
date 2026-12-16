@@ -135,6 +135,44 @@ def _resolve_contact_channels(facts: dict) -> dict:
     }
 
 
+_REMINDER_WAKE_LOCK = threading.Lock()
+_REMINDER_WAKE_EVENTS: set[threading.Event] = set()
+
+
+def notify_reminder_scheduled() -> None:
+    """Wake any running ProactiveMessagingService loop so new reminders fire on time."""
+    with _REMINDER_WAKE_LOCK:
+        for ev in list(_REMINDER_WAKE_EVENTS):
+            ev.set()
+
+
+def _normalize_bandit_category(
+    topic: str = "",
+    *,
+    enhancement: bool = False,
+    autonomy: bool = False,
+    open_source: bool = False,
+    finding: bool = False,
+    open_loop: bool = False,
+) -> str:
+    if enhancement:
+        return "self_enhancement"
+    if autonomy:
+        return "bounded_autonomy"
+    if open_source:
+        return "open_source"
+    if open_loop:
+        return "open_loop"
+    if finding:
+        return "discovery"
+    low = str(topic or "").casefold()
+    if "deadline" in low or "reminder" in low or "agenda" in low:
+        return "deadline"
+    if "weather" in low or "portfolio" in low:
+        return "cross_signal"
+    return "check_in"
+
+
 class ProactiveMessagingService:
     """
     Service that sends proactive, caring check-in messages to users.
@@ -179,6 +217,8 @@ class ProactiveMessagingService:
         self._generation_autonomy_report_ids: dict[str, str] = {}
         self._generation_enhancement_report_ids: dict[str, str] = {}
         self._generation_open_loops: dict[str, tuple[str, str]] = {}
+        self._generation_bandit_categories: dict[str, str] = {}
+        self._wake_event = threading.Event()
         self._reflection_threads: dict[str, threading.Thread] = {}
         self._reflection_threads_lock = threading.Lock()
         self._research_threads: dict[str, threading.Thread] = {}
@@ -259,6 +299,9 @@ class ProactiveMessagingService:
         """Stop the proactive messaging service."""
         self.running = False
         self._stop_event.set()
+        self._wake_event.set()
+        with _REMINDER_WAKE_LOCK:
+            _REMINDER_WAKE_EVENTS.discard(self._wake_event)
         if getattr(self, "_assistant_background", None):
             self._assistant_background.stop()
         if self.thread:
@@ -276,36 +319,63 @@ class ProactiveMessagingService:
     def _run_service(self):
         """Main service loop that runs in background thread."""
         logger.info("ProactiveMessagingService loop started")
+        with _REMINDER_WAKE_LOCK:
+            _REMINDER_WAKE_EVENTS.add(self._wake_event)
 
         if self._stop_event.wait(self.startup_delay):
             return
 
-        while self.running:
-            try:
-                # Run async check in sync thread
-                asyncio.run(self._check_and_send_messages())
-            except Exception as e:
-                logger.error(f"Error in proactive messaging loop: {e}", exc_info=True)
+        try:
+            while self.running:
+                try:
+                    # Run async check in sync thread
+                    asyncio.run(self._check_and_send_messages())
+                except Exception as e:
+                    logger.error(
+                        f"Error in proactive messaging loop: {e}", exc_info=True
+                    )
 
-            delay = float(self.check_interval)
-            try:
-                from agent.task_engine import next_due, use_native
+                delay = float(self.check_interval)
+                try:
+                    from agent.task_engine import next_due, use_native
 
-                if use_native():
-                    candidates = [next_due("reminder"), next_due("proactive")]
-                    due = min(item for item in candidates if item is not None)
-                    remaining = (due - datetime.now(timezone.utc)).total_seconds()
-                    if remaining <= 0:
-                        # Avoid 4 Hz busy-spinning if an overdue item remained
-                        # unclaimed or failed during the tick that just ran.
-                        delay = min(delay, 10.0)
-                    else:
-                        delay = min(delay, max(0.5, remaining))
-            except (ValueError, RuntimeError):
-                pass
-            # Wait interruptibly so shutdown never blocks for a full interval.
-            if self._stop_event.wait(delay):
-                break
+                    if use_native():
+                        candidates = [next_due("reminder"), next_due("proactive")]
+                        due = min(item for item in candidates if item is not None)
+                        remaining = (due - datetime.now(timezone.utc)).total_seconds()
+                        if remaining <= 0:
+                            # Avoid 4 Hz busy-spinning if an overdue item remained
+                            # unclaimed or failed during the tick that just ran.
+                            delay = min(delay, 10.0)
+                        else:
+                            delay = min(delay, max(0.5, remaining))
+                except (ValueError, RuntimeError):
+                    pass
+                try:
+                    from memory.local_store import due_reminders
+
+                    upcoming_check = due_reminders(
+                        datetime.now(timezone.utc) + timedelta(seconds=delay)
+                    )
+                    if upcoming_check:
+                        earliest = min(doc["due_at"] for doc in upcoming_check)
+                        rem_s = (earliest - datetime.now(timezone.utc)).total_seconds()
+                        delay = min(delay, max(0.5, rem_s))
+                except Exception:
+                    pass
+                # Wait interruptibly so shutdown or newly scheduled reminders wake promptly.
+                self._wake_event.clear()
+                if self._stop_event.is_set():
+                    break
+                if self._wake_event.wait(delay):
+                    if self._stop_event.is_set():
+                        break
+                    continue
+                if self._stop_event.is_set():
+                    break
+        finally:
+            with _REMINDER_WAKE_LOCK:
+                _REMINDER_WAKE_EVENTS.discard(self._wake_event)
 
     async def _check_and_send_messages(self):
         """Check all users and send proactive messages / due reminders if appropriate."""
@@ -690,6 +760,9 @@ class ProactiveMessagingService:
 
     def _run_memory_reflection_owner(self, owner_id: str) -> None:
         try:
+            profile = UserManager.get_user_profile(owner_id) or {}
+            if profile.get("memory_enabled") is False:
+                return
             from memory.reflection import run_owner_reflection
 
             result = run_owner_reflection(owner_id, period="daily")
@@ -1462,6 +1535,8 @@ class ProactiveMessagingService:
         open_source_message = False
         if pending_enhancement:
             try:
+                if user_profile.get("self_enhancement_enabled") is False:
+                    raise LookupError("self-enhancement disabled by user")
                 from services.self_enhancement import (
                     get_run_report,
                     render_enhancement_digest,
@@ -1471,7 +1546,7 @@ class ProactiveMessagingService:
                 report = get_run_report(str(internal_id), pending_enhancement)
                 if report is None:
                     raise LookupError("self-enhancement report not found")
-                # Drop stale reports from superseded commits or non-urgent tracking-only scans.
+                # Drop stale reports from superseded commits, expired previews, or non-urgent tracking-only scans.
                 se_svc = getattr(self, "_self_enhancement", None) or _se_svc
                 head_res = se_svc._git("rev-parse", "HEAD")
                 current_head = (
@@ -1482,19 +1557,31 @@ class ProactiveMessagingService:
                 report_sha = str(report.get("base_sha") or "").strip()
                 if current_head and report_sha and report_sha != current_head:
                     raise LookupError("stale self-enhancement report from older commit")
+                if report.get("status") == "patch_ready" and report.get("preview_id"):
+                    try:
+                        se_svc.previews.load(
+                            str(internal_id), str(report["preview_id"])
+                        )
+                    except Exception as prev_exc:
+                        raise LookupError(
+                            "self-enhancement preview expired"
+                        ) from prev_exc
                 if report.get("status") == "findings_tracked" and not (
                     int((report.get("by_severity") or {}).get("high", 0))
                     + int((report.get("by_severity") or {}).get("critical", 0))
                 ):
                     raise LookupError("non-urgent findings_tracked report skipped")
-                message = render_enhancement_digest(report)
-                self._generation_reasons[str(internal_id)] = (
-                    "Continuous self-enhancement prepared a verified fix or detected a high-severity issue."
-                )
-                self._generation_topics[str(internal_id)] = "Curie self-enhancement"
-                self._generation_enhancement_report_ids[str(internal_id)] = (
-                    pending_enhancement
-                )
+                if not delivery_allowed(user_profile, "Curie self-enhancement", now)[0]:
+                    pending_enhancement = ""
+                else:
+                    message = render_enhancement_digest(report)
+                    self._generation_reasons[str(internal_id)] = (
+                        "Continuous self-enhancement prepared a verified fix or detected a high-severity issue."
+                    )
+                    self._generation_topics[str(internal_id)] = "Curie self-enhancement"
+                    self._generation_enhancement_report_ids[str(internal_id)] = (
+                        pending_enhancement
+                    )
             except Exception:
                 UserManager.update_user_profile(
                     internal_id, {"self_enhancement_pending_report_id": ""}
@@ -1502,19 +1589,47 @@ class ProactiveMessagingService:
                 pending_enhancement = ""
         if not message and pending_autonomy:
             try:
-                from services.bounded_autonomy import get_report, render_digest
+                if user_profile.get("bounded_autonomy_enabled") is False:
+                    raise LookupError("bounded autonomy disabled by user")
+                from services.bounded_autonomy import (
+                    bounded_autonomy as _ba_svc,
+                    get_report,
+                    render_digest,
+                )
 
                 report = get_report(str(internal_id), pending_autonomy)
                 if report is None:
                     raise LookupError("bounded-autonomy report not found")
-                message = render_digest(report)
-                self._generation_reasons[str(internal_id)] = (
-                    "You enabled bounded repository maintenance and this cycle produced an actionable result."
+                ba_svc = getattr(self, "_bounded_autonomy", None) or _ba_svc
+                head_res = ba_svc._git("rev-parse", "HEAD")
+                current_head = (
+                    head_res["output"].strip().splitlines()[-1]
+                    if head_res.get("returncode") == 0 and head_res.get("output")
+                    else ""
                 )
-                self._generation_topics[str(internal_id)] = "Curie maintenance"
-                self._generation_autonomy_report_ids[str(internal_id)] = (
-                    pending_autonomy
-                )
+                report_sha = str(report.get("base_sha") or "").strip()
+                if current_head and report_sha and report_sha != current_head:
+                    raise LookupError("stale bounded-autonomy report from older commit")
+                if report.get("preview_id"):
+                    try:
+                        ba_svc.previews.load(
+                            str(internal_id), str(report["preview_id"])
+                        )
+                    except Exception as prev_exc:
+                        raise LookupError(
+                            "bounded-autonomy preview expired"
+                        ) from prev_exc
+                if not delivery_allowed(user_profile, "Curie maintenance", now)[0]:
+                    pending_autonomy = ""
+                else:
+                    message = render_digest(report)
+                    self._generation_reasons[str(internal_id)] = (
+                        "You enabled bounded repository maintenance and this cycle produced an actionable result."
+                    )
+                    self._generation_topics[str(internal_id)] = "Curie maintenance"
+                    self._generation_autonomy_report_ids[str(internal_id)] = (
+                        pending_autonomy
+                    )
             except Exception:
                 UserManager.update_user_profile(
                     internal_id, {"bounded_autonomy_pending_report_id": ""}
@@ -1522,6 +1637,8 @@ class ProactiveMessagingService:
                 pending_autonomy = ""
         if not message and pending_open_source:
             try:
+                if user_profile.get("open_source_contributions_enabled") is False:
+                    raise LookupError("open-source contributions disabled by user")
                 from services.action_previews import preview_store
 
                 preview = preview_store.load(
@@ -1529,27 +1646,32 @@ class ProactiveMessagingService:
                     pending_open_source,
                     expected_action="github_contribution_publish",
                 )
-                payload = dict(preview.get("payload") or {})
-                message = (
-                    "I found a small open-source contribution that looks worthwhile: "
-                    f"**{payload.get('repository', 'a GitHub project')}** — "
-                    f"{preview.get('summary', 'a bounded code improvement')}\n\n"
-                    "Nothing has been published. To inspect the exact patch and decide, reply "
-                    f"`/opensource publish {pending_open_source}`."
-                )
-                self._generation_reasons[str(internal_id)] = (
-                    "You enabled proactive open-source contribution discovery."
-                )
-                self._generation_topics[str(internal_id)] = "open-source contribution"
-                open_source_message = True
+                if not delivery_allowed(user_profile, "open-source contribution", now)[
+                    0
+                ]:
+                    pending_open_source = ""
+                else:
+                    payload = dict(preview.get("payload") or {})
+                    message = (
+                        "I found a small open-source contribution that looks worthwhile: "
+                        f"**{payload.get('repository', 'a GitHub project')}** — "
+                        f"{preview.get('summary', 'a bounded code improvement')}\n\n"
+                        "Nothing has been published. To inspect the exact patch and decide, reply "
+                        f"`/opensource publish {pending_open_source}`."
+                    )
+                    self._generation_reasons[str(internal_id)] = (
+                        "You enabled proactive open-source contribution discovery."
+                    )
+                    self._generation_topics[str(internal_id)] = (
+                        "open-source contribution"
+                    )
+                    open_source_message = True
             except Exception:
                 UserManager.update_user_profile(
                     internal_id, {"open_source_pending_preview_id": ""}
                 )
-                message = await self._generate_proactive_message(
-                    internal_id, platform or "legacy"
-                )
-        elif not message:
+                pending_open_source = ""
+        if not message:
             message = await self._generate_proactive_message(
                 internal_id, platform or "legacy"
             )
@@ -1623,14 +1745,25 @@ class ProactiveMessagingService:
                     str(internal_id),
                     "You opted in and the configured check-in interval elapsed.",
                 )
+                bandit_category = self._generation_bandit_categories.pop(
+                    str(internal_id),
+                    _normalize_bandit_category(
+                        topic,
+                        enhancement=bool(enhancement_report_id),
+                        autonomy=bool(autonomy_report_id),
+                        open_source=bool(open_source_message),
+                        finding=bool(finding_id),
+                        open_loop=bool(sent_open_loop),
+                    ),
+                )
                 UserManager.update_user_profile(
                     internal_id,
                     {
                         "last_proactive_at": now,
                         "proactive_last_bandit_context": {
                             "sent_at": now.isoformat(),
-                            "hour": now.hour,
-                            "category": str(topic or "check_in")[:40],
+                            "hour": local_now.hour,
+                            "category": bandit_category,
                             "channel": str(platform or "unknown")[:32],
                             "credited": False,
                         },
@@ -1659,8 +1792,8 @@ class ProactiveMessagingService:
 
                     record_proactive_impression(
                         str(internal_id),
-                        hour=now.hour,
-                        category=str(topic or "check_in"),
+                        hour=local_now.hour,
+                        category=bandit_category,
                         channel=str(platform or "unknown"),
                     )
                 except Exception:
@@ -1924,12 +2057,17 @@ class ProactiveMessagingService:
         try:
             from services.proactive_bandit import proactive_affinity_score
 
-            now_hour = datetime.now(timezone.utc).hour
+            try:
+                tz_obj = ZoneInfo(str(user_profile.get("timezone") or "UTC"))
+                now_hour = datetime.now(timezone.utc).astimezone(tz_obj).hour
+            except Exception:
+                now_hour = datetime.now(timezone.utc).hour
             for cand in candidates:
                 mult = proactive_affinity_score(
                     str(internal_id),
                     hour=now_hour,
-                    category=str(cand.get("kind") or ""),
+                    category=str(cand.get("kind") or "check_in"),
+                    channel=str(platform or ""),
                 )
                 if mult != 1.0:
                     cand["priority"] = round(
@@ -1952,6 +2090,9 @@ class ProactiveMessagingService:
         self._generation_topics[str(internal_id)] = str(
             selected.get("topic") or "general check-in"
         )[:80]
+        self._generation_bandit_categories[str(internal_id)] = str(
+            selected.get("kind") or "check_in"
+        )[:40]
         if (
             research_candidate
             and selected.get("topic") == research_candidate.get("topic")

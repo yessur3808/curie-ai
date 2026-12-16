@@ -519,6 +519,8 @@ async def prepare_action_preview(
             str(req.params.get("proposal_id") or ""),
             expected_action="github_contribution_publish",
         )
+        updated_auth = dict(req.authorization or {})
+        updated_auth.pop("parameter_hash", None)
         updated = replace(
             req,
             params={
@@ -526,6 +528,7 @@ async def prepare_action_preview(
                 "preview_id": preview["id"],
                 "preview_hash": preview["payload_hash"],
             },
+            authorization=updated_auth,
         )
         return updated, (
             render_spoken_preview(preview) if spoken else render_preview(preview)

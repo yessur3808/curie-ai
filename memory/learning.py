@@ -206,45 +206,121 @@ _PROTECTED_KEYS = frozenset(
         "permissions",
         "roles",
         "is_master",
+        "busy",
         "memory_enabled",
         "memory_paused_channels",
         "contact_channels",
         "proactive_messaging_enabled",
         "proactive_interval_hours",
         "proactive_daily_max",
+        "proactive_weekly_max",
         "proactive_quiet_hours",
         "proactive_avoid_topics",
         "proactive_opportunity_only",
+        "proactive_style",
+        "proactive_topic_cooldown_hours",
+        "proactive_concierge_enabled",
+        "proactive_categories",
+        "proactive_snoozed_until",
+        "proactive_delivery_channels",
+        "proactive_awaiting_response",
+        "proactive_rejection_count",
+        "proactive_predictions_enabled",
+        "proactive_last_bandit_context",
         "last_proactive_at",
         "last_proactive_generation_at",
         "proactive_count_date",
         "proactive_count_today",
         "last_user_interaction_at",
         "x_research_enabled",
+        "x_research_handle",
+        "x_research_browser_risk_accepted",
         "ai_scout_enabled",
+        "ai_scout_cadence",
         "autonomous_learning_enabled",
+        "autonomous_learning_share_enabled",
+        "autonomous_news_enabled",
+        "autonomous_topic_research_enabled",
         "bounded_autonomy_enabled",
+        "bounded_autonomy_auto_prepare",
+        "bounded_autonomy_pending_report_id",
+        "self_enhancement_enabled",
+        "self_enhancement_auto_prepare",
+        "self_enhancement_interval_hours",
+        "self_enhancement_pending_report_id",
+        "self_enhancement_test_cursor",
         "open_source_contributions_enabled",
+        "open_source_allow_unlicensed",
+        "open_source_pending_preview_id",
         "hourly_awareness_enabled",
         "morning_weather_enabled",
+        "morning_weather_time",
+        "morning_weather_city",
+        "morning_weather_attempt_date",
+        "morning_weather_fetch_at",
         "portfolio_briefs_enabled",
         "custom_voice_reference",
         "active_project",
+        "weather_updates_disabled",
+        "news_updates_disabled",
+        "stop_weather_news_trigger",
     ]
 )
+
+_PROTECTED_PREFIXES = (
+    "_",
+    "proactive_",
+    "self_enhancement_",
+    "bounded_autonomy_",
+    "open_source_",
+    "autonomous_",
+    "ai_scout_",
+    "morning_weather_",
+    "portfolio_briefs_",
+    "x_research_",
+    "last_",
+    "engagement_",
+    "custom_voice_",
+)
+
+_PROTECTED_SUFFIXES = (
+    "_enabled",
+    "_disabled",
+    "_pending_report_id",
+    "_pending_preview_id",
+    "_trigger",
+    "_interval_hours",
+    "_attempt_date",
+    "_fetch_at",
+)
+
+
+def is_protected_profile_key(key: str) -> bool:
+    """Return True if ``key`` is an operational/control profile key, not a personal fact."""
+    norm = str(key or "").strip().casefold()
+    if not norm:
+        return True
+    if norm in _PROTECTED_KEYS:
+        return True
+    if norm.startswith(_PROTECTED_PREFIXES):
+        return True
+    if norm.endswith(_PROTECTED_SUFFIXES):
+        return True
+    return False
 
 
 def _filter_facts(existing: dict, new_facts: dict) -> dict:
     """
     Return only the subset of new_facts that should be merged.
-    Protects sensitive keys and caps total fact count.
+    Protects operational/runtime keys and caps only personal-fact count.
     """
     merged: dict = {}
-    total = len(existing)
+    total = sum(1 for ek in existing if not is_protected_profile_key(str(ek)))
     for k, v in new_facts.items():
-        if k in _PROTECTED_KEYS:
+        if is_protected_profile_key(str(k)):
             continue
-        if total >= _MAX_FACTS and k not in existing:
+        is_new = k not in existing
+        if total >= _MAX_FACTS and is_new:
             logger.debug(
                 "Skipping new fact %r — user profile at max capacity (%d)",
                 k,
@@ -260,7 +336,8 @@ def _filter_facts(existing: dict, new_facts: dict) -> dict:
                 merged[k] = list(existing[k]) + new_items
         else:
             merged[k] = v
-        total += 1
+        if is_new:
+            total += 1
     return merged
 
 
@@ -418,11 +495,12 @@ def _extract_explicit_trip_facts(user_message: str, history=None) -> dict:
 def learn_from_exchange(
     internal_id: str,
     user_message: str,
-    assistant_reply: str,  # noqa: ARG001  (reserved for future use)
+    assistant_reply: str,
     *,
     source_message_id: str = "",
     source_channel: str = "unknown",
     history=None,
+    last_playbook_ids=None,
 ) -> None:
     """
     Attempt to extract and persist learnable facts from a conversation turn.
@@ -487,7 +565,12 @@ def learn_from_exchange(
         from memory.learning_loop import detect_implicit_feedback
 
         capture_explicit_playbook(internal_id, clean_user_message)
-        detect_implicit_feedback(internal_id, clean_user_message, history)
+        detect_implicit_feedback(
+            internal_id,
+            clean_user_message,
+            history,
+            last_playbook_ids=list(last_playbook_ids or ()),
+        )
     except Exception as exc:
         logger.debug(
             "Procedural playbook or implicit feedback capture skipped: %s", exc
@@ -583,14 +666,15 @@ def learn_from_exchange(
         )
 
         if memory_compiler_enabled():
-            compile_and_apply_memory_delta(
+            counts = compile_and_apply_memory_delta(
                 internal_id,
                 clean_user_message,
                 assistant_reply,
                 source_message_id=source_message_id,
                 source_channel=source_channel,
             )
-            return
+            if not counts.get("compiler_error"):
+                return
     except Exception as exc:
         logger.debug("Structured memory compiler skipped: %s", exc)
 

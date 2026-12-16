@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import ssl
 import re
 
@@ -14,6 +15,8 @@ from memory import UserManager
 from memory.local_store import reserve_mutation_attempt, finish_mutation_attempt
 from services.proactive_policy import delivery_allowed, delivery_updates
 from agent.presentation import message as presentation_message
+
+logger = logging.getLogger(__name__)
 
 
 async def refresh_portfolio_cache(projects):
@@ -413,7 +416,10 @@ class PersonalBriefWorker:
             for row in get_repositories().profiles.list_with_identities()
         }
         for owner in owners:
-            await self.run_owner(owner)
+            try:
+                await self.run_owner(owner)
+            except Exception as exc:
+                logger.warning("PersonalBriefWorker error for %s: %s", owner, exc)
 
     async def _deliver(self, owner, key, text):
         from memory.repositories import get_repositories
@@ -430,9 +436,9 @@ class PersonalBriefWorker:
                 self.send("telegram", target, text), timeout=30
             )
         except Exception:
-            finish_mutation_attempt(owner, key, "uncertain")
+            finish_mutation_attempt(owner, key, "failed")
             return False
-        finish_mutation_attempt(owner, key, "completed" if sent else "uncertain")
+        finish_mutation_attempt(owner, key, "completed" if sent else "failed")
         if sent:
             from memory.session_store import get_session_manager
 
@@ -471,12 +477,17 @@ class PersonalBriefWorker:
                     )
                     from utils.weather import get_hko_weather_report
 
-                    report = await get_hko_weather_report(local.date())
-                    text = hko_weather_brief(report)
-                    # Explicit requested briefing is independent of unsolicited quiet hours.
-                    if await self._deliver(owner, f"morning-weather:{date}", text):
-                        UserManager.update_user_profile(
-                            owner, {"morning_weather_attempt_date": date}
+                    try:
+                        report = await get_hko_weather_report(local.date())
+                        text = hko_weather_brief(report)
+                        # Explicit requested briefing is independent of unsolicited quiet hours.
+                        if await self._deliver(owner, f"morning-weather:{date}", text):
+                            UserManager.update_user_profile(
+                                owner, {"morning_weather_attempt_date": date}
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Morning weather brief failed for %s: %s", owner, exc
                         )
         if not profile.get("portfolio_briefs_enabled"):
             return

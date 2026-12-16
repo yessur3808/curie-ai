@@ -387,9 +387,19 @@ class SQLiteMemoryRepository:
 
         return local_store
 
-    def upsert(self, record: MemoryRecord) -> None:
+    def upsert(self, record: MemoryRecord, *, sync_embedding: bool = True) -> None:
         store = self._local_store()
         document = record.to_document()
+        from memory.personal_graph import PersonalMemoryGraph
+
+        graph = PersonalMemoryGraph()
+
+        # Precompute any missing/changed embedding OUTSIDE the SQLite write lock
+        # so network/CPU embedding calls never stall interactive chat queries.
+        embed_payload: tuple[list[float], str, str] | None = None
+        if sync_embedding and record.active:
+            embed_payload = self._prepare_embedding(store, record)
+
         with store._LOCK, store._managed_connection() as connection:
             connection.execute(
                 "INSERT INTO memory_records(record_id,owner_id,tier,type,subject,predicate,"
@@ -410,9 +420,6 @@ class SQLiteMemoryRepository:
                     _iso(record.updated_at),
                 ),
             )
-            from memory.personal_graph import PersonalMemoryGraph
-
-            graph = PersonalMemoryGraph()
             graph.sync_record_fts(
                 connection,
                 owner_id=record.owner_id,
@@ -427,50 +434,64 @@ class SQLiteMemoryRepository:
                 graph.delete_embedding(
                     record.owner_id, record.record_id, connection=connection
                 )
-            else:
-                self._maybe_sync_embedding(connection, graph, record)
+            elif embed_payload is not None:
+                vec, model_name, digest = embed_payload
+                graph.upsert_embedding(
+                    record.owner_id,
+                    record.record_id,
+                    vec,
+                    model=model_name,
+                    text_hash=digest,
+                    connection=connection,
+                )
         # Existing memory controls still read adaptive_memories.  A temporary
         # compatibility dual write keeps those controls correct during cutover
         # without artificially inflating confirmation_count on read/update.
         store.upsert_adaptive_memory(dict(document), increment_confirmation=False)
 
     @staticmethod
-    def _maybe_sync_embedding(
-        connection: Any, graph: Any, record: MemoryRecord
-    ) -> None:
+    def _prepare_embedding(
+        store: Any, record: MemoryRecord
+    ) -> tuple[list[float], str, str] | None:
         from memory.embeddings import (
             active_embedding_model,
             embed_text,
             embeddings_enabled,
             text_digest,
         )
+        from memory.personal_graph import embedding_body_for_record
 
         if not embeddings_enabled():
-            return
-        body = (
-            f"{record.canonical_subject} {record.predicate}: "
-            f"{record.value} {record.evidence}"
-        ).strip()
+            return None
+        body = embedding_body_for_record(
+            record.canonical_subject,
+            record.predicate,
+            record.value,
+            record.evidence,
+        )
+        if not body:
+            return None
         digest = text_digest(body)
+        model_name = active_embedding_model()
         try:
-            existing = connection.execute(
-                "SELECT text_hash FROM memory_embeddings WHERE owner_id=? AND record_id=?",
-                (record.owner_id, record.record_id),
-            ).fetchone()
-            if existing and str(existing["text_hash"]) == digest:
-                return
+            with store._LOCK, store._managed_read_connection() as connection:
+                existing = connection.execute(
+                    "SELECT model, text_hash FROM memory_embeddings "
+                    "WHERE owner_id=? AND record_id=?",
+                    (record.owner_id, record.record_id),
+                ).fetchone()
+                if (
+                    existing
+                    and str(existing["model"]) == model_name
+                    and str(existing["text_hash"]) == digest
+                ):
+                    return None
         except Exception:
             pass
         vector = embed_text(body)
-        if vector:
-            graph.upsert_embedding(
-                record.owner_id,
-                record.record_id,
-                vector,
-                model=active_embedding_model(),
-                text_hash=digest,
-                connection=connection,
-            )
+        if not vector:
+            return None
+        return (vector, model_name, digest)
 
     def search_fts(
         self, owner_id: str, query: str, *, limit: int = 32
@@ -1098,7 +1119,15 @@ class MemoryService:
                 last_retrieved_at=now,
                 retrieval_count=record.retrieval_count + 1,
             )
-            self.repository.upsert(retrieved)
+            # Never persist synthetic profile_records() into memory_records, and
+            # avoid synchronous re-embedding on the read/retrieve hot path.
+            if record.source != "legacy_verified_profile" and not str(
+                record.record_id
+            ).startswith("profile-"):
+                if isinstance(self.repository, SQLiteMemoryRepository):
+                    self.repository.upsert(retrieved, sync_embedding=False)
+                else:
+                    self.repository.upsert(retrieved)
             hits.append(
                 RetrievalHit(
                     retrieved,
@@ -1174,6 +1203,8 @@ class MemoryService:
         this compatibility boundary, where the same retrieval policy and owner
         isolation as every other memory record applies.
         """
+        from memory.learning import is_protected_profile_key
+
         owner_id = str(owner_id)
         now = _now()
         records: list[MemoryRecord] = []
@@ -1181,7 +1212,7 @@ class MemoryService:
             key = str(raw_key)
             if (
                 key in _PROFILE_RUNTIME_KEYS
-                or key.startswith(("_", "proactive_", "last_"))
+                or is_protected_profile_key(key)
                 or isinstance(value, (dict, list, tuple, set))
                 or _SECRET.search(f"{key} {value}")
             ):

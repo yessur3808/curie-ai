@@ -27,8 +27,14 @@ except ImportError:
     _llama_cpp = None  # type: ignore
     Llama = None  # type: ignore
 
-# Load environment variables from .env
-load_dotenv()
+# Load environment variables from .env unless explicitly disabled for isolated workers.
+if os.getenv("PYTHON_DOTENV_DISABLED", "").strip().lower() not in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}:
+    load_dotenv()
 
 # Parse models from .env (comma-separated list)
 models_env = os.getenv("LLM_MODELS", "")
@@ -1200,7 +1206,9 @@ def _configure_thinking_template(model):
     model.chat_handler = think_handler if mode == "on" else nothink_handler
 
 
-def _apply_generation_controls(prompt: str, model_name: str = "") -> str:
+def _apply_generation_controls(
+    prompt: str, model_name: str = "", role: str | None = None
+) -> str:
     """Apply model controls that keep private reasoning out of responses."""
     # /no_think is a Qwen-specific switch. Other families use their native
     # chat templates and output-channel handling instead.
@@ -1216,11 +1224,19 @@ def _apply_generation_controls(prompt: str, model_name: str = "") -> str:
     ):
         # These checkpoints use enable_thinking in their Jinja template.
         return prompt
-    disable_thinking = os.getenv("LLM_DISABLE_THINKING", "true").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    thinking_mode = _thinking_mode()
+    if thinking_mode == "on":
+        disable_thinking = False
+    elif thinking_mode == "off":
+        disable_thinking = True
+    elif thinking_mode == "selective":
+        disable_thinking = not _should_enable_thinking_for_turn(role, prompt)
+    else:
+        disable_thinking = os.getenv("LLM_DISABLE_THINKING", "true").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
     if disable_thinking and "/no_think" not in prompt:
         from llm.chat_prompt import ChatPrompt
 
@@ -1423,15 +1439,16 @@ def ask_llm(
         try:
             from llm.accelerators import ask_npu, should_use_npu
 
-            if (
-                on_delta is None
-                and not getattr(prompt, "json_output", False)
-                and (str(role).lower() == "npu" or should_use_npu(prompt))
+            want_json = bool(getattr(prompt, "json_output", False))
+            if on_delta is None and (
+                str(role).lower() == "npu" or (not want_json and should_use_npu(prompt))
             ):
-                npu_response = ask_npu(prompt, temperature, max_tokens)
-                if npu_response:
+                npu_response = ask_npu(
+                    prompt, temperature, max_tokens, json_output=want_json
+                )
+                if npu_response and not want_json:
                     npu_response = _sanity_filter_response(npu_response)
-                if npu_response and _response_quality_ok(npu_response):
+                if npu_response and (want_json or _response_quality_ok(npu_response)):
                     return npu_response
                 if npu_response:
                     logger.info(
@@ -1444,11 +1461,16 @@ def ask_llm(
             return "[Error: llama_cpp not installed]"
 
         # Decide which model filename to use
+        role_key = str(role or "").strip().lower()
         role_model = (
-            os.getenv(f"LLM_{str(role).upper()}_MODEL", "")
-            if role and str(role).lower() != "npu"
+            os.getenv(f"LLM_{role_key.upper()}_MODEL", "")
+            if role_key and role_key != "npu"
             else ""
         )
+        if not role_model and role_key == "agent":
+            role_model = os.getenv("LLM_CODING_MODEL", "")
+        elif not role_model and role_key == "npu":
+            role_model = os.getenv("LLM_FAST_MODEL", "")
         preferred_model = (
             model_name
             or role_model
@@ -1460,7 +1482,7 @@ def ask_llm(
             os.path.join("models", preferred_model)
         ):
             return "[Error: configured model is unavailable in shared inference worker]"
-        prompt = _apply_generation_controls(prompt, preferred_model)
+        prompt = _apply_generation_controls(prompt, preferred_model, role=role)
         think_for_turn = _should_enable_thinking_for_turn(role, prompt)
         cache_model_key = (
             f"{preferred_model}:think" if think_for_turn else preferred_model
@@ -1767,8 +1789,13 @@ def ask_llm(
 
             # Quality retry: if the first attempt produces a very short or
             # apology-only response, retry once with a slightly higher temperature
-            # to encourage more diverse, complete output.
-            if on_delta is None and _response_quality_ok(response) is False:
+            # to encourage more diverse, complete output. Exempt structured JSON
+            # outputs where compact payloads like '{}' or '{"verdict":"pass"}' are valid.
+            if (
+                on_delta is None
+                and not getattr(prompt, "json_output", False)
+                and _response_quality_ok(response) is False
+            ):
                 logger.info(
                     "Response quality check failed (len=%d words); retrying with higher temperature",
                     len(response.split()),

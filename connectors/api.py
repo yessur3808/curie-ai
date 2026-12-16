@@ -60,6 +60,8 @@ _PUBLIC_API_PATHS = frozenset(
         "/oauth/x/callback",
     }
 )
+# Mounted webhook sub-apps enforce their own platform signature/secret auth.
+_MOUNTED_WEBHOOK_PATHS = {"/teams/messages", "/line/webhook", "/kakao/webhook"}
 
 
 def _api_auth_token() -> str:
@@ -97,7 +99,12 @@ def _is_allowed_ws_origin(origin: str | None) -> bool:
 @app.middleware("http")
 async def _enforce_api_token_middleware(request: Request, call_next):
     configured = _api_auth_token()
-    if configured and request.url.path not in _PUBLIC_API_PATHS:
+    path = request.url.path
+    if (
+        configured
+        and path not in _PUBLIC_API_PATHS
+        and not (request.method == "POST" and path in _MOUNTED_WEBHOOK_PATHS)
+    ):
         provided = _extract_request_token(request.headers)
         if not provided or not secrets.compare_digest(configured, provided):
             return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
@@ -199,6 +206,8 @@ class MessageRequest(BaseModel):
     voice_response: bool = False  # Optional: request voice response
     username: Optional[str] = None  # Optional: username for memory management
     stream: bool = False  # Optional: stream SSE deltas when True
+    reply_to_text: Optional[str] = None  # Optional: quoted reply context
+    reply_to_from_bot: Optional[bool] = None
     # Pattern ensures no leading/trailing whitespace and non-empty content
 
 
@@ -214,6 +223,47 @@ class VoiceTranscriptionRequest(BaseModel):
     user_id: str
     language: str = "en"
     accent: Optional[str] = None
+
+
+def _chat_message_id(req: MessageRequest) -> str:
+    try:
+        validated = validate_message(req.user_id, req.message, req.idempotency_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    message_id = (
+        validated["request_id"]
+        if validated is not None
+        else (req.idempotency_key or str(uuid.uuid4()))
+    )
+    if (
+        validated is None
+        and req.idempotency_key
+        and not _IDEMPOTENCY_KEY_RE.match(req.idempotency_key)
+    ):
+        raise HTTPException(
+            status_code=400, detail="idempotency_key must be a valid UUID format"
+        )
+    return message_id
+
+
+def _chat_input(req: MessageRequest, message_id: str, internal_id: str) -> dict:
+    quote = {}
+    if req.reply_to_text and req.reply_to_text.strip():
+        quote["reply_to_text"] = req.reply_to_text.strip()[:1000]
+        if req.reply_to_from_bot is not None:
+            quote["reply_to_from_bot"] = req.reply_to_from_bot
+    return {
+        "platform": "api",
+        "external_user_id": req.user_id,
+        "external_chat_id": req.user_id,  # For API, use user_id as chat_id
+        "message_id": message_id,
+        "text": req.message,
+        **quote,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc),
+        "internal_id": internal_id,
+        "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
+        "attachments": [],
+    }
 
 
 @app.post("/chat", response_model=MessageResponse)
@@ -233,23 +283,10 @@ async def chat_api(req: MessageRequest):
     if not _workflow:
         raise HTTPException(status_code=500, detail="System not initialized")
 
-    try:
-        validated = validate_message(req.user_id, req.message, req.idempotency_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    message_id = (
-        validated["request_id"]
-        if validated is not None
-        else (req.idempotency_key or str(uuid.uuid4()))
-    )
-    if (
-        validated is None
-        and req.idempotency_key
-        and not _IDEMPOTENCY_KEY_RE.match(req.idempotency_key)
-    ):
-        raise HTTPException(
-            status_code=400, detail="idempotency_key must be a valid UUID format"
-        )
+    if req.stream:
+        return await chat_stream_api(req)
+
+    message_id = _chat_message_id(req)
     try:
         admission = begin_request(message_id, req.user_id, "chat")
     except PermissionError:
@@ -275,24 +312,11 @@ async def chat_api(req: MessageRequest):
             )
         lease_token = int(admission["lease_token"])
 
-    if req.stream:
-        return await chat_stream_api(req)
-
     # Normalize to standard ChatWorkflow format
     # Compute internal_id upfront using the same helper as /clear_memory so
     # all API endpoints resolve to the same profile for a given user_id.
     internal_id = get_internal_id(req.user_id, req.username)
-    normalized_input = {
-        "platform": "api",
-        "external_user_id": req.user_id,
-        "external_chat_id": req.user_id,  # For API, use user_id as chat_id
-        "message_id": message_id,
-        "text": req.message,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc),
-        "internal_id": internal_id,
-        "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
-        "attachments": [],
-    }
+    normalized_input = _chat_input(req, message_id, internal_id)
 
     try:
         result = await _workflow.process_message(normalized_input)
@@ -338,15 +362,7 @@ async def chat_stream_api(req: MessageRequest):
     """Stream Server-Sent Events (SSE) deltas and final verified reply."""
     if not _workflow:
         raise HTTPException(status_code=500, detail="System not initialized")
-    try:
-        validated = validate_message(req.user_id, req.message, req.idempotency_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    message_id = (
-        validated["request_id"]
-        if validated is not None
-        else (req.idempotency_key or str(uuid.uuid4()))
-    )
+    message_id = _chat_message_id(req)
     internal_id = get_internal_id(req.user_id, req.username)
     event_queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
     emitted_any = False
@@ -357,18 +373,8 @@ async def chat_stream_api(req: MessageRequest):
             emitted_any = True
             await event_queue.put(("delta", {"text": delta}))
 
-    normalized_input = {
-        "platform": "api",
-        "external_user_id": req.user_id,
-        "external_chat_id": req.user_id,
-        "message_id": message_id,
-        "text": req.message,
-        "timestamp": datetime.datetime.now(datetime.timezone.utc),
-        "internal_id": internal_id,
-        "connector_account_id": os.getenv("CURIE_API_INSTANCE_ID", "default"),
-        "attachments": [],
-        "on_token": _on_token,
-    }
+    normalized_input = _chat_input(req, message_id, internal_id)
+    normalized_input["on_token"] = _on_token
 
     async def _run_turn() -> None:
         try:

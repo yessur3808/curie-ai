@@ -117,12 +117,25 @@ def is_reminder_query(text: str) -> bool:
     )
 
 
-def _parse_due_time(text: str) -> Optional[datetime]:
+def _resolve_tz(tz_name: str | None):
+    from zoneinfo import ZoneInfo
+
+    if tz_name:
+        try:
+            return ZoneInfo(str(tz_name).strip())
+        except Exception:
+            pass
+    return timezone.utc
+
+
+def _parse_due_time(text: str, tz_name: str | None = None) -> Optional[datetime]:
     """
-    Attempt to parse a due datetime from natural language.
+    Attempt to parse a due datetime from natural language in the user's timezone.
     Returns a timezone-aware UTC datetime, or None if unparseable.
     """
-    now = datetime.now(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    user_tz = _resolve_tz(tz_name)
+    now_local = now_utc.astimezone(user_tz)
 
     # "in N units"
     m = _TIME_PATTERNS[0].search(text)
@@ -130,13 +143,13 @@ def _parse_due_time(text: str) -> Optional[datetime]:
         amount = int(m.group("amount"))
         unit = m.group("unit").lower()
         if unit in ("minute", "minutes", "min"):
-            return now + timedelta(minutes=amount)
+            return now_utc + timedelta(minutes=amount)
         if unit in ("hour", "hours", "hr"):
-            return now + timedelta(hours=amount)
+            return now_utc + timedelta(hours=amount)
         if unit in ("day", "days"):
-            return now + timedelta(days=amount)
+            return now_utc + timedelta(days=amount)
         if unit in ("week", "weeks"):
-            return now + timedelta(weeks=amount)
+            return now_utc + timedelta(weeks=amount)
 
     # "at HH[:MM] [am/pm]"
     m = _TIME_PATTERNS[1].search(text)
@@ -144,22 +157,27 @@ def _parse_due_time(text: str) -> Optional[datetime]:
         hour = int(m.group("hour"))
         minute = int(m.group("minute") or 0)
         ampm = (m.group("ampm") or "").lower()
-        if ampm == "pm" and hour < 12:
-            hour += 12
-        elif ampm == "am" and hour == 12:
-            hour = 0
-        due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if ampm:
+            if not 1 <= hour <= 12:
+                return None
+            if ampm == "pm" and hour < 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        due_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if _TIME_PATTERNS[2].search(text):
-            # "tomorrow at HH:MM" — always add exactly one day from today
-            due += timedelta(days=1)
-        elif due <= now:
+            # "tomorrow at HH:MM" — always add exactly one day in user's local calendar
+            due_local += timedelta(days=1)
+        elif due_local <= now_local:
             # Time already passed today → schedule for tomorrow
-            due += timedelta(days=1)
-        return due
+            due_local += timedelta(days=1)
+        return due_local.astimezone(timezone.utc)
 
-    # "tomorrow" (without explicit time → next day, same hour)
+    # "tomorrow" (without explicit time → next day, same local hour)
     if _TIME_PATTERNS[2].search(text):
-        return now + timedelta(days=1)
+        return (now_local + timedelta(days=1)).astimezone(timezone.utc)
 
     # ISO date "YYYY-MM-DD"
     m = _TIME_PATTERNS[3].search(text)
@@ -177,7 +195,9 @@ def _parse_due_time(text: str) -> Optional[datetime]:
                     int(m.group("day2")),
                     int(m.group("year2")),
                 )
-            return datetime(year, month, day, 9, 0, tzinfo=timezone.utc)
+            return datetime(year, month, day, 9, 0, tzinfo=user_tz).astimezone(
+                timezone.utc
+            )
         except (ValueError, TypeError):
             pass
 
@@ -206,7 +226,9 @@ def _extract_reminder_message(text: str) -> str:
     return cleaned or text.strip()
 
 
-def parse_reminder_request(text: str, platform: str = "unknown") -> dict | None:
+def parse_reminder_request(
+    text: str, platform: str = "unknown", *, tz_name: str | None = None
+) -> dict | None:
     """Return a typed reminder intent without mutating durable state."""
     if _DELETE_KEYWORDS.search(text):
         match = _DELETE_KEYWORDS.search(text)
@@ -220,7 +242,7 @@ def parse_reminder_request(text: str, platform: str = "unknown") -> dict | None:
         return {"action": "reminder_list", "params": {}, "needs_approval": False}
     if not is_reminder_query(text):
         return None
-    due_at = _parse_due_time(text)
+    due_at = _parse_due_time(text, tz_name=tz_name)
     if due_at is None:
         return {
             "action": "clarify",
@@ -259,6 +281,12 @@ def add_reminder(
     reminder_id = get_repositories().reminders.create(
         internal_id, platform, message, due_at
     )
+    try:
+        from services.proactive_messaging import notify_reminder_scheduled
+
+        notify_reminder_scheduled()
+    except Exception:
+        pass
     logger.info(
         "Reminder created id=%s for user=%s due=%s",
         reminder_id,
@@ -266,7 +294,20 @@ def add_reminder(
         due_at,
     )
 
-    due_str = due_at.strftime("%A, %b %d at %I:%M %p UTC")
+    tz_name = None
+    try:
+        from memory.users import UserManager
+
+        tz_name = (UserManager.get_user_profile(internal_id) or {}).get("timezone")
+    except Exception:
+        tz_name = None
+    if tz_name:
+        local_due = due_at.astimezone(_resolve_tz(tz_name))
+        due_str = local_due.strftime(
+            f"%A, %b %d at %I:%M %p {local_due.tzname() or tz_name}"
+        )
+    else:
+        due_str = due_at.strftime("%A, %b %d at %I:%M %p UTC")
     return f"⏰ Got it! I'll remind you to **{escape_markdown(message)}** on {due_str}."
 
 

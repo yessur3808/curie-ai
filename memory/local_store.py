@@ -1357,6 +1357,12 @@ def delete_action_audit(internal_id: str) -> int:
         return int(cursor.rowcount)
 
 
+def _utc_iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc).isoformat()
+    return value.astimezone(timezone.utc).isoformat()
+
+
 def create_reminder(
     internal_id: str, platform: str, message: str, due_at: datetime
 ) -> str:
@@ -1370,7 +1376,7 @@ def create_reminder(
                 str(internal_id),
                 platform,
                 message,
-                due_at.isoformat(),
+                _utc_iso(due_at),
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
@@ -1378,22 +1384,26 @@ def create_reminder(
 
 
 def list_reminders(internal_id: str, now: datetime) -> list[dict]:
+    now_utc = _utc_iso(now)
     with _LOCK, _managed_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM reminders WHERE internal_id=? AND fired=0 AND due_at>=? "
-            "ORDER BY due_at",
-            (str(internal_id), now.isoformat()),
+            "SELECT * FROM reminders WHERE internal_id=? AND fired=0 ORDER BY due_at",
+            (str(internal_id),),
         ).fetchall()
-    return [_reminder_row(row) for row in rows]
+    parsed = [_reminder_row(row) for row in rows]
+    cutoff = datetime.fromisoformat(now_utc)
+    return [doc for doc in parsed if doc["due_at"] >= cutoff]
 
 
 def due_reminders(now: datetime) -> list[dict]:
+    now_utc = _utc_iso(now)
     with _LOCK, _managed_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM reminders WHERE fired=0 AND due_at<=? ORDER BY due_at",
-            (now.isoformat(),),
+            "SELECT * FROM reminders WHERE fired=0 ORDER BY due_at",
         ).fetchall()
-    return [_reminder_row(row) for row in rows]
+    parsed = [_reminder_row(row) for row in rows]
+    cutoff = datetime.fromisoformat(now_utc)
+    return [doc for doc in parsed if doc["due_at"] <= cutoff]
 
 
 def delete_reminder(internal_id: str, reminder_id: str | None = None) -> int:

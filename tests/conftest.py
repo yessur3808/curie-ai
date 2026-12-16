@@ -25,7 +25,7 @@ except ModuleNotFoundError:
 
 
 @pytest.fixture(autouse=True)
-def isolated_runtime(monkeypatch, tmp_path):
+def isolated_runtime(monkeypatch, tmp_path, request):
     """Give every test isolated persistence and clean process-global caches."""
     from agent.tooling import policies
     from memory import local_store
@@ -57,6 +57,16 @@ def isolated_runtime(monkeypatch, tmp_path):
 
     monkeypatch.delenv("POSTGRES_HOST", raising=False)
     monkeypatch.delenv("MONGODB_URI", raising=False)
+    try:
+        from llm.manager import reset_runtime_state
+
+        reset_runtime_state(unload_models=False)
+        # Offline tests may supply a fake constructor, but must never mmap a
+        # production GGUF when the inference socket is cleared below.
+        if not request.node.get_closest_marker("model"):
+            monkeypatch.setattr("llm.manager.Llama", None)
+    except ImportError:
+        pass
     for _host_tuning_var in (
         "SESSION_SCOPE",
         "CURIE_UNIFIED_HISTORY",
@@ -82,6 +92,8 @@ def isolated_runtime(monkeypatch, tmp_path):
         "LLM_THINKING_MODE",
         "LLM_THINKING_BUDGET_TOKENS",
         "CURIE_BACKGROUND_NPU_ENABLED",
+        "CURIE_INFERENCE_SOCKET",
+        "CURIE_INFERENCE_WORKER",
     ):
         monkeypatch.delenv(_host_tuning_var, raising=False)
     # The production circuit breaker defaults to ~/.curie so it survives
@@ -108,12 +120,6 @@ def isolated_runtime(monkeypatch, tmp_path):
         pass
     reset_telemetry(path=tmp_path / "telemetry.json")
 
-    try:
-        from llm.manager import reset_runtime_state
-
-        reset_runtime_state(unload_models=False)
-    except ImportError:
-        pass
     try:
         from llm.inference_service import reset_inference_service
 

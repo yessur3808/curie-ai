@@ -130,15 +130,15 @@ def _npu_base_url() -> str:
 
 
 def _server_ready() -> bool:
+    # FastFlowLM serves clean JSON on /v1/models; probe it first to avoid
+    # malformed multipart headers emitted by /api/v1/health on some builds.
     try:
-        response = requests.get(f"{_npu_base_url()}/api/v1/health", timeout=1)
-        if response.ok:
+        if requests.get(f"{_npu_base_url()}/v1/models", timeout=1).ok:
             return True
     except requests.RequestException:
         pass
-    # FastFlowLM exposes an OpenAI-compatible models endpoint across versions.
     try:
-        return requests.get(f"{_npu_base_url()}/v1/models", timeout=1).ok
+        return requests.get(f"{_npu_base_url()}/api/v1/health", timeout=1).ok
     except requests.RequestException:
         return False
 
@@ -169,6 +169,9 @@ def _stop_fastflow() -> None:
     _flm_last_used = 0.0
 
 
+_flm_active_requests = 0
+
+
 def unload_idle_npu(idle_seconds: float) -> bool:
     """Stop the managed FastFlowLM NPU subprocess after *idle_seconds* of inactivity."""
     if idle_seconds <= 0:
@@ -176,6 +179,8 @@ def unload_idle_npu(idle_seconds: float) -> bool:
     if not _flm_lock.acquire(blocking=False):
         return False
     try:
+        if _flm_active_requests > 0:
+            return False
         if _flm_process is None or _flm_process.poll() is not None:
             return False
         if _flm_last_used and (time.monotonic() - _flm_last_used) >= idle_seconds:
@@ -246,6 +251,11 @@ def ensure_fastflow_server() -> bool:
                 logger.info("Direct FastFlowLM NPU runtime is ready")
                 return True
             time.sleep(0.5)
+        # Reap hung startup subprocess so NPU is not permanently locked out.
+        logger.warning(
+            "Direct NPU runtime timed out during startup; stopping subprocess"
+        )
+        _stop_fastflow()
     return False
 
 
@@ -270,10 +280,12 @@ def ask_npu(
     json_output: bool = False,
 ) -> Optional[str]:
     """Generate through FastFlowLM's OpenAI-compatible local endpoint."""
-    global _flm_last_used
+    global _flm_last_used, _flm_active_requests
     if not ensure_fastflow_server():
         return None
-    _flm_last_used = time.monotonic()
+    with _flm_lock:
+        _flm_active_requests += 1
+        _flm_last_used = time.monotonic()
     want_json = bool(json_output or getattr(prompt, "json_output", False))
     payload: dict[str, object] = {
         "model": _env("LLM_NPU_MODEL", "qwen3-it:4b"),
@@ -300,7 +312,16 @@ def ask_npu(
             )
         response.raise_for_status()
         data = response.json()
-        return data["choices"][0]["message"]["content"].strip()
+        raw_content = str(data["choices"][0]["message"]["content"] or "").strip()
+        if not raw_content:
+            return None
+        try:
+            from llm.manager import clean_assistant_reply
+
+            cleaned = clean_assistant_reply(raw_content).strip()
+            return cleaned or raw_content
+        except Exception:
+            return raw_content
     except (
         requests.RequestException,
         KeyError,
@@ -310,6 +331,10 @@ def ask_npu(
     ) as exc:
         logger.warning("NPU inference failed; falling back: %s", exc)
         return None
+    finally:
+        with _flm_lock:
+            _flm_active_requests = max(0, _flm_active_requests - 1)
+            _flm_last_used = time.monotonic()
 
 
 def background_npu_enabled() -> bool:
@@ -332,8 +357,12 @@ def ask_background_llm(
 ) -> str:
     """Dual-plane helper: offload background cognition to NPU, else CPU 'fast' role."""
     want_json = bool(json_output or getattr(prompt, "json_output", False))
+    use_shared_worker = bool(os.getenv("CURIE_INFERENCE_SOCKET", "").strip()) and (
+        os.getenv("CURIE_INFERENCE_WORKER", "") != "1"
+    )
     if (
-        background_npu_enabled()
+        not use_shared_worker
+        and background_npu_enabled()
         and npu_available()
         and not _npu_owned_by_another_server()
     ):
@@ -353,10 +382,20 @@ def ask_background_llm(
             [{"role": "user", "content": text}],
             json_output=want_json,
         )
+    target_role = (
+        "npu"
+        if (
+            use_shared_worker
+            and background_npu_enabled()
+            and npu_available()
+            and not _npu_owned_by_another_server()
+        )
+        else "fast"
+    )
     return llm_manager.ask_llm(
         wrapped,
         temperature=temperature,
         max_tokens=max_tokens,
-        role="fast",
+        role=target_role,
         owner_scope=owner_scope,
     )

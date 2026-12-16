@@ -303,8 +303,8 @@ async def _run_job(
                         master_external_id, f"⏰ Cron job {job_id}:\n{response}"
                     )
                     if inspect.isawaitable(sent):
-                        await sent
-                    delivered = True
+                        sent = await sent
+                    delivered = sent is not False
             except Exception as e:
                 logger.warning("Cron: could not deliver via %s: %s", master_platform, e)
 
@@ -379,7 +379,17 @@ class CronRunner:
             from memory.repositories import get_repositories
 
             identities = get_repositories().identities
-            for platform in ["telegram", "discord", "api"]:
+            preferred = [
+                p
+                for p in ("telegram", "discord", "slack", "signal", "whatsapp", "api")
+                if p in self.connectors
+            ]
+            fallback = [
+                p
+                for p in ("telegram", "discord", "slack", "signal", "api")
+                if p not in preferred
+            ]
+            for platform in [*preferred, *fallback]:
                 external_id = identities.get_external_id(master_id, platform)
                 if external_id:
                     return master_id, platform, external_id

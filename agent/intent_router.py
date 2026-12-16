@@ -711,7 +711,7 @@ def classify_request(
     try:
         from agent.skills.scheduler import parse_reminder_request
 
-        reminder = parse_reminder_request(command)
+        reminder = parse_reminder_request(command, tz_name=timezone_name)
     except Exception:
         reminder = None
     if reminder:

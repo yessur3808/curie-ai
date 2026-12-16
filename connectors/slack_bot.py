@@ -207,6 +207,8 @@ def _build_slack_app(workflow: ChatWorkflow) -> "App":
                     and loop.run_until_complete(stream_editor.finalize(response_text))
                 ):
                     return
+                if stream_editor is not None:
+                    loop.run_until_complete(stream_editor.discard())
             finally:
                 loop.close()
         except Exception as exc:
@@ -215,14 +217,21 @@ def _build_slack_app(workflow: ChatWorkflow) -> "App":
             return
 
         # Slack has a 4 000-character limit per block; split if needed
+        thread_ts = message.get("thread_ts")
         if len(response_text) <= 4000:
-            say(response_text)
+            if thread_ts:
+                say(response_text, thread_ts=thread_ts)
+            else:
+                say(response_text)
         else:
             chunks = [
                 response_text[i : i + 4000] for i in range(0, len(response_text), 4000)
             ]
             for chunk in chunks:
-                say(chunk)
+                if thread_ts:
+                    say(chunk, thread_ts=thread_ts)
+                else:
+                    say(chunk)
 
     # ── Slash commands ─────────────────────────────────────────────────────
 
@@ -290,8 +299,9 @@ def _build_slack_app(workflow: ChatWorkflow) -> "App":
         try:
             from memory.session_store import get_session_manager
 
+            internal_id = _get_internal_id(user_id)
             sm = get_session_manager()
-            sm.reset_session("slack", user_id)
+            sm.reset_session("slack", internal_id)
             say("✅ Your conversation memory has been cleared.")
         except Exception as exc:
             logger.error("Error clearing Slack session: %s", exc)

@@ -197,6 +197,7 @@ def execute(payload, ask, on_delta=None):
         "reasoning",
         "deep_reasoning",
         "coding",
+        "agent",
         "critic",
         "vision",
         "npu",
@@ -269,8 +270,13 @@ def execute(payload, ask, on_delta=None):
     )
 
 
-class Gateway(socketserver.UnixStreamServer):
-    request_queue_size = 16
+class Gateway(socketserver.ThreadingUnixStreamServer):
+    # Serialize model selection, eviction and generation together. Status and
+    # embedding requests remain independent of long-running chat turns.
+    generation_lock = threading.Lock()
+    request_queue_size = 32
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -322,11 +328,14 @@ class Handler(socketserver.BaseRequestHandler):
                 )
                 return
 
-            result = execute(
-                payload,
-                ask_llm,
-                lambda text: send(self.request, {"type": "draft_delta", "text": text}),
-            )
+            with self.server.generation_lock:
+                result = execute(
+                    payload,
+                    ask_llm,
+                    lambda text: send(
+                        self.request, {"type": "draft_delta", "text": text}
+                    ),
+                )
             if streaming:
                 if not isinstance(result, str) or result.startswith("[Error"):
                     send(self.request, {"type": "error"})

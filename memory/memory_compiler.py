@@ -103,6 +103,7 @@ class MemoryDelta:
     resolve_loops: tuple[ResolvedLoop, ...] = ()
     upsert_relations: tuple[CompiledRelation, ...] = ()
     procedural_rules: tuple[CompiledRule, ...] = ()
+    compiler_error: bool = False
 
     @property
     def is_empty(self) -> bool:
@@ -270,6 +271,7 @@ def _build_compiler_prompt(
         "- Extract ONLY explicit, durable personal facts, life updates, people, relationships, recurring workflow preferences, or tasks stated by the owner — in ANY language (English, French, Spanish, German, Japanese, etc.). Always use English snake_case keys (e.g. location, preferred_drink, orthodontist).\n"
         '- Multilingual example: if the owner writes "J\'ai déménagé à Lyon et je préfère le thé matcha", emit {"upsert_facts": {"location": "Lyon", "preferred_drink": "matcha tea"}, "supersede_record_ids": [], "upsert_entities": [{"name": "Lyon", "kind": "place", "summary": "Owner moved here"}], "upsert_relations": [], "procedural_rules": [], "add_open_loops": [], "resolve_loops": []}.\n'
         "- NEVER infer or hallucinate facts. If nothing durable is stated, return empty objects/arrays.\n"
+        "- NEVER extract bot settings, notification toggles, or claims made in the Assistant reply context (assistant context is ONLY for resolving pronouns or open loops).\n"
         "- NEVER store passwords, API keys, tokens, card numbers, or one-time codes.\n"
         "- Only place IDs from Active Facts into supersede_record_ids when the user explicitly replaces, quits, or contradicts that fact.\n"
         "- Only emit procedural_rules when the user explicitly specifies how they want Curie to format, reason, or run a workflow going forward.\n"
@@ -302,6 +304,8 @@ def _parse_delta_json(
     if not isinstance(parsed, dict):
         return MemoryDelta(upsert_facts={})
 
+    from memory.learning import is_protected_profile_key
+
     # 1. Facts
     clean_facts: dict[str, Any] = {}
     raw_facts = parsed.get("upsert_facts")
@@ -316,7 +320,7 @@ def _parse_delta_json(
             ):
                 continue
             key = re.sub(r"[^a-z0-9_]", "_", raw_k.strip().lower())[:50].strip("_")
-            if not key or key in protected_keys:
+            if not key or key in protected_keys or is_protected_profile_key(key):
                 continue
             if isinstance(raw_v, str):
                 val = raw_v.strip()[:140]
@@ -527,7 +531,7 @@ def compile_memory_delta(
             )
     except Exception as exc:
         logger.debug("Memory compiler inference skipped: %s", exc)
-        return MemoryDelta(upsert_facts={})
+        return MemoryDelta(upsert_facts={}, compiler_error=True)
 
     from memory.learning import _PROTECTED_KEYS
 
@@ -696,6 +700,7 @@ def compile_and_apply_memory_delta(
             "rules_upserted": 0,
             "loops_added": 0,
             "loops_resolved": 0,
+            **({"compiler_error": 1} if delta.compiler_error else {}),
         }
     envelope = parse_turn_envelope(user_message)
     return apply_memory_delta(

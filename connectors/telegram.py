@@ -111,6 +111,32 @@ WORKFLOW_COMMANDS = (
     "logs",
     "stop",
     "restart",
+    "enhance",
+    "aiscout",
+    "autonomy",
+    "autolearn",
+    "opensource",
+    "xresearch",
+    "research",
+    "budgets",
+    "learning",
+    "new",
+    "calendar",
+    "flight",
+    "track",
+    "places",
+    "maps",
+    "dashboard",
+    "telemetry",
+    "analytics",
+    "observatory",
+    "organize",
+    "note",
+    "channel",
+    "cron",
+    "service",
+    "auth",
+    "curie",
 )
 
 # Keep the picker focused on everyday actions. Advanced commands remain registered
@@ -168,6 +194,22 @@ COMMAND_HELP_GROUPS = (
             "twitter",
             "browser",
             "skill",
+            "calendar",
+            "flight",
+            "track",
+            "places",
+            "maps",
+            "dashboard",
+            "telemetry",
+            "analytics",
+            "observatory",
+            "organize",
+            "note",
+            "research",
+            "xresearch",
+            "aiscout",
+            "autolearn",
+            "learning",
         ),
     ),
     (
@@ -175,6 +217,10 @@ COMMAND_HELP_GROUPS = (
         (
             "approve",
             "reject",
+            "enhance",
+            "autonomy",
+            "opensource",
+            "budgets",
             "diagnostics",
             "selfheal",
             "recovery",
@@ -185,11 +231,16 @@ COMMAND_HELP_GROUPS = (
             "tasks",
             "doctor",
             "logs",
+            "channel",
+            "cron",
+            "service",
+            "auth",
+            "curie",
             "stop",
             "restart",
         ),
     ),
-    ("Setup and session details", ("start", "whoami", "identify", "history")),
+    ("Setup and session details", ("start", "whoami", "identify", "history", "new")),
 )
 
 
@@ -308,12 +359,40 @@ async def send_message(
             else split_telegram_message(outbound_message)
         )
         for chunk in chunks:
+            rendered = chunk if parse_mode else telegram_html(chunk)
+            if not parse_mode and len(rendered) > 4096:
+                for sub in split_telegram_message(
+                    chunk, limit=1800, preferred_limit=1200
+                ):
+                    await _send_single_chunk(bot, int(external_user_id), sub, None)
+                continue
+            await _send_single_chunk(bot, int(external_user_id), chunk, parse_mode)
+
+    async def _send_single_chunk(
+        bot, chat_id: int, raw_chunk: str, mode: Optional[str]
+    ) -> None:
+        rendered = raw_chunk if mode else telegram_html(raw_chunk)
+        try:
             await bot.send_message(
-                chat_id=int(external_user_id),
-                text=chunk if parse_mode else telegram_html(chunk),
-                parse_mode=parse_mode or "HTML",
+                chat_id=chat_id,
+                text=rendered,
+                parse_mode=mode or "HTML",
                 disable_web_page_preview=True,
             )
+        except BadRequest as exc:
+            err = str(exc).lower()
+            if "parse entities" in err or "message is too long" in err:
+                plain = strip_markdown(raw_chunk)
+                for piece in split_telegram_message(
+                    plain, limit=3800, preferred_limit=3800
+                ):
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=piece,
+                        disable_web_page_preview=True,
+                    )
+            else:
+                raise
 
     try:
         current_loop = asyncio.get_running_loop()
@@ -590,18 +669,30 @@ async def reply_in_chunks(
 ) -> None:
     """Send readable rich-text chunks and safely fall back to plain text."""
     polished = professional_message_layout(text)
-    for raw_chunk in split_telegram_message(polished):
-        chunk = telegram_html(raw_chunk) if parse_mode == "HTML" else raw_chunk
-        try:
-            await message.reply_text(
-                chunk, parse_mode=parse_mode, disable_web_page_preview=True
+    pending = split_telegram_message(polished)
+    for raw_chunk in pending:
+        sub_chunks = [raw_chunk]
+        if parse_mode == "HTML" and len(telegram_html(raw_chunk)) > 4096:
+            sub_chunks = split_telegram_message(
+                raw_chunk, limit=1800, preferred_limit=1200
             )
-        except BadRequest as exc:
-            # Retry only a definite markup rejection, never an ambiguous timeout.
-            if not parse_mode or "parse entities" not in str(exc).lower():
-                raise
-            logger.debug("Telegram formatting failed; retrying chunk as plain text")
-            await message.reply_text(strip_markdown(raw_chunk))
+        for sub in sub_chunks:
+            chunk = telegram_html(sub) if parse_mode == "HTML" else sub
+            try:
+                await message.reply_text(
+                    chunk, parse_mode=parse_mode, disable_web_page_preview=True
+                )
+            except BadRequest as exc:
+                err = str(exc).lower()
+                if not parse_mode or (
+                    "parse entities" not in err and "message is too long" not in err
+                ):
+                    raise
+                logger.debug("Telegram formatting failed; retrying chunk as plain text")
+                for piece in split_telegram_message(
+                    strip_markdown(sub), limit=3800, preferred_limit=3800
+                ):
+                    await message.reply_text(piece)
 
 
 async def reply_with_result(message, result: dict, fallback: str) -> None:
@@ -636,7 +727,9 @@ async def handle_busy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user:
         return
     tg_user_id = update.message.from_user.id
-    set_busy_temporarily(tg_user_id)
+    username = update.message.from_user.username or f"telegram_{tg_user_id}"
+    internal_id = get_internal_id(tg_user_id, username)
+    set_busy_temporarily(tg_user_id, internal_id=internal_id)
     await update.message.reply_text(
         "D'accord! I'll let you focus for a while. I'll check in again later, mon ami."
     )
@@ -646,7 +739,9 @@ async def handle_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user:
         return
     tg_user_id = update.message.from_user.id
-    clear_user_busy(tg_user_id)
+    username = update.message.from_user.username or f"telegram_{tg_user_id}"
+    internal_id = get_internal_id(tg_user_id, username)
+    clear_user_busy(tg_user_id, internal_id=internal_id)
     await update.message.reply_text(presentation_message("resumed"))
 
 
@@ -926,14 +1021,40 @@ async def handle_workflow_command(update: Update, context: ContextTypes.DEFAULT_
         return
     user = update.effective_user
     internal_id = get_internal_id(user.id, user.username or f"telegram_{user.id}")
+    raw_text = re.sub(
+        r"^(/[a-zA-Z0-9_]+)@[A-Za-z0-9_]+",
+        r"\1",
+        (update.message.text or "").strip(),
+    )
+    replied = getattr(update.message, "reply_to_message", None)
+    replied_text = (
+        str(
+            getattr(replied, "text", None) or getattr(replied, "caption", None) or ""
+        ).strip()[:1000]
+        if replied
+        else ""
+    )
+    replied_from = getattr(replied, "from_user", None) if replied else None
+    reply_to_from_bot = (
+        bool(getattr(replied_from, "is_bot", False)) if replied else False
+    )
     normalized_input = {
         "platform": "telegram",
         "external_user_id": user.id,
         "external_chat_id": update.message.chat_id,
         "message_id": str(update.message.message_id),
-        "text": update.message.text or "",
+        "text": raw_text,
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
+        "connector_account_id": os.getenv("TELEGRAM_BOT_USERNAME", "default"),
+        **(
+            {
+                "reply_to_text": replied_text,
+                "reply_to_from_bot": reply_to_from_bot,
+            }
+            if replied_text
+            else {}
+        ),
     }
     result = await _runtime.workflow.process_message(normalized_input)
     await reply_with_result(update.message, result, "Command unavailable.")
@@ -1042,17 +1163,45 @@ async def _process_and_reply(
         "yes",
         "on",
     }
-    if stream_enabled and not force_voice:
+    want_voice = False
+    try:
+        from services.voice_delivery import (
+            voice_input_reply_allowed,
+            voice_replies_enabled,
+            voice_reply_requested,
+        )
+
+        want_voice = not text_only and (
+            (force_voice and voice_input_reply_allowed(internal_id, "telegram"))
+            or voice_reply_requested(user_message)
+            or voice_replies_enabled(internal_id, "telegram")
+        )
+    except Exception:
+        want_voice = False
+
+    if stream_enabled and not want_voice:
         from llm.streaming import ThrottledStreamEditor
 
         async def _send_preview(preview_text: str):
             return await update.message.reply_text(preview_text)
 
-        async def _edit_preview(handle, preview_text: str) -> None:
+        async def _edit_preview(handle, preview_text: str) -> bool:
             try:
-                await handle.edit_text(preview_text)
+                if preview_text.endswith(" ▍"):
+                    await handle.edit_text(preview_text)
+                    return True
+                rendered = telegram_html(professional_message_layout(preview_text))
+                if len(rendered) > 4096:
+                    return False
+                try:
+                    await handle.edit_text(
+                        rendered, parse_mode="HTML", disable_web_page_preview=True
+                    )
+                except BadRequest:
+                    await handle.edit_text(strip_markdown(preview_text))
+                return True
             except Exception:
-                pass
+                return False
 
         stream_editor = ThrottledStreamEditor(_send_preview, _edit_preview)
         normalized_input["on_token"] = stream_editor.on_token
@@ -1097,14 +1246,16 @@ async def _process_and_reply(
                     Path(voice_path).unlink(missing_ok=True)
     except Exception as exc:
         logger.warning("Telegram voice reply failed; sending text: %s", exc)
-    if stream_editor is not None and await stream_editor.finalize(response_text):
-        return
+    if stream_editor is not None:
+        if await stream_editor.finalize(response_text):
+            return
+        await stream_editor.discard(lambda h: h.delete())
     await reply_with_result(update.message, result, "[Error: No response]")
 
 
 async def handle_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Download a bounded photo or document and process it locally."""
-    if not _runtime.workflow or not update.message:
+    if not _runtime.workflow or not update.message or not update.message.from_user:
         return
     message = update.message
     await message.reply_text(presentation_message("attachment"))
@@ -1146,6 +1297,20 @@ async def handle_media_message(update: Update, context: ContextTypes.DEFAULT_TYP
             content_type=content_type,
             persona=_runtime.workflow.persona,
         )
+        replied = getattr(message, "reply_to_message", None)
+        replied_text = (
+            str(
+                getattr(replied, "text", None)
+                or getattr(replied, "caption", None)
+                or ""
+            ).strip()[:1000]
+            if replied
+            else ""
+        )
+        replied_from = getattr(replied, "from_user", None) if replied else None
+        reply_to_from_bot = (
+            bool(getattr(replied_from, "is_bot", False)) if replied else False
+        )
         await _process_and_reply(
             update,
             user_message,
@@ -1160,10 +1325,14 @@ async def handle_media_message(update: Update, context: ContextTypes.DEFAULT_TYP
                     "source": "telegram",
                 }
             ],
+            reply_to_text=replied_text,
+            reply_to_from_bot=reply_to_from_bot,
         )
     except Exception as exc:
         logger.warning("Attachment processing failed: %s", exc)
-        await message.reply_text(str(exc))
+        await message.reply_text(
+            "I couldn't process that attachment safely. Please try sending it again."
+        )
     finally:
         Path(path).unlink(missing_ok=True)
 

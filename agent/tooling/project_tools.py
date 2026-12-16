@@ -109,25 +109,81 @@ def _code_context(root: Path, max_files: int = 20, max_chars: int = 50000) -> st
 
 def _propose_project_change(request: str, root: Path) -> dict[str, Any]:
     """Generate and validate a code proposal without touching the project."""
+    from llm.chat_prompt import ChatPrompt
     from llm.manager import ask_llm
 
-    prompt = (
-        "Act as a careful coding agent. Return ONLY JSON of the form "
-        '{"files":{"relative/path":"complete new file contents"},"summary":"..."}. '
+    sys_text = (
+        "Act as a careful coding agent. Return ONLY valid JSON in one of these forms:\n"
+        '1) Preferred for existing files: {"edits":[{"path":"relative/path","target":"exact existing snippet","replacement":"new snippet"}],"summary":"..."}\n'
+        '2) For new or tiny files: {"files":{"relative/path":"complete new file contents"},"summary":"..."}\n'
         "Change at most 5 text files. Never use absolute paths, .., secrets, .env, .git, "
-        "binaries, lockfiles, or generated dependency directories. Preserve unrelated code.\n"
-        f"Request: {request}\nProject files:{_code_context(root)}"
+        "binaries, lockfiles, or generated dependency directories. Preserve unrelated code."
+    )
+    user_text = f"Request: {request}\nProject files:{_code_context(root)}"
+    prompt = ChatPrompt(
+        f"{sys_text}\n{user_text}",
+        [
+            {"role": "system", "content": sys_text},
+            {"role": "user", "content": user_text},
+        ],
+        json_output=True,
     )
     raw = ask_llm(prompt, role="agent", temperature=0.1, max_tokens=6000)
-    match = re.search(r"\{[\s\S]*\}", raw)
-    if not match:
+    start = raw.find("{") if isinstance(raw, str) else -1
+    if start < 0:
         raise ValueError("The coding model did not return a valid change set")
-    payload = json.loads(match.group(0))
-    files = payload.get("files", {})
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(raw[start:])
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("The coding model did not return a valid change set") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("The coding model did not return a valid change set")
+
+    files: dict[str, str] = {}
+    raw_edits = payload.get("edits")
+    if raw_edits is not None:
+        if (
+            not isinstance(raw_edits, list)
+            or not 1 <= len(raw_edits) <= 15
+            or payload.get("files")
+        ):
+            raise ValueError("Expected 1 to 15 edits without whole-file replacements")
+        for hunk in raw_edits:
+            if not isinstance(hunk, Mapping) or not all(
+                isinstance(hunk.get(key), str)
+                for key in ("path", "target", "replacement")
+            ):
+                raise ValueError("Invalid surgical edit")
+            rel = str(hunk.get("path") or "").strip()
+            target_snip = str(hunk.get("target") or "")
+            repl_snip = str(hunk.get("replacement") or "")
+            if not rel or not target_snip:
+                raise ValueError("Empty edit path or target")
+            rel_path = Path(rel)
+            if rel.startswith(".") or rel_path.is_absolute() or ".." in rel_path.parts:
+                raise PermissionError("Generated path escaped the project")
+            target_file = policies.validate_path(
+                root / rel_path, root=root, write=True, allow_missing=False
+            )
+            current = files.get(rel)
+            if current is None:
+                current = target_file.read_text(encoding="utf-8")
+            if current.count(target_snip) != 1:
+                raise ValueError(
+                    f"Surgical edit target must match exactly once in {rel}"
+                )
+            files[rel] = current.replace(target_snip, repl_snip, 1)
+    if not files:
+        raw_files = payload.get("files", {})
+        if isinstance(raw_files, dict):
+            files = dict(raw_files)
     if not isinstance(files, dict) or not 1 <= len(files) <= 5:
         raise ValueError("The proposed change set must contain 1 to 5 files")
     proposals: list[dict[str, Any]] = []
     total_bytes = 0
+    used_surgical = bool(isinstance(raw_edits, list) and raw_edits)
+    max_file_bytes = 250_000 if used_surgical else 50_000
+    max_total_bytes = 500_000 if used_surgical else 100_000
     for relative, content in files.items():
         if not isinstance(relative, str) or not isinstance(content, str):
             raise ValueError("Invalid generated file entry")
@@ -141,10 +197,10 @@ def _propose_project_change(request: str, root: Path) -> dict[str, Any]:
         target = policies.validate_path(
             root / relative_path, root=root, write=True, allow_missing=True
         )
-        if len(content.encode("utf-8")) > 50_000:
+        if len(content.encode("utf-8")) > max_file_bytes:
             raise ValueError("Generated file is too large")
         total_bytes += len(content.encode("utf-8"))
-        if total_bytes > 100_000:
+        if total_bytes > max_total_bytes:
             raise ValueError("Generated change set is too large")
         existed = target.exists()
         old = target.read_text(encoding="utf-8") if existed else ""
@@ -365,19 +421,33 @@ class ProjectChangeTool:
         proposal = dict(preview["payload"])
         root = _approved_root(context, proposal.get("root"))
         text, changed = await asyncio.to_thread(_apply_project_proposal, proposal, root)
-        if proposal.get("run_tests"):
-            pytest = root / ".venv" / "bin" / "pytest"
-            argv = [str(pytest), "-q"] if pytest.exists() else ["pytest", "-q"]
-            test_result = await asyncio.to_thread(policies.run_sandboxed, argv, root)
-            text += f"\n\nTest run:\n{test_result}"
+        # Consume the preview as soon as disk mutations succeed so a subsequent
+        # test failure never leaves an applied preview re-executable.
         preview_store.consume(
             context.internal_id,
             str(params["preview_id"]),
             expected_hash=str(params["preview_hash"]),
         )
+        test_exit = 0
+        argv: list[str] = []
+        if proposal.get("run_tests"):
+            pytest = root / ".venv" / "bin" / "pytest"
+            argv = [str(pytest), "-q"] if pytest.exists() else ["pytest", "-q"]
+            try:
+                test_result = await asyncio.to_thread(
+                    policies.run_sandboxed, argv, root
+                )
+                text += f"\n\nTest run:\n{test_result}"
+            except Exception as exc:
+                test_exit = 1
+                text += (
+                    "\n\nNote: The approved file edits were applied on disk (a rollback "
+                    "backup is stored under `.curie-rollbacks/`), but the follow-up "
+                    f"test run failed: {str(exc)[:300]}"
+                )
         data = {"root": str(root), "changed_files": changed}
         if proposal.get("run_tests"):
-            data.update({"command": argv, "exit_status": 0})
+            data.update({"command": argv, "exit_status": test_exit})
         return ToolResult(text, data)
 
 

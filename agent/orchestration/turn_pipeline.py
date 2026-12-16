@@ -481,7 +481,8 @@ class LegacyTurnPipelineAdapter:
                 ):
                     sources.append("request_cancelled")
                 inbound = identity.get("_inbound_event")
-                if getattr(getattr(inbound, "kind", None), "value", "") == "edited":
+                inbound_kind = getattr(getattr(inbound, "kind", None), "value", "")
+                if inbound_kind in {"edited", "edited_message"}:
                     sources.append("request_edited")
                 verification = str(result.get("verification_status") or "")
                 if verification in {
@@ -495,6 +496,18 @@ class LegacyTurnPipelineAdapter:
                     try:
                         from memory.self_learning import record_learning_event
 
+                        capability = ""
+                        diag = result.get("tool_diagnostic")
+                        if isinstance(diag, Mapping):
+                            capability = str(diag.get("capability") or "")
+                        if not capability:
+                            routing = result.get("routing")
+                            if isinstance(routing, Mapping):
+                                capability = str(
+                                    routing.get("capability")
+                                    or routing.get("intent")
+                                    or ""
+                                )
                         for source in dict.fromkeys(sources):
                             record_learning_event(
                                 owner_id,
@@ -503,6 +516,9 @@ class LegacyTurnPipelineAdapter:
                                 metadata={
                                     "connector": identity.get("platform"),
                                     "verification_status": verification,
+                                    **(
+                                        {"capability": capability} if capability else {}
+                                    ),
                                 },
                             )
                             recorded_sources.append(source)
@@ -622,6 +638,8 @@ class LegacyTurnPipelineAdapter:
             result["turn_state"] = analysis.state.as_dict()
             result["response_mode"] = analysis.state.response_mode.value
             transition = understood.get("transition")
+            from agent.turn_envelope import is_off_the_record, redact_secrets
+
             original_text = str(identity.get("text") or "")
             if original_text.casefold() in {"/reset", "/new"}:
                 self.workflow.dialogue_state.clear(
@@ -630,12 +648,12 @@ class LegacyTurnPipelineAdapter:
                 self.workflow.persist_dialogue_state(
                     analysis.state.platform, str(internal_id), cleared=True
                 )
-            else:
+            elif not is_off_the_record(original_text):
                 self.workflow.dialogue_state.observe_for_owner(
                     str(internal_id),
                     analysis.state,
                     result,
-                    text=original_text,
+                    text=redact_secrets(original_text),
                     transition=(
                         transition
                         if isinstance(transition, DialogueTransition)

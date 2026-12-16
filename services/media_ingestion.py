@@ -24,7 +24,11 @@ logger = logging.getLogger(__name__)
 MAX_ATTACHMENT_BYTES = int(
     os.getenv("TELEGRAM_MAX_ATTACHMENT_BYTES", str(20 * 1024 * 1024))
 )
-MAX_EXTRACTED_CHARS = int(os.getenv("ATTACHMENT_MAX_EXTRACTED_CHARS", "50000"))
+_MAX_MSG_CHARS = int(os.getenv("CURIE_MAX_MESSAGE_CHARS", "32000"))
+MAX_EXTRACTED_CHARS = min(
+    int(os.getenv("ATTACHMENT_MAX_EXTRACTED_CHARS", "28000")),
+    max(4000, _MAX_MSG_CHARS - 2000),
+)
 _TEXT_SUFFIXES = {
     ".txt",
     ".md",

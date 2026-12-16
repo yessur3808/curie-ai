@@ -896,8 +896,10 @@ class AIScoutWorker:
             prefs = preferences(owner)
             coverage, posts = {"x": "not_authenticated"}, []
             metadata = self.metadata(owner)
-            allowed = profile.get("x_research_browser_risk_accepted") and profile.get(
-                "x_research_enabled"
+            allowed = (
+                profile.get("x_research_browser_risk_accepted")
+                and profile.get("x_research_enabled")
+                and bool(str(profile.get("x_research_handle") or "").strip())
             )
             blocked = state.get("x_blocked_session") == metadata.get(
                 "saved_at"
@@ -1038,10 +1040,15 @@ class AIScoutWorker:
         # The explicit scout schedule has its own one-hour topic guard. Preserve
         # global caps, quiet hours, snooze and explicit negative-feedback backoff.
         weekend = now.astimezone(_timezone(profile)).weekday() >= 5
+        user_quiet = profile.get("proactive_quiet_hours")
         policy = {
             **profile,
             "proactive_topic_cooldown_hours": 1,
-            "proactive_quiet_hours": {"start": 0, "end": 11 if weekend else 8},
+            "proactive_quiet_hours": (
+                user_quiet
+                if isinstance(user_quiet, dict)
+                else {"start": 0, "end": 11 if weekend else 8}
+            ),
         }
         allowed, reason = delivery_allowed(policy, "ai_updates", now)
         channels = profile.get("proactive_delivery_channels") or []

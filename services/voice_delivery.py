@@ -8,7 +8,10 @@ import tempfile
 import shutil
 import time
 import asyncio
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 
 _FRENCH_WORDS = frozenset(
     {
@@ -321,82 +324,93 @@ async def synthesize_reply(
         if trained_voice_required():
             Path(path).unlink(missing_ok=True)
             return None
-        if config.get("profile") == "custom":
-            from services.custom_voice import synthesize_custom_voice
+        produced = False
+        try:
+            if config.get("profile") == "custom":
+                from services.custom_voice import synthesize_custom_voice
 
-            custom_fd, custom_wav = tempfile.mkstemp(
-                prefix="curie_custom_voice_", suffix=".wav"
-            )
-            os.close(custom_fd)
-            try:
-                if await synthesize_custom_voice(text, custom_wav, config):
-                    if not await _encode_trained_wav(custom_wav, path):
-                        return None
-                    return path
-            finally:
-                Path(custom_wav).unlink(missing_ok=True)
-        english_model = os.getenv("PIPER_ENGLISH_MODEL_PATH", "").strip()
-        french_model = (
-            os.getenv("PIPER_FRENCH_MODEL_PATH", "").strip()
-            or os.getenv("PIPER_MODEL_PATH", "").strip()
-        )
-        spans = detect_language_spans(text, str(config.get("accent", "subtle")))
-        if (
-            english_model
-            and french_model
-            and all(Path(item).is_file() for item in (english_model, french_model))
-        ):
-            wav_paths = []
-            try:
-                for language, span in spans:
-                    chunk_fd, chunk_path = tempfile.mkstemp(
-                        prefix="curie_voice_span_", suffix=".wav"
-                    )
-                    os.close(chunk_fd)
-                    span_config = {
-                        **config,
-                        "model_path": (
-                            french_model if language == "fr" else english_model
-                        ),
-                    }
-                    if not await text_to_speech(span, chunk_path, span_config):
-                        return None
-                    wav_paths.append(chunk_path)
-                if len(wav_paths) == 1:
-                    if not await _encode_trained_wav(wav_paths[0], path):
-                        return None
-                    if path.endswith(".wav"):
-                        wav_paths.clear()
-                else:
-                    from services.media_transport import concatenate_pcm_wav
-
-                    combined_fd, combined_wav = tempfile.mkstemp(
-                        prefix="curie_voice_combined_", suffix=".wav"
-                    )
-                    os.close(combined_fd)
-                    Path(combined_wav).unlink(missing_ok=True)
-                    try:
-                        await asyncio.to_thread(
-                            concatenate_pcm_wav, wav_paths, combined_wav
-                        )
-                        if not await _encode_trained_wav(combined_wav, path):
+                custom_fd, custom_wav = tempfile.mkstemp(
+                    prefix="curie_custom_voice_", suffix=".wav"
+                )
+                os.close(custom_fd)
+                try:
+                    if await synthesize_custom_voice(text, custom_wav, config):
+                        if not await _encode_trained_wav(custom_wav, path):
                             return None
-                    finally:
-                        Path(combined_wav).unlink(missing_ok=True)
-            finally:
-                for wav_path in wav_paths:
-                    Path(wav_path).unlink(missing_ok=True)
-            generated = Path(path).is_file() and Path(path).stat().st_size > 0
-        else:
-            generated = await text_to_speech(text, path, config)
-        if generated:
-            from agent.observability import latency_metrics
-
-            latency_metrics.observe(
-                {"voice_synthesize": round((time.perf_counter() - started) * 1000, 2)}
+                        produced = True
+                        return path
+                finally:
+                    Path(custom_wav).unlink(missing_ok=True)
+            english_model = os.getenv("PIPER_ENGLISH_MODEL_PATH", "").strip()
+            french_model = (
+                os.getenv("PIPER_FRENCH_MODEL_PATH", "").strip()
+                or os.getenv("PIPER_MODEL_PATH", "").strip()
             )
-            return path
-    except Exception:
-        pass
+            spans = detect_language_spans(text, str(config.get("accent", "subtle")))
+            if (
+                english_model
+                and french_model
+                and all(Path(item).is_file() for item in (english_model, french_model))
+            ):
+                wav_paths = []
+                try:
+                    for language, span in spans:
+                        chunk_fd, chunk_path = tempfile.mkstemp(
+                            prefix="curie_voice_span_", suffix=".wav"
+                        )
+                        os.close(chunk_fd)
+                        wav_paths.append(chunk_path)
+                        span_config = {
+                            **config,
+                            "model_path": (
+                                french_model if language == "fr" else english_model
+                            ),
+                        }
+                        if not await text_to_speech(span, chunk_path, span_config):
+                            return None
+                    if len(wav_paths) == 1:
+                        if not await _encode_trained_wav(wav_paths[0], path):
+                            return None
+                        if path.endswith(".wav"):
+                            wav_paths.clear()
+                    else:
+                        from services.media_transport import concatenate_pcm_wav
+
+                        combined_fd, combined_wav = tempfile.mkstemp(
+                            prefix="curie_voice_combined_", suffix=".wav"
+                        )
+                        os.close(combined_fd)
+                        Path(combined_wav).unlink(missing_ok=True)
+                        try:
+                            await asyncio.to_thread(
+                                concatenate_pcm_wav, wav_paths, combined_wav
+                            )
+                            if not await _encode_trained_wav(combined_wav, path):
+                                return None
+                        finally:
+                            Path(combined_wav).unlink(missing_ok=True)
+                finally:
+                    for wav_path in wav_paths:
+                        Path(wav_path).unlink(missing_ok=True)
+                generated = Path(path).is_file() and Path(path).stat().st_size > 0
+            else:
+                generated = await text_to_speech(text, path, config)
+            if generated:
+                from agent.observability import latency_metrics
+
+                latency_metrics.observe(
+                    {
+                        "voice_synthesize": round(
+                            (time.perf_counter() - started) * 1000, 2
+                        )
+                    }
+                )
+                produced = True
+                return path
+        finally:
+            if not produced:
+                Path(path).unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("Voice synthesis failed: %s", exc)
     Path(path).unlink(missing_ok=True)
     return None

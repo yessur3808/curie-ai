@@ -887,6 +887,9 @@ class AutonomousLearningService:
         save_personal_item(owner_id, FINDING_KIND, stale)
         try:
             if stale.get("kind") == "news":
+                profile = UserManager.get_user_profile(owner_id) or {}
+                if profile.get("autonomous_news_enabled") is False:
+                    return None
                 return await self._research_news_query(
                     owner_id,
                     str(stale.get("topic") or "news"),
@@ -949,8 +952,11 @@ class AutonomousLearningService:
         excluded = {
             str(item).casefold() for item in profile.get("proactive_avoid_topics", [])
         }
+        allow_news = profile.get("autonomous_news_enabled", True) is not False
         eligible = []
         for item in list_findings(owner_id, include_inactive=False):
+            if item.get("kind") == "news" and not allow_news:
+                continue
             expires = _parse_datetime(item.get("expires_at"))
             topic = str(item.get("topic") or "")
             if (

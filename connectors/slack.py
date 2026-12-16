@@ -327,9 +327,12 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
         if _should_ignore_event(event):
             return
 
-        slack_user_id = event.get("user", "unknown")
+        slack_user_id = str(event.get("user") or "").strip()
+        if not slack_user_id:
+            return
         channel_id = event.get("channel", slack_user_id)
         ts = event.get("ts", "")
+        thread_ts = event.get("thread_ts")
         text = event.get("text", "") or ""
         files = event.get("files") or []
 
@@ -338,14 +341,35 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
         if _mark_event_seen(channel_id, ts):
             return
 
+        def _say_reply(msg_text: str) -> None:
+            if thread_ts:
+                say(msg_text, thread_ts=thread_ts)
+            else:
+                say(msg_text)
+
         internal_id = _get_internal_id(slack_user_id)
+        attachment_descriptors: list[dict] = []
         if files:
-            say("I’m checking the attachment now, mon ami.")
+            _say_reply("I’m checking the attachment now, mon ami.")
         for file_info in files[:5]:
             media_path = None
             try:
                 media_path, filename, content_type = _download_slack_file(
                     file_info, bot_token
+                )
+                attachment_descriptors.append(
+                    {
+                        "id": str(file_info.get("id") or filename),
+                        "kind": (
+                            "image"
+                            if str(content_type).startswith("image/")
+                            else "file"
+                        ),
+                        "filename": filename,
+                        "content_type": content_type,
+                        "size_bytes": int(file_info.get("size") or 0),
+                        "source": "slack",
+                    }
                 )
                 from services.media_ingestion import prepare_attachment_message
 
@@ -360,7 +384,7 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
                 )
             except Exception as exc:
                 logger.warning("Slack attachment processing failed: %s", exc)
-                say(str(exc))
+                _say_reply("I couldn't read that attachment safely. Please try again.")
                 return
             finally:
                 if media_path:
@@ -374,27 +398,42 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
             "text": text,
             "timestamp": datetime.datetime.now(datetime.timezone.utc),
             "internal_id": internal_id,
+            "connector_account_id": str(event.get("team") or "default"),
+            "attachments": attachment_descriptors,
         }
 
         stream_editor = _create_slack_stream_editor(
             slack_app.client,
             channel_id,
             internal_id,
-            thread_ts=event.get("thread_ts"),
+            thread_ts=thread_ts,
         )
         if stream_editor is not None:
             normalized_input["on_token"] = stream_editor.on_token
 
         # Dispatch to the persistent shared event loop so a new loop is not
         # created for every message (Bolt sync handlers run in worker threads).
-        result = _run_async(_workflow.process_message(normalized_input))
-        response_text = result.get("text", "[Error: No response]")
-        if (
-            stream_editor is not None
-            and len(response_text) <= 3900
-            and _run_async(stream_editor.finalize(response_text))
-        ):
+        try:
+            result = _run_async(_workflow.process_message(normalized_input))
+        except Exception as exc:
+            logger.error("Slack workflow error: %s", exc, exc_info=True)
+            _say_reply("Sorry, I hit an error handling that message. Please try again.")
             return
+        response_text = result.get("text", "[Error: No response]")
+        if stream_editor is not None:
+            if len(response_text) <= 3900 and _run_async(
+                stream_editor.finalize(response_text)
+            ):
+                return
+            _run_async(
+                stream_editor.discard(
+                    lambda h: asyncio.to_thread(
+                        slack_app.client.chat_delete,
+                        channel=channel_id,
+                        ts=str(h),
+                    )
+                )
+            )
         try:
             from services.voice_delivery import synthesize_reply, voice_replies_enabled
 
@@ -404,19 +443,22 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
                 )
                 if voice_path:
                     try:
-                        slack_app.client.files_upload_v2(
-                            channel=channel_id,
-                            file=voice_path,
-                            filename=os.path.basename(voice_path),
-                            title="Curie voice reply",
-                        )
+                        upload_kwargs = {
+                            "channel": channel_id,
+                            "file": voice_path,
+                            "filename": os.path.basename(voice_path),
+                            "title": "Curie voice reply",
+                        }
+                        if thread_ts:
+                            upload_kwargs["thread_ts"] = thread_ts
+                        slack_app.client.files_upload_v2(**upload_kwargs)
                         return
                     finally:
                         Path(voice_path).unlink(missing_ok=True)
         except Exception as exc:
             logger.warning("Slack voice reply failed; sending text: %s", exc)
         for chunk in _chunk_text(response_text):
-            say(chunk)
+            _say_reply(chunk)
 
     # ── App mention handler (@Curie …) ───────────────────────────────────────
 
@@ -424,7 +466,10 @@ def start_slack_bot(workflow: ChatWorkflow) -> None:
     def handle_mention(event, say, ack):
         """Handle @-mentions of the bot."""
         ack()
-        handle_message(event, say, lambda: None)
+        cleaned_event = dict(event)
+        raw_text = str(cleaned_event.get("text") or "")
+        cleaned_event["text"] = re.sub(r"^(?:<@[A-Z0-9]+>\s*)+", "", raw_text).strip()
+        handle_message(cleaned_event, say, lambda: None)
 
     print("🤖 Slack bot is running (Socket Mode)…")
     handler = SocketModeHandler(slack_app, app_token)

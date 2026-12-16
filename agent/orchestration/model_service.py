@@ -567,6 +567,7 @@ class ModelConversationService:
                         and os.getenv(f"LLM_{role.upper()}_PROVIDER", "local").lower()
                         == "local"
                     )
+                    stream_futures = []
                     if live_stream_allowed or self.local_draft_stream_enabled(
                         capability_scope, role
                     ):
@@ -588,9 +589,11 @@ class ModelConversationService:
                                 visible = stripper.feed(delta)
                                 if visible:
                                     streamed_live = True
-                                    running_loop.call_soon_threadsafe(
-                                        asyncio.create_task,
-                                        invoke_token_callback(on_token, visible),
+                                    stream_futures.append(
+                                        asyncio.run_coroutine_threadsafe(
+                                            invoke_token_callback(on_token, visible),
+                                            running_loop,
+                                        )
                                     )
 
                         provider_call = self.local_manager.ask_llm
@@ -604,6 +607,11 @@ class ModelConversationService:
                         owner_scope=owner_id,
                         **provider_options,
                     )
+                    for fut in stream_futures:
+                        try:
+                            await asyncio.wrap_future(fut)
+                        except Exception:
+                            pass
                     if live_stream_allowed:
                         tail = stripper.flush()
                         if tail and on_token is not None:

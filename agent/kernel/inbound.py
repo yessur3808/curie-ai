@@ -183,6 +183,11 @@ class InboundEvent:
             return datetime.now(timezone.utc) if fallback_now else None
         if isinstance(value, datetime):
             parsed = value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise InboundEventError("invalid_timestamp", quarantine=True) from exc
         elif isinstance(value, str):
             try:
                 parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))

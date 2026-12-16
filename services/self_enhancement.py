@@ -177,6 +177,7 @@ class SelfEnhancementService:
         )
         self._scan_roots = tuple(scan_roots) if scan_roots is not None else _SCAN_ROOTS
         self._enable_regression_lane = bool(enable_regression_lane)
+        self._last_completed_scanners: set[str] = set()
 
     def _venv_bin(self, tool: str) -> str | None:
         candidate = self.python_executable.parent / tool
@@ -287,10 +288,14 @@ class SelfEnhancementService:
                 cwd=root,
                 timeout=int(os.getenv("CURIE_ENHANCE_SCAN_TIMEOUT_SECONDS", "90")),
             )
+            bandit_ok = not res.get("timed_out") and res.get("returncode") in (0, 1)
             try:
-                payload = json.loads(res["stdout"] or "{}")
+                payload = json.loads(res["stdout"] or "{}") if bandit_ok else {}
             except ValueError:
                 payload = {}
+                bandit_ok = False
+            if bandit_ok:
+                self._last_completed_scanners.add("bandit")
             for item in list(payload.get("results") or ())[:60]:
                 rel = _normalize_repo_path(root, str(item.get("filename") or ""))
                 if not rel:
@@ -403,6 +408,7 @@ class SelfEnhancementService:
                         "auto_fixable": False,
                     }
                 )
+        self._last_completed_scanners.add("permission_hygiene")
         return findings
 
     def scan_static_issues(self, root: Path) -> list[dict[str, Any]]:
@@ -418,6 +424,10 @@ class SelfEnhancementService:
             cwd=root,
             timeout=int(os.getenv("CURIE_ENHANCE_SCAN_TIMEOUT_SECONDS", "90")),
         )
+        if not res.get("timed_out") and res.get("returncode") in (0, 1):
+            self._last_completed_scanners.add("flake8")
+        else:
+            return findings
         line_re = re.compile(r"^(.+?):(\d+):(\d+):\s+([A-Z]\d+)\s+(.+)$")
         for line in (res["stdout"] or "").splitlines()[:50]:
             match = line_re.match(line.strip())
@@ -687,6 +697,17 @@ class SelfEnhancementService:
                     cur["status"] = (
                         "open" if raw.get("auto_fixable", True) else "needs_human"
                     )
+                elif cur.get("status") == "patch_ready" and cur.get("preview_id"):
+                    try:
+                        self.previews.load(str(owner_id), str(cur["preview_id"]))
+                    except Exception:
+                        cur["status"] = (
+                            "open" if raw.get("auto_fixable", True) else "needs_human"
+                        )
+                        cur["preview_id"] = ""
+                        cur["last_note"] = (
+                            "Prior preview expired or was rejected; reopened."
+                        )
                 saved = self._save_finding(owner_id, cur)
                 by_fp[fp] = saved
             else:
@@ -706,12 +727,17 @@ class SelfEnhancementService:
                 saved = self._save_finding(owner_id, record)
                 by_fp[fp] = saved
 
-        # Auto-close previously open static findings that no longer reproduce
+        # Auto-close previously open static findings ONLY when their scanner completed cleanly.
+        completed_sources = (
+            set(self._last_completed_scanners)
+            if self._last_completed_scanners
+            else {"bandit", "flake8", "permission_hygiene"}
+        )
         resolved_count = 0
         for fp, item in list(by_fp.items()):
             if (
                 fp not in seen_fps
-                and item.get("source") in {"bandit", "flake8", "permission_hygiene"}
+                and item.get("source") in completed_sources
                 and item.get("status") in {"open", "patch_ready", "needs_human"}
             ):
                 item["status"] = "resolved"
@@ -981,7 +1007,10 @@ class SelfEnhancementService:
 
         updated_files: dict[str, str] = {}
         for edit in raw_edits:
-            if not isinstance(edit, Mapping):
+            if not isinstance(edit, Mapping) or not all(
+                isinstance(edit.get(key), str)
+                for key in ("path", "target", "replacement")
+            ):
                 raise ValueError("Invalid edit entry in surgical proposal")
             rel = _safe_relative_path(str(edit.get("path") or ""))
             target_str = str(edit.get("target") or "")
@@ -1287,6 +1316,7 @@ class SelfEnhancementService:
         profile: Mapping[str, Any] | None = None,
         *,
         prepare_fix: bool | None = None,
+        queue_proactive: bool = True,
     ) -> dict[str, Any]:
         """Run one non-overlapping discovery + optional isolated remediation cycle."""
         profile = dict(profile or UserManager.get_user_profile(owner_id) or {})
@@ -1337,6 +1367,7 @@ class SelfEnhancementService:
                 report["base_sha"] = head["output"].strip().splitlines()[-1]
 
                 # Run discovery scanners cleanly
+                self._last_completed_scanners = set()
                 discovered: list[dict[str, Any]] = []
                 discovered.extend(self.scan_vulnerabilities(self.repo_root))
                 discovered.extend(self.scan_static_issues(self.repo_root))
@@ -1483,9 +1514,9 @@ class SelfEnhancementService:
                 "self_enhancement_last_status": saved["status"],
                 "self_enhancement_test_cursor": next_cursor,
             }
-            if saved.get("actionable"):
+            if saved.get("actionable") and queue_proactive:
                 updates["self_enhancement_pending_report_id"] = saved["id"]
-            else:
+            elif not saved.get("actionable"):
                 updates["self_enhancement_pending_report_id"] = ""
             UserManager.update_user_profile(owner_id, updates)
             return saved
@@ -1502,8 +1533,38 @@ class SelfEnhancementService:
             return None
         if not _background_capacity_available():
             return None
-        if str(profile.get("self_enhancement_pending_report_id") or ""):
-            return None
+        pending_id = str(profile.get("self_enhancement_pending_report_id") or "")
+        if pending_id:
+            stale = False
+            pending_rep = get_run_report(str(owner_id), pending_id)
+            if pending_rep is None:
+                stale = True
+            else:
+                created = _parse_time(pending_rep.get("created_at"))
+                if created and _utcnow() - created > timedelta(hours=24):
+                    stale = True
+                head_res = self._git("rev-parse", "HEAD")
+                cur_head = (
+                    head_res["output"].strip().splitlines()[-1]
+                    if head_res.get("returncode") == 0 and head_res.get("output")
+                    else ""
+                )
+                rep_sha = str(pending_rep.get("base_sha") or "").strip()
+                if cur_head and rep_sha and rep_sha != cur_head:
+                    stale = True
+                if not stale and pending_rep.get("preview_id"):
+                    try:
+                        self.previews.load(
+                            str(owner_id), str(pending_rep["preview_id"])
+                        )
+                    except Exception:
+                        stale = True
+            if stale:
+                UserManager.update_user_profile(
+                    owner_id, {"self_enhancement_pending_report_id": ""}
+                )
+            else:
+                return None
         last = _parse_time(profile.get("self_enhancement_last_run_at"))
         interval = max(
             1.0, min(float(profile.get("self_enhancement_interval_hours", 4)), 168.0)
@@ -1849,7 +1910,13 @@ async def handle_self_enhancement_command(
         )
 
     if lowered == "/enhance off":
-        UserManager.update_user_profile(owner_id, {"self_enhancement_enabled": False})
+        UserManager.update_user_profile(
+            owner_id,
+            {
+                "self_enhancement_enabled": False,
+                "self_enhancement_pending_report_id": "",
+            },
+        )
         return "Continuous self-enhancement is OFF. Existing findings and previews remain reviewable."
 
     if lowered in {"/enhance mode observe", "/enhance mode prepare"}:
@@ -1873,13 +1940,21 @@ async def handle_self_enhancement_command(
 
     if lowered == "/enhance scan":
         report = await asyncio.to_thread(
-            self_enhancement.run_cycle, owner_id, profile, prepare_fix=False
+            self_enhancement.run_cycle,
+            owner_id,
+            profile,
+            prepare_fix=False,
+            queue_proactive=False,
         )
         return render_enhancement_report(report)
 
     if lowered == "/enhance run":
         report = await asyncio.to_thread(
-            self_enhancement.run_cycle, owner_id, profile, prepare_fix=True
+            self_enhancement.run_cycle,
+            owner_id,
+            profile,
+            prepare_fix=True,
+            queue_proactive=False,
         )
         return render_enhancement_report(report)
 

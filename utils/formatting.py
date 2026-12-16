@@ -269,6 +269,14 @@ def telegram_html(text: str) -> str:
         index += 1
     source = "\n".join(rebuilt)
 
+    # Tokenize inline code BEFORE Markdown links so `[label](url)` inside
+    # backticks is preserved literally as code rather than rewritten as a link.
+    source = re.sub(
+        r"`([^`\n]+)`",
+        lambda match: token(f"<code>{html.escape(match.group(1))}</code>"),
+        source,
+    )
+
     def link(match: re.Match) -> str:
         label, url = match.group(1), html.unescape(match.group(2)).strip()
         if not _safe_telegram_link(url):
@@ -278,11 +286,6 @@ def telegram_html(text: str) -> str:
         )
 
     source = re.sub(r"\[([^\]\n]+)\]\(([^)\s]+)\)", link, source)
-    source = re.sub(
-        r"`([^`\n]+)`",
-        lambda match: token(f"<code>{html.escape(match.group(1))}</code>"),
-        source,
-    )
     source = html.escape(source)
 
     source = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", source, flags=re.MULTILINE)
@@ -297,8 +300,8 @@ def telegram_html(text: str) -> str:
         r"^&gt;\s?(.+)$", r"<blockquote>\1</blockquote>", source, flags=re.MULTILINE
     )
 
-    for index, rendered in enumerate(protected):
-        source = source.replace(f"\x00TG{index}\x00", rendered)
+    for index in range(len(protected) - 1, -1, -1):
+        source = source.replace(f"\x00TG{index}\x00", protected[index])
     return source.strip()
 
 

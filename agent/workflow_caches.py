@@ -48,9 +48,15 @@ def select_relevant_facts(user_profile: dict, query: str, top_n: int = 8) -> dic
         for word in re.findall(r"[a-z0-9]+", query.casefold())
         if len(word) > 1 and word not in _FACT_STOP_WORDS
     }
+    from memory.learning import is_protected_profile_key
+
     scored = []
     for k, v in user_profile.items():
-        if k in critical_keys or str(k).startswith("_"):
+        if (
+            k in critical_keys
+            or str(k).startswith("_")
+            or is_protected_profile_key(str(k))
+        ):
             continue
         fact_words = set(re.findall(r"[a-z0-9]+", f"{k} {v}".casefold()))
         score = len(query_words & fact_words)

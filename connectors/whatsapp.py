@@ -184,7 +184,8 @@ async def handle_message(message):
             for field in ("image", "photo", "document")
         ):
             await message.reply("I’m checking the attachment now, mon ami.")
-            user_message = await handle_media_message(message, message.text or "")
+            caption_or_text = getattr(message, "caption", None) or message.text or ""
+            user_message = await handle_media_message(message, caption_or_text)
             if not user_message:
                 await message.reply(
                     "I couldn't read that attachment, mon ami. Please try sending it again as an image, PDF, DOCX, or text file."
@@ -217,6 +218,8 @@ async def handle_message(message):
             )
         else:
             user_message = message.text or ""
+            if not user_message.strip():
+                return
 
         # Handle special commands
         if user_message.startswith("/start"):
@@ -225,14 +228,14 @@ async def handle_message(message):
             return
 
         if user_message.startswith("/busy"):
-            set_busy_temporarily(wa_user_id)
+            set_busy_temporarily(wa_user_id, internal_id=internal_id)
             await message.reply(
                 "D'accord! I'll let you focus for a while. I'll check in again later, mon ami."
             )
             return
 
         if user_message.startswith("/resume"):
-            clear_user_busy(wa_user_id)
+            clear_user_busy(wa_user_id, internal_id=internal_id)
             await message.reply("Bienvenue! I'm here and ready to chat again. 😊")
             return
 

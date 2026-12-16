@@ -51,6 +51,21 @@ def _fts_query(raw: str) -> str:
     return " OR ".join(tokens)
 
 
+def embedding_body_for_record(
+    subject: str, predicate: str, value: Any, evidence: str = ""
+) -> str:
+    """Canonical embedding text shared by MemoryService and PersonalMemoryGraph."""
+    return " ".join(
+        part
+        for part in (
+            str(subject or ""),
+            str(predicate or ""),
+            _record_body(value, str(evidence or "")),
+        )
+        if part
+    ).strip()
+
+
 def _record_body(value: Any, evidence: str = "") -> str:
     if isinstance(value, (dict, list, tuple)):
         rendered = json.dumps(value, sort_keys=True, default=str)
@@ -281,15 +296,12 @@ class PersonalMemoryGraph:
                 if not active:
                     continue
                 rid = str(row["record_id"])
-                text = " ".join(
-                    part
-                    for part in (
-                        str(row["subject"] or ""),
-                        str(row["predicate"] or ""),
-                        _record_body(doc.get("value"), str(doc.get("evidence") or "")),
-                    )
-                    if part
-                ).strip()
+                text = embedding_body_for_record(
+                    str(row["subject"] or ""),
+                    str(row["predicate"] or ""),
+                    doc.get("value"),
+                    str(doc.get("evidence") or ""),
+                )
                 if not text:
                     continue
                 digest = text_digest(text)

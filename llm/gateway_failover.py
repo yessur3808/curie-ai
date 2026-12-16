@@ -21,6 +21,15 @@ def _failed(answer):
     )
 
 
+def _is_non_outage_error(answer):
+    if not isinstance(answer, str):
+        return False
+    low = answer.lower()
+    return (
+        "prompt too long" in low or "context window" in low or "invalid_gateway_" in low
+    )
+
+
 def request_with_failover(prompt, **kwargs):
     from llm.local_gateway import request
 
@@ -37,9 +46,15 @@ def request_with_failover(prompt, **kwargs):
             answer = request(prompt, **kwargs)
         except PermissionError:
             raise  # Never bypass socket ownership / privacy checks.
-        except (OSError, ValueError, KeyError):
+        except ValueError as exc:
+            # Validation errors (e.g. malformed role/budget) are caller bugs, not
+            # primary model outages — never poison the primary for 5 minutes.
+            if str(exc).startswith("invalid_gateway_"):
+                return f"[Error: {exc}]"
             answer = "[Error: shared local inference gateway unavailable]"
-        if not _failed(answer) or not eligible:
+        except (OSError, KeyError):
+            answer = "[Error: shared local inference gateway unavailable]"
+        if not _failed(answer) or not eligible or _is_non_outage_error(answer):
             return answer
         with _lock:
             _unhealthy_until[key] = time.monotonic() + 300

@@ -43,7 +43,13 @@ from typing import Optional
 from dotenv import load_dotenv
 from llm.chat_prompt import as_chat_prompt
 
-load_dotenv()
+if os.getenv("PYTHON_DOTENV_DISABLED", "").strip().lower() not in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}:
+    load_dotenv()
 
 logger = logging.getLogger(__name__)
 

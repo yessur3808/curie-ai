@@ -187,7 +187,9 @@ async def maybe_run_semantic_react(
         except Exception:
             recent_history = []
 
-        sem_matches = discover_semantic_tools(user_text, min_score=0.68)
+        sem_matches = discover_semantic_tools(
+            user_text, min_score=0.68, owner_id=str(internal_id)
+        )
         hinted = tuple(m.tool_name for m in sem_matches)
         if not hinted and recent_history:
             hinted = detect_anaphoric_read_followup(user_text, recent_history)

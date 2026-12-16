@@ -1029,7 +1029,12 @@ def main():
         else:
             logger.info("Proactive messaging has no push-capable connector to use")
 
-    if os.getenv("X_AUTOPOST_ENABLED", "false").lower() == "true":
+    if os.getenv("X_AUTOPOST_ENABLED", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
         try:
             from services.x_autopost import XAutopostService, status_snapshot
 

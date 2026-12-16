@@ -224,6 +224,17 @@ def _process_envelope(envelope: dict) -> None:
     text = data_msg.get("message") or ""
     attachments = data_msg.get("attachments") or []
     source = inner.get("source") or inner.get("sourceNumber") or ""
+    group_info = data_msg.get("groupInfo") or {}
+    group_id = (
+        str(group_info.get("groupId") or "").strip()
+        if isinstance(group_info, dict)
+        else ""
+    )
+    reply_target = group_id or source
+    quote = data_msg.get("quote") or {}
+    reply_to_text = (
+        str(quote.get("text") or "").strip()[:1000] if isinstance(quote, dict) else ""
+    )
 
     if (not text and not attachments) or not source:
         return
@@ -238,11 +249,19 @@ def _process_envelope(envelope: dict) -> None:
             media_path, filename, content_type = _download_signal_attachment(
                 item, api_url
             )
+            kind = (
+                "image"
+                if str(content_type).startswith("image/")
+                else ("audio" if str(content_type).startswith("audio/") else "file")
+            )
             attachment_descriptors.append(
                 {
+                    "id": str(item.get("id") or filename),
+                    "kind": kind,
                     "filename": filename,
                     "content_type": content_type,
-                    "size": int(item.get("size") or 0),
+                    "size_bytes": int(item.get("size") or 0),
+                    "source": "signal",
                 }
             )
             from services.media_ingestion import prepare_attachment_message
@@ -258,29 +277,36 @@ def _process_envelope(envelope: dict) -> None:
             )
         except Exception as exc:
             logger.warning("Signal attachment processing failed: %s", exc)
-            _send_signal_message(source, str(exc))
+            _send_signal_message(
+                reply_target,
+                "I couldn't process that attachment safely. Please try sending it again.",
+            )
             return
         finally:
             if media_path:
                 Path(media_path).unlink(missing_ok=True)
 
     internal_id = _get_internal_id(source)
+    msg_ts = data_msg.get("timestamp") or inner.get("timestamp")
+    message_id = f"{source}:{msg_ts}" if msg_ts else str(uuid.uuid4())
     normalized_input = {
         "platform": "signal",
         "external_user_id": source,
-        "external_chat_id": source,
-        "message_id": str(uuid.uuid4()),
+        "external_chat_id": reply_target,
+        "message_id": message_id,
         "text": text,
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
+        "connector_account_id": os.getenv("SIGNAL_PHONE_NUMBER", _PHONE) or "default",
         "attachments": attachment_descriptors,
+        **({"reply_to_text": reply_to_text} if reply_to_text else {}),
     }
 
     # The Signal polling loop runs in a plain thread (no asyncio event loop),
     # so we dispatch through the persistent shared loop.
     result = _run_async(_workflow.process_message(normalized_input))
     response_text = result.get("text", "[Error: No response]")
-    _send_signal_message(source, response_text)
+    _send_signal_message(reply_target, response_text)
 
 
 def start_signal_bot(workflow: ChatWorkflow) -> None:

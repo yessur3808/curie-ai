@@ -493,17 +493,27 @@ async def execute_request(
 
         started_at = datetime.now(timezone.utc)
         registry = get_runtime_registry()
-        definition = (
-            registry.get(req.action)
-            if hasattr(registry, "get")
-            else SimpleNamespace(
-                version="unknown",
-                approval_policy="per_invocation" if req.needs_approval else "never",
-                risk="read_only",
-                audit_redactions=frozenset(),
-                idempotency=SimpleNamespace(mode="read_only", safe_retry=True),
+        try:
+            definition = (
+                registry.get(req.action)
+                if hasattr(registry, "get")
+                else SimpleNamespace(
+                    version="unknown",
+                    approval_policy="per_invocation" if req.needs_approval else "never",
+                    risk="read_only",
+                    audit_redactions=frozenset(),
+                    idempotency=SimpleNamespace(mode="read_only", safe_retry=True),
+                )
             )
-        )
+        except KeyError:
+            _capture(
+                _outcome,
+                status="failed",
+                capability=req.action,
+                verification_status="failed",
+                error_type="missing_executor",
+            )
+            return "I do not have an executor for that action."
         execution_params = dict(req.params)
         materialized_preview = None
         if approved:
@@ -668,15 +678,6 @@ async def execute_request(
             retryable=False,
         )
         return result
-    except KeyError:
-        _capture(
-            _outcome,
-            status="failed",
-            capability=req.action,
-            verification_status="failed",
-            error_type="missing_executor",
-        )
-        return "I do not have an executor for that action."
     except Exception as exc:
         materialized_preview = locals().get("materialized_preview")
         if materialized_preview is not None:

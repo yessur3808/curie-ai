@@ -136,7 +136,10 @@ async def kakao_webhook(request: Request) -> JSONResponse:
     kakao_user_id = ((body.get("userRequest") or {}).get("user") or {}).get(
         "id", "unknown"
     )
-    block_id = (body.get("action") or {}).get("id", str(uuid.uuid4()))
+    block_id = str((body.get("action") or {}).get("id") or "skill")
+    # Kakao SkillPayload v2 action.id is a static block ID; include a unique
+    # per-request suffix so subsequent user turns never collide in dedupe_cache.
+    unique_msg_id = f"{block_id}:{uuid.uuid4().hex[:12]}"
 
     if not utterance:
         return JSONResponse(
@@ -149,10 +152,12 @@ async def kakao_webhook(request: Request) -> JSONResponse:
         "platform": "kakaotalk",
         "external_user_id": kakao_user_id,
         "external_chat_id": kakao_user_id,
-        "message_id": block_id,
+        "message_id": unique_msg_id,
         "text": utterance,
         "timestamp": datetime.datetime.now(datetime.timezone.utc),
         "internal_id": internal_id,
+        "connector_account_id": block_id,
+        "attachments": [],
     }
 
     result = await _workflow.process_message(normalized_input)

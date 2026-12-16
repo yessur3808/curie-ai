@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import re
 import time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 _ABBREVIATIONS = frozenset(
     {
@@ -195,17 +195,32 @@ class ThrottledStreamEditor:
 
         Returns True when an in-place progressive message was finalized (caller
         does not need to send a duplicate message), or False when nothing was
-        streamed yet.
+        streamed yet, the response exceeds max_preview_chars, or the edit failed.
         """
         async with self._lock:
             if self._message_handle is None:
                 return False
             clean = str(final_text or "").strip()
-            if clean:
-                await self._edit_message(
-                    self._message_handle, clean[: self._max_preview_chars]
-                )
-            return True
+            if not clean or len(clean) > self._max_preview_chars:
+                return False
+            try:
+                edited = await self._edit_message(self._message_handle, clean)
+            except Exception:
+                return False
+            return edited is not False
+
+    async def discard(
+        self, delete_fn: Callable[[Any], Awaitable[Any]] | None = None
+    ) -> None:
+        """Best-effort removal of an orphaned preview message before chunked/voice delivery."""
+        async with self._lock:
+            handle = self._message_handle
+            self._message_handle = None
+        if handle is not None and delete_fn is not None:
+            try:
+                await delete_fn(handle)
+            except Exception:
+                pass
 
 
 def stream_safe_for_direct_release(prompt, user_text: str, role: str) -> bool:

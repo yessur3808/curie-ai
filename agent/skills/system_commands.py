@@ -96,9 +96,11 @@ except ImportError:
 # ─── Regex patterns ───────────────────────────────────────────────────────────
 
 # Explicit slash-command prefix: /curie <cmd>, /status, /metrics, …
+# Bare /memory keeps legacy system-command detection, while /memory <subcommand>
+# belongs exclusively to personal memory privacy controls (memory/adaptive.py).
 _SLASH_PREFIX = re.compile(
     r"^/(?:curie\s+)?(?P<cmd>status|metrics|tasks|doctor|logs|start|stop|restart|service"
-    r"|channel|cron|memory|auth)",
+    r"|channel|cron|memory(?!\s+\S)|auth)\b",
     re.IGNORECASE,
 )
 

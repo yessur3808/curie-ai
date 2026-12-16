@@ -242,6 +242,7 @@ class ChatWorkflow:
         )
         self.model_service = ModelConversationService(llm_manager)
         self.learning_service = ConversationLearningService(_LEARNING_EXECUTOR)
+        self._last_playbook_ids: dict[str, tuple[str, ...]] = {}
         self.dialogue_state = DialogueStateStore()
         self.context_budgeter = ContextBudgeter()
         self.plan_executor = PlanExecutor()
@@ -815,6 +816,65 @@ class ChatWorkflow:
         if pre_react_response is not None:
             return pre_react_response
 
+        # Priority deterministic owner controls (memory privacy, brief opt-outs,
+        # schedule controls, /enhance, /autonomy, /proactive) MUST run before
+        # operational intent routing so home_control / observatory / calculator
+        # / system_commands cannot hijack them.
+        from agent.workflow_controls import (
+            dispatch_deterministic_controls,
+            dispatch_priority_controls,
+        )
+
+        reply_to_text = str(normalized_input.get("reply_to_text") or "").strip()[:1000]
+        reply_to_from_bot = normalized_input.get("reply_to_from_bot")
+        if reply_to_from_bot is not None:
+            reply_to_from_bot = bool(reply_to_from_bot)
+        recent_assistant_texts: tuple[str, ...] = ()
+        if not user_text.lstrip().startswith("/"):
+            try:
+                sm_ctrl = get_session_manager()
+                recent_assistant_texts = tuple(
+                    str(m.get("content") or "")
+                    for m in reversed(sm_ctrl.get_history(platform, internal_id)[-10:])
+                    if str(m.get("role") or "").casefold() == "assistant"
+                    and str(m.get("content") or "").strip()
+                )[:5]
+            except Exception:
+                recent_assistant_texts = ()
+
+        priority_control = await dispatch_priority_controls(
+            internal_id=str(internal_id),
+            user_text=user_text,
+            platform=str(platform),
+            start_time=start_time,
+            user_manager=UserManager,
+            reply_to_text=reply_to_text,
+            reply_to_from_bot=reply_to_from_bot,
+            recent_assistant_messages=recent_assistant_texts,
+        )
+        if priority_control is not None:
+            try:
+                from services.proactive_policy import mark_user_response
+
+                mark_user_response(
+                    str(internal_id), UserManager.get_user_profile(internal_id) or {}
+                )
+            except Exception:
+                pass
+            if not user_text.lstrip().startswith("/"):
+                try:
+                    sm_p = get_session_manager()
+                    sm_p.add_message(platform, internal_id, "user", user_text)
+                    sm_p.add_message(
+                        platform,
+                        internal_id,
+                        "assistant",
+                        str(priority_control.get("text") or ""),
+                    )
+                except Exception:
+                    pass
+            return priority_control
+
         # Explicit operational work bypasses personality memory, adaptive recall,
         # prompt construction, and model inference. The typed plan is created by
         # the wrapper before this core path starts, so references and dependencies
@@ -969,22 +1029,6 @@ class ChatWorkflow:
                 }
 
         # Deterministic control-plane handlers (extracted to workflow_controls.py).
-        from agent.workflow_controls import dispatch_deterministic_controls
-
-        reply_to_text = str(normalized_input.get("reply_to_text") or "").strip()[:1000]
-        recent_assistant_texts: tuple[str, ...] = ()
-        if not user_text.lstrip().startswith("/"):
-            try:
-                sm_ctrl = get_session_manager()
-                recent_assistant_texts = tuple(
-                    str(m.get("content") or "")
-                    for m in reversed(sm_ctrl.get_history(platform, internal_id)[-10:])
-                    if str(m.get("role") or "").casefold() == "assistant"
-                    and str(m.get("content") or "").strip()
-                )[:5]
-            except Exception:
-                recent_assistant_texts = ()
-
         control_response = await dispatch_deterministic_controls(
             internal_id=str(internal_id),
             user_text=user_text,
@@ -992,9 +1036,18 @@ class ChatWorkflow:
             start_time=start_time,
             user_manager=UserManager,
             reply_to_text=reply_to_text,
+            reply_to_from_bot=reply_to_from_bot,
             recent_assistant_messages=recent_assistant_texts,
         )
         if control_response is not None:
+            try:
+                from services.proactive_policy import mark_user_response
+
+                mark_user_response(
+                    str(internal_id), UserManager.get_user_profile(internal_id) or {}
+                )
+            except Exception:
+                pass
             return control_response
 
         try:
@@ -1530,6 +1583,7 @@ class ChatWorkflow:
             # Submitted to a bounded thread pool (max 2 workers) so concurrent
             # extractions are capped and the main event-loop thread pool is not starved.
             if not off_the_record_turn:
+                prev_playbooks = self._last_playbook_ids.get(str(internal_id), ())
                 self.learning_service.submit(
                     internal_id,
                     user_text,
@@ -1537,6 +1591,7 @@ class ChatWorkflow:
                     source_message_id=message_id,
                     source_channel=platform,
                     history=history,
+                    last_playbook_ids=prev_playbooks,
                 )
             try:
                 from services.proactive_loops import record_engagement_hour
@@ -1548,7 +1603,7 @@ class ChatWorkflow:
                     local_now = datetime.now(pytz.timezone(user_tz_name))
                 except Exception:
                     local_now = datetime.now(timezone.utc)
-                self._learning_executor.submit(
+                _LEARNING_EXECUTOR.submit(
                     record_engagement_hour, str(internal_id), local_now.hour
                 )
             except Exception:
@@ -2729,6 +2784,12 @@ class ChatWorkflow:
                         user_text,
                         adaptive_memories=adaptive_memories,
                     )
+                    if cognitive_ctx.playbook_ids:
+                        if not hasattr(self, "_last_playbook_ids"):
+                            self._last_playbook_ids = {}
+                        self._last_playbook_ids[str(internal_id)] = tuple(
+                            cognitive_ctx.playbook_ids
+                        )
                     if cognitive_ctx.lines:
                         lines.extend(cognitive_ctx.lines)
                 except Exception as exc:
