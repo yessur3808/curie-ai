@@ -243,6 +243,9 @@ TOOL_PARAMETER_SPECS: dict[str, ParameterSpec] = {
         + (("service_type", "1"),)
     ),
     "weather": ParameterSpec(required=("query",), validators=(("query", _NONEMPTY),)),
+    "market_research": ParameterSpec(
+        required=("query",), validators=(("query", _NONEMPTY),)
+    ),
     "schwab_portfolio": ParameterSpec(),
     "research": ParameterSpec(required=("query",), validators=(("query", _NONEMPTY),)),
     "inspect_project": ParameterSpec(
@@ -501,6 +504,11 @@ def classify_request(
     text = without_weather_preface(strip_untrusted_attachment_blocks(text))
     if not text or discussion_only(text):
         return None
+    from agent.tooling.market_research import market_command
+
+    market = market_command(text)
+    if market:
+        return ToolRequest("market_research", {"query": market})
     if history:
         weather_followup = re.fullmatch(
             r"\s*(?:wait[, ]+|and[, ]+|actually[, ]+|ok(?:ay)?[, ]+)?"
