@@ -836,3 +836,71 @@ def test_gateway_phase4b_sandbox_cron_and_phase2b_outbound_backoff(rust_gateway)
     )
     assert st_f2 == 200
     assert json.loads(raw_f2)["outcome"] == "dead_letter"
+
+
+def test_phase3c_rust_gateway_decrypts_real_python_fernet_vault(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+    from services import credential_vault
+
+    vault_file = tmp_path / ".curie_credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("CURIE_CREDENTIAL_BACKEND", "file")
+    monkeypatch.setenv("CURIE_CREDENTIAL_STORE", str(vault_file))
+    monkeypatch.setenv("CURIE_CREDENTIAL_KEY", fernet_key)
+
+    # Write real encrypted vault entries via Python's services/credential_vault.py
+    credential_vault.put_credential(
+        "owner-yaser", "nvidia_nim", {"configured": True, "note": "interop-test"}
+    )
+    credential_vault.put_credential("owner-yaser", "google:gmail", {"configured": True})
+
+    binary = gateway_rust.resolve_gateway_binary(build_if_missing=True)
+    cmd = gateway_rust.build_gateway_serve_command(
+        binary=binary,
+        host="127.0.0.1",
+        port=0,
+        state_dir=tmp_path / "vault-state",
+        print_addr=True,
+    )
+    env = dict(os.environ)
+    env.pop("CURIE_API_AUTH_TOKEN", None)
+    env["CURIE_CREDENTIAL_STORE"] = str(vault_file)
+    env["CURIE_CREDENTIAL_KEY"] = fernet_key
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    try:
+        assert proc.stdout is not None
+        base_url = proc.stdout.readline().strip().removeprefix("LISTENING ").strip()
+
+        st, _, raw = _http_call(
+            f"{base_url}/api/gateway/vault/status?owner_id=owner-yaser"
+        )
+        assert st == 200
+        status = json.loads(raw)
+        assert status["vault_readable"] is True
+        assert status["plaintextFilesForbidden"] is True
+        assert status["keysConfigured"]["nvidia_nim"] is True
+        assert status["keysConfigured"]["gmail"] is True
+        assert status["keysConfigured"]["openrouter"] is False
+        assert "interop-test" not in raw.decode("utf-8")
+
+        # Another owner sees all keys as False (strict owner_id hashing)
+        st_other, _, raw_other = _http_call(
+            f"{base_url}/api/gateway/vault/status?owner_id=stranger"
+        )
+        assert st_other == 200
+        assert json.loads(raw_other)["keysConfigured"]["nvidia_nim"] is False
+
+        # Relaxing permissions to 0644 causes Rust vault reader to refuse decryption
+        os.chmod(vault_file, 0o644)
+        st_bad, _, raw_bad = _http_call(
+            f"{base_url}/api/gateway/vault/status?owner_id=owner-yaser"
+        )
+        assert st_bad == 200
+        bad = json.loads(raw_bad)
+        assert bad["vault_readable"] is False
+        assert "0600" in bad["error"]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)

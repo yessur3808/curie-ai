@@ -36,7 +36,10 @@ use crate::policy::{evaluate_privacy_route, ActionPreviewStore};
 use crate::sandbox::run_sandboxed_command;
 use crate::scheduler::CronScheduler;
 use crate::upstream::LoopbackUpstream;
-use crate::ws::{authorize_ws_upgrade, handle_ws_chat_session, is_allowed_ws_origin};
+use crate::vault::{default_vault_store_path, vault_status_for_owner};
+use crate::ws::{
+    authorize_ws_upgrade, extract_query_param, handle_ws_chat_session, is_allowed_ws_origin,
+};
 
 const MAX_BODY_BYTES: usize = 131_072;
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'";
@@ -265,7 +268,7 @@ fn handle_connection(
     }
 
     let result = match method {
-        "GET" => handle_get(route, gw, &mut writer, shutdown),
+        "GET" => handle_get(route, raw_target, gw, &mut writer, shutdown),
         "POST" => {
             if content_length > MAX_BODY_BYTES {
                 write_json(
@@ -298,6 +301,7 @@ fn handle_connection(
 
 fn handle_get(
     route: &str,
+    raw_target: &str,
     gw: &SharedGateway,
     writer: &mut TcpStream,
     shutdown: &AtomicBool,
@@ -343,6 +347,15 @@ fn handle_get(
 
     if route == "/api/gateway/cron/list" {
         return write_json(writer, 200, &gw.scheduler.list_json());
+    }
+
+    if route == "/api/gateway/vault/status" {
+        let owner_id =
+            extract_query_param(raw_target, "owner_id").unwrap_or_else(|| "default".to_string());
+        let key = std::env::var("CURIE_CREDENTIAL_KEY").ok();
+        let store_path = default_vault_store_path();
+        let status = vault_status_for_owner(&owner_id, &store_path, key.as_deref());
+        return write_json(writer, 200, &status);
     }
 
     if route == "/api/gateway/llm/status" {
@@ -392,6 +405,7 @@ fn handle_get(
                     JsonValue::from("bounded_tool_sandbox"),
                     JsonValue::from("cron_scheduler"),
                     JsonValue::from("outbound_delivery_backoff"),
+                    JsonValue::from("fernet_vault_reader"),
                     JsonValue::from("presence_hud"),
                 ]),
             ),

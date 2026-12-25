@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: install install-optional native-all native-check memory-kernel memory-kernel-check media-transport media-transport-check api-voice-runtime api-voice-runtime-check connector-gateway connector-gateway-check device-resolver device-resolver-check task-engine task-engine-check runtime-kernel runtime-kernel-check run start test migrate migrate-down lint format check install-hooks shell verify help
+.PHONY: install install-optional native-all native-check memory-kernel memory-kernel-check media-transport media-transport-check api-voice-runtime api-voice-runtime-check connector-gateway connector-gateway-check device-resolver device-resolver-check task-engine task-engine-check runtime-kernel runtime-kernel-check presence-check gateway-check rust-core-check run start test migrate migrate-down lint format check install-hooks shell verify help
 .PHONY: db-start db-stop db-restart db-status setup-db
 .PHONY: run-telegram run-discord run-whatsapp run-api run-all
 .PHONY: check-ports test-imports clean sync-env sync-env-add sync-env-clean sync-env-backup restart-clean
@@ -93,6 +93,24 @@ runtime-kernel-check:  ## Check Rust persistence, ingress, language, telemetry, 
 	cargo test --locked --manifest-path native/runtime_kernel/Cargo.toml
 	CURIE_RUNTIME_KERNEL=rust CURIE_TASK_ENGINE=rust .venv/bin/pytest -q tests/test_runtime_kernel_native.py tests/test_task_engine_native.py tests/test_persistence_repositories.py tests/test_media_ingestion.py tests/test_observability.py
 	CURIE_TASK_ENGINE=rust .venv/bin/python -m scripts.profile_runtime_kernel --mode rust --iterations 100
+
+presence-check:  ## Format, lint, build, and test the zero-dependency Rust Presence binary and Web HUD
+	cargo fmt --manifest-path presence/Cargo.toml -- --check
+	cargo clippy --manifest-path presence/Cargo.toml --all-targets -- -D warnings
+	cargo test --manifest-path presence/Cargo.toml
+	cargo build --release --manifest-path presence/Cargo.toml
+	node --test tests/frontend/presence_hud.test.mjs
+	.venv/bin/pytest -q tests/test_presence_hud.py
+
+gateway-check:  ## Format, lint, build, test, and benchmark the Rust curie-gateway binary
+	cargo fmt --manifest-path gateway/Cargo.toml -- --check
+	cargo clippy --manifest-path gateway/Cargo.toml --all-targets -- -D warnings
+	cargo test --manifest-path gateway/Cargo.toml
+	cargo build --release --manifest-path gateway/Cargo.toml
+	.venv/bin/pytest -q tests/test_rust_gateway_parity.py
+	.venv/bin/python -m scripts.benchmark_rust_gateway --requests 50
+
+rust-core-check: presence-check gateway-check  ## Verify Rust Presence HUD, Web frontend, and Rust Gateway end-to-end
 
 verify:  ## Verify setup and dependencies
 	python scripts/verify_setup.py

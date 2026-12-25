@@ -11,6 +11,7 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod server;
 pub mod upstream;
+pub mod vault;
 pub mod ws;
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ mod tests {
     use crate::scheduler::{CronSchedule, CronScheduler};
     use crate::server::{start_gateway, GatewayConfig};
     use crate::upstream::LoopbackUpstream;
+    use crate::vault::{aes128_decrypt_block, fernet_decrypt, load_vault_documents, VaultError};
     use crate::ws::{is_allowed_ws_origin, read_ws_frame, websocket_accept_key, WsFrame};
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -847,5 +849,42 @@ data: [DONE]\n\n";
         assert_eq!(outcome2, "dead_letter");
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn phase3c_aes128_fips197_vector_and_vault_permission_guards() {
+        // FIPS-197 Appendix B official AES-128 test vector
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let ciphertext: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
+        ];
+        let expected_plaintext: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        assert_eq!(aes128_decrypt_block(&key, &ciphertext), expected_plaintext);
+
+        // Invalid Fernet key & invalid token rejected cleanly
+        assert_eq!(fernet_decrypt("short", "aaaa"), Err(VaultError::InvalidKey));
+
+        // Non-0600 credential file is refused before decryption
+        let tmp = temp_dir("vault-perm");
+        let enc_file = tmp.join("creds.enc");
+        fs::write(&enc_file, "dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&enc_file, fs::Permissions::from_mode(0o644)).unwrap();
+            let valid_b64_key = base64_encode(&[0x42u8; 32]);
+            assert_eq!(
+                load_vault_documents(&enc_file, &valid_b64_key),
+                Err(VaultError::InsecurePermissions)
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

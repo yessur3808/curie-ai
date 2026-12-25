@@ -532,6 +532,40 @@ jobs:
       - name: Verify a real public patch with networking disabled in the test container
         run: python -m scripts.smoke_contribution_sandbox
 
+  rust-presence-gateway:
+    name: Rust Presence HUD & Gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python test dependencies
+        run: pip install -r requirements-ci.txt
+      - name: Format, clippy, test, and release-build Rust presence and gateway binaries
+        run: |
+          cargo fmt --manifest-path presence/Cargo.toml -- --check
+          cargo clippy --manifest-path presence/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path presence/Cargo.toml
+          cargo build --release --manifest-path presence/Cargo.toml
+          cargo fmt --manifest-path gateway/Cargo.toml -- --check
+          cargo clippy --manifest-path gateway/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path gateway/Cargo.toml
+          cargo build --release --manifest-path gateway/Cargo.toml
+      - name: Run Web Presence HUD frontend tests
+        run: node --test tests/frontend/presence_hud.test.mjs
+      - name: Run Python parity, Fernet vault interop, and benchmark smoke test
+        run: |
+          pytest -q tests/test_presence_hud.py tests/test_rust_gateway_parity.py
+          python -m scripts.benchmark_rust_gateway --requests 25
+
   release-ready:
     name: Release readiness
     if: always()
@@ -545,6 +579,7 @@ jobs:
       - rust-task-engine
       - rust-runtime-kernel
       - rust-api-voice-runtime
+      - rust-presence-gateway
       - unit-tests
       - integration-tests
       - security-tests
@@ -566,6 +601,7 @@ jobs:
           RUST_TASK_ENGINE: ${{ needs.rust-task-engine.result }}
           RUST_RUNTIME_KERNEL: ${{ needs.rust-runtime-kernel.result }}
           RUST_API_VOICE_RUNTIME: ${{ needs.rust-api-voice-runtime.result }}
+          RUST_PRESENCE_GATEWAY: ${{ needs.rust-presence-gateway.result }}
           UNIT_TESTS: ${{ needs.unit-tests.result }}
           INTEGRATION_TESTS: ${{ needs.integration-tests.result }}
           SECURITY_TESTS: ${{ needs.security-tests.result }}
@@ -584,6 +620,7 @@ jobs:
             "$RUST_TASK_ENGINE" \
             "$RUST_RUNTIME_KERNEL" \
             "$RUST_API_VOICE_RUNTIME" \
+            "$RUST_PRESENCE_GATEWAY" \
             "$UNIT_TESTS" \
             "$INTEGRATION_TESTS" \
             "$SECURITY_TESTS" \

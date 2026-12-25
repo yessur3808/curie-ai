@@ -63,10 +63,11 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Phase 2B implemented in**: `gateway/src/connectors.rs` outbound delivery ledger (`/api/gateway/connectors/outbound/{enqueue,pop,ack,fail}`) with deterministic exponential backoff (`2^attempt`, capped at 300s) and dead-letter queue tracking.
 - **Remaining in Phase 2**: Platform-specific outbound HTTPS bot transport workers (Telegram/Discord/Slack API clients) replacing long-running Python bot loops.
 
-### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A + 3B Implemented**
+### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A + 3B + 3C Implemented**
 - **Phase 3A implemented in**: `gateway/src/crypto.rs` (RFC-6234 SHA-256) and `gateway/src/policy.rs` (deterministic Cloud Fast Lane Privacy Router blocking `memory`, `email`, `calendar`, `files`, `secrets`, `personal_data`, `tool_evidence` + immutable owner-bound SHA-256 `ActionPreviewStore` exposed on `/api/gateway/previews` and `/api/presence/cloud/route-preview`).
 - **Phase 3B implemented in**: `gateway/src/kernel.rs` (zero-latency deterministic Turn Intent & Risk Recognizer matching `services/trained_voice/action_boundary.py`, secret-redacted per-owner isolated `SessionMemoryStore` wired directly into Python-free `DirectLlmClient` multi-turn chat, and `validate_vault_env_destination` matching `services/vault_runtime.py`).
-- **Remaining in Phase 3**: Full multi-step tool-planning loop and Infisical/Fernet AES-GCM Vault client in Rust (`services/credential_vault.py`, `services/vault_runtime.py`).
+- **Phase 3C implemented in**: `gateway/src/vault.rs` (pure-Rust FIPS-197 AES-128-CBC + HMAC-SHA256 Fernet v0x80 verify-then-decrypt reader, bit-for-bit interoperable with Python `services/credential_vault.py`, enforcing `0600` permissions and exposing boolean-only key presence at `GET /api/gateway/vault/status?owner_id=...`).
+- **Remaining in Phase 3**: Remote Infisical HTTP client (`services/infisical_store.py`) and multi-step tool-planning loop.
 
 ### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`) — **Phase 4A + 4B Implemented**
 - **Phase 4A implemented in**: `gateway/src/llm.rs` (`DirectLlmClient` + `ProviderCircuitBreaker`), enabled via `curie gateway serve --llm-url http://127.0.0.1:8080 --llm-model <name>`:
