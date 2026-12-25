@@ -127,12 +127,22 @@ def _owner_hash(owner_id: str) -> str:
 
 class ActionPreviewStore:
     def __init__(self, root: Path | None = None):
-        self.root = root or Path(
+        self._root = Path(root) if root is not None else None
+
+    @property
+    def root(self) -> Path:
+        if self._root is not None:
+            return self._root
+        return Path(
             os.getenv(
                 "CURIE_ACTION_PREVIEW_DIR",
                 str(assistant_state_dir() / "action-previews"),
             )
         )
+
+    @root.setter
+    def root(self, value: Path | str | None) -> None:
+        self._root = Path(value) if value is not None else None
 
     def _path(self, owner_id: str, preview_id: str) -> Path:
         if not re.fullmatch(r"[a-f0-9]{16}", str(preview_id)):

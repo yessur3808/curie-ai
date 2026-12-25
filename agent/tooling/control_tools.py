@@ -87,12 +87,34 @@ class PilotPreviewTool:
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, timeout=4
         ) as client:
-            response = await client.post(
-                f"http://127.0.0.1:{port}/companion/v1/pilot/plans",
-                headers={"Authorization": f"Bearer {token}"},
-                json=plan.model_dump(exclude_none=True),
-            )
-            response.raise_for_status()
+            try:
+                response = await client.post(
+                    f"http://127.0.0.1:{port}/companion/v1/pilot/plans",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json=plan.model_dump(exclude_none=True),
+                )
+            except httpx.HTTPError:
+                return ToolResult(
+                    "Mac Pilot bridge is unreachable. No Mac actions executed.",
+                    {"status": "unavailable"},
+                    "mac_pilot_preview",
+                )
+            if response.status_code >= 400:
+                reasons = {
+                    401: "Mac Pilot bridge authentication failed.",
+                    403: "Mac Pilot preview was refused by policy (disabled, stopped, or app not allowlisted).",
+                    422: "Mac Pilot preview was rejected as invalid or sensitive.",
+                    429: "Review existing pending Mac Pilot plans before proposing another.",
+                }
+                return ToolResult(
+                    reasons.get(
+                        response.status_code,
+                        "Mac Pilot preview could not be created.",
+                    )
+                    + " No Mac actions executed.",
+                    {"status": "rejected", "http_status": response.status_code},
+                    "mac_pilot_preview",
+                )
             preview = response.json()
         data = {key: preview[key] for key in ("id", "steps", "dry_run", "status")}
         message = (

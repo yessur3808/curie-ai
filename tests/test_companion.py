@@ -38,10 +38,29 @@ async def client(monkeypatch, tmp_path, admin):
     monkeypatch.setenv("CURIE_COMPANION_OWNER", "owner")
     token = secrets.token_hex(32)
     monkeypatch.setenv("CURIE_VOICE_API_TOKEN", token)
-    for feature in ("PILOT", "WAKE", "REMOTE_MODELS", "FAST_LANE"):
+    for feature in ("PILOT", "WAKE", "REMOTE_MODELS", "FAST_LANE", "PILOT_TEXT_ENTRY"):
         monkeypatch.delenv(f"CURIE_{feature}_ENABLED", raising=False)
-    monkeypatch.delenv("CURIE_WAKE_PHRASE", raising=False)
-    monkeypatch.delenv("CURIE_PILOT_APPS", raising=False)
+    for var in (
+        "CURIE_WAKE_PHRASE",
+        "CURIE_WAKE_ALIASES",
+        "CURIE_WAKE_CHALLENGE",
+        "CURIE_SPEAKER_BACKEND",
+        "CURIE_SPEAKER_MODEL",
+        "CURIE_SPEAKER_THRESHOLD",
+        "CURIE_SPEAKER_COHORT_PATH",
+        "CURIE_SPEAKER_MARGIN",
+        "CURIE_PILOT_APPS",
+        "CURIE_PILOT_TEXT_APPS",
+        "CURIE_PILOT_EXECUTION_LEASE_SECONDS",
+        "CURIE_FAST_LANE_SEMANTIC_GATE",
+        "CURIE_FAST_LANE_NVIDIA_MODEL",
+        "CURIE_FAST_LANE_OPENROUTER_MODEL",
+        "CURIE_FAST_LANE_TIMEOUT_SECONDS",
+        "CURIE_FAST_LANE_MAX_TOKENS",
+        "CURIE_FAST_LANE_COOLDOWN_SECONDS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    fast_lane.reset_runtime_state()
     from services.trained_voice import api as bridge
 
     hud = Presence()
@@ -334,8 +353,8 @@ async def test_existing_agent_stop_is_scoped(client, pilot):
 
 @pytest.fixture
 def cloud(monkeypatch, client):
-    monkeypatch.setenv("CURIE_REMOTE_MODELS_ENABLED", "true")
     monkeypatch.setenv("CURIE_FAST_LANE_ENABLED", "true")
+    monkeypatch.delenv("CURIE_REMOTE_MODELS_ENABLED", raising=False)
     local = []
     sent = []
 
@@ -379,7 +398,7 @@ async def test_only_fixed_public_prompt_leaves_machine(client, cloud, provider, 
     assert json.loads(request.content) == {
         "model": fast_lane.PROVIDERS[provider][1],
         "messages": [{"role": "user", "content": preview["public_prompt"]}],
-        "max_tokens": 256,
+        "max_tokens": 512,
         "stream": False,
     }
     assert request.headers["Authorization"].startswith("Bearer ")
@@ -428,7 +447,7 @@ async def test_unknown_or_private_turns_never_resolve_keys(client, cloud, monkey
         {"model": "anything"},
     ):
         assert (await client.post("casual", json=body | extra)).status_code == 422
-    monkeypatch.delenv("CURIE_REMOTE_MODELS_ENABLED")
+    monkeypatch.delenv("CURIE_FAST_LANE_ENABLED")
     assert (await client.post("casual", json=body)).json()["routing"][
         "reason"
     ] == "disabled"
@@ -622,3 +641,469 @@ async def test_double_failure_preserves_provider_disclosure(client, cloud, monke
     assert response.json()["routing"]["requested"] == "openrouter"
     assert response.json()["text"] == "" and "private" not in response.text
     assert api.presence.current["state"] == "error"
+
+
+async def test_bodyless_post_and_chunked_streaming_limit(client, pilot, admin):
+    # Empty-body POST without Content-Length (e.g. HTTP/2 or Swift URLSession) must succeed.
+    async def empty_stream():
+        if False:
+            yield b""
+
+    resp = await client.post("pilot/stop", content=empty_stream())
+    assert resp.status_code == 200 and resp.json()["stopped"]
+    resp = await client.post("pilot/reset", headers=admin, content=empty_stream())
+    assert resp.status_code == 200 and not resp.json()["stopped"]
+
+    # Oversized streamed POST without Content-Length must still fail closed with 413.
+    async def big_stream():
+        for _ in range(30):
+            yield b"a" * 10000
+
+    resp = await client.post("pilot/plans", content=big_stream())
+    assert resp.status_code == 413
+
+
+async def test_presence_4xx_does_not_stick_error_and_pending_keeps_approval_state(
+    client, pilot, admin, monkeypatch
+):
+    monkeypatch.setenv("CURIE_WAKE_ENABLED", "true")
+    # 403 playback rejection must return presence to idle, not stick in error.
+    assert (await clip(client, "check", playback="true")).status_code == 403
+    assert api.presence.current["state"] == "idle"
+
+    first = await plan(client)
+    second = await plan(client)
+    assert api.presence.current["state"] == "approval-needed"
+    assert (
+        await client.post(
+            "pilot/decide", headers=admin, json=dict(first, approve=False)
+        )
+    ).status_code == 200
+    assert api.presence.current["state"] == "approval-needed"
+    assert (
+        await client.post(
+            "pilot/decide", headers=admin, json=dict(second, approve=False)
+        )
+    ).status_code == 200
+    assert api.presence.current["state"] == "idle"
+
+
+def test_action_preview_store_resolves_state_dir_dynamically(monkeypatch, tmp_path):
+    from services.action_previews import ActionPreviewStore
+
+    store = ActionPreviewStore()
+    first_dir = tmp_path / "state-a"
+    second_dir = tmp_path / "state-b"
+    monkeypatch.delenv("CURIE_ACTION_PREVIEW_DIR", raising=False)
+    monkeypatch.setenv("ASSISTANT_STATE_DIR", str(first_dir))
+    assert store.root == first_dir / "action-previews"
+    monkeypatch.setenv("ASSISTANT_STATE_DIR", str(second_dir))
+    assert store.root == second_dir / "action-previews"
+
+
+async def test_chatterbox_ve_and_onnxruntime_speaker_backends_and_cohort_margin(
+    client, monkeypatch, tmp_path, admin
+):
+    import numpy as np
+    from safetensors.torch import save_file
+    import torch
+    from services.companion import speaker as speaker_mod
+
+    # 1) Real PyTorch + safetensors Chatterbox VoiceEncoder path (zero pickle).
+    torch.manual_seed(0)
+    ve_path = tmp_path / "ve.safetensors"
+    tensors = {
+        "lstm.weight_ih_l0": torch.randn(1024, 40) * 0.05,
+        "lstm.weight_hh_l0": torch.randn(1024, 256) * 0.05,
+        "lstm.bias_ih_l0": torch.zeros(1024),
+        "lstm.bias_hh_l0": torch.zeros(1024),
+        "lstm.weight_ih_l1": torch.randn(1024, 256) * 0.05,
+        "lstm.weight_hh_l1": torch.randn(1024, 256) * 0.05,
+        "lstm.bias_ih_l1": torch.zeros(1024),
+        "lstm.bias_hh_l1": torch.zeros(1024),
+        "lstm.weight_ih_l2": torch.randn(1024, 256) * 0.05,
+        "lstm.weight_hh_l2": torch.randn(1024, 256) * 0.05,
+        "lstm.bias_ih_l2": torch.zeros(1024),
+        "lstm.bias_hh_l2": torch.zeros(1024),
+        "proj.weight": torch.randn(256, 256) * 0.05,
+        "proj.bias": torch.full((256,), 0.1),
+        "similarity_weight": torch.tensor([10.0]),
+        "similarity_bias": torch.tensor([-5.0]),
+    }
+    save_file(tensors, str(ve_path))
+    monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(ve_path))
+    speaker_mod._chatterbox_ve_model.cache_clear()
+    backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
+    assert backend == "chatterbox-ve" and len(vec) == 256
+    assert sum(v * v for v in vec) == pytest.approx(1.0, abs=1e-4)
+    assert speaker_mod.default_threshold("chatterbox-ve") == 0.82
+
+    # 2) ONNXRuntime fbank path (no sherpa-onnx required).
+    onnx_path = tmp_path / "wespeaker.onnx"
+    onnx_path.touch()
+    monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(onnx_path))
+    monkeypatch.setenv("CURIE_SPEAKER_BACKEND", "onnxruntime")
+
+    class FakeInput:
+        name = "feats"
+        shape = [1, 80, "T"]
+
+    class FakeSession:
+        def get_inputs(self):
+            return [FakeInput()]
+
+        def run(self, _, feeds):
+            arr = feeds["feats"]
+            assert arr.ndim == 3 and arr.shape[1] == 80
+            return [np.array([[3.0, 4.0]], dtype=np.float32)]
+
+    monkeypatch.setattr(speaker_mod, "_onnx_session", lambda p: FakeSession())
+    backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
+    assert backend == "onnxruntime" and vec == pytest.approx([0.6, 0.8])
+
+    # 3) Imposter cohort margin rejects voices too close to background speakers.
+    cohort = tmp_path / "cohort.json"
+    cohort.write_text(json.dumps([[0.85, 0.5267826876426369]]))
+    cohort.chmod(0o600)
+    monkeypatch.setenv("CURIE_SPEAKER_THRESHOLD", "0.70")
+    monkeypatch.setenv("CURIE_SPEAKER_COHORT_PATH", str(cohort))
+    monkeypatch.setenv("CURIE_SPEAKER_MARGIN", "0.10")
+    samples = [{"vector": [1.0, 0.0]} for _ in range(3)]
+    # Candidate close to cohort imposter fails margin even though raw sim >= 0.70.
+    assert not wake._match(samples, [0.85, 0.5267826876426369])
+    # Owner clearly separated from imposter passes margin.
+    assert wake._match(samples, [1.0, 0.0])
+
+
+async def test_wake_challenge_modes_aliases_tts_echo_and_replay_cache(
+    client, enrolled, monkeypatch, tmp_path
+):
+    speaker, words = enrolled
+    monkeypatch.setenv("CURIE_WAKE_PHRASE", "Curie")
+    monkeypatch.setenv("CURIE_WAKE_ALIASES", "curry, kyrie")
+
+    # Leading greeting + phonetic alias works.
+    words[:] = ["hey", "curry"]
+    first = (await clip(client, "check")).json()
+    assert not first["accepted"] and len(first["challenge"].split()) == 3
+    cid = first["challenge_id"]
+
+    # A stray second /wake/check does NOT clobber the first challenge_id.
+    words[:] = ["curie"]
+    second = (await clip(client, "check")).json()
+    assert second["challenge_id"] != cid
+
+    # 1-edit ASR tolerance on a >=5-letter challenge word passes in short mode.
+    cwords = first["challenge"].split()
+    cwords[0] = cwords[0][:-1] + ("z" if cwords[0][-1] != "z" else "a")
+    words[:] = cwords
+    verify = await client.post(
+        "wake/verify",
+        data={"source": "microphone", "playback_active": "false", "challenge_id": cid},
+        files={"file": ("test.wav", wav(), "audio/wav")},
+    )
+    assert verify.json() == {"accepted": True}
+
+    # Exact recording replay of the accepted wake is rejected.
+    monkeypatch.setenv("CURIE_WAKE_CHALLENGE", "off")
+    words[:] = ["curie"]
+    assert (await clip(client, "check")).json() == {"accepted": True}
+    assert (await clip(client, "check")).json() == {"accepted": False}
+
+    # Server-side TTS echo window rejects wake while Curie is speaking.
+    api.wake.mark_tts_activity(5.0)
+    assert (await clip(client, "check")).status_code == 403
+    api.wake._tts_until = 0.0
+
+    # Strict mode issues 5 words and rejects 1-edit mismatches.
+    monkeypatch.setenv("CURIE_WAKE_CHALLENGE", "strict")
+    words[:] = ["ok", "kyrie"]
+    strict = (await clip(client, "check")).json()
+    assert len(strict["challenge"].split()) == 5
+    bad = strict["challenge"].split()
+    bad[0] = bad[0][:-1] + ("q" if bad[0][-1] != "q" else "r")
+    words[:] = bad
+    assert (await clip(client, "verify")).json() == {"accepted": False}
+
+
+async def test_pilot_relaxed_buttons_opt_in_text_entry_lease_and_external_stop(
+    client, pilot, admin, monkeypatch
+):
+    # Real macOS button labels with punctuation/digits are accepted.
+    for label in ("Don't Save", "Save As...", "100%", "Re-open"):
+        resp = await client.post(
+            "pilot/plans",
+            json={"steps": [{"app": APP, "action": "press", "target": label}]},
+        )
+        assert resp.status_code == 200
+
+    # Text entry defaults OFF (403 for harmless text, 422 for sensitive text).
+    type_step = {"app": APP, "action": "type", "target": "Notes", "text": "Buy milk"}
+    assert (
+        await client.post("pilot/plans", json={"steps": [type_step]})
+    ).status_code == 403
+    for bad_text in (
+        "4532-0151-1283-0366",
+        "my cvv is 912",
+        "otp code 123456",
+        "sk-1234567890abcdef123456",
+        "line1\nline2",
+    ):
+        resp = await client.post(
+            "pilot/plans",
+            json={"steps": [dict(type_step, text=bad_text)]},
+        )
+        assert resp.status_code == 422 and bad_text not in resp.text
+
+    # Opt in to text entry with separate app allowlist + explicit text_consent.
+    monkeypatch.setenv("CURIE_PILOT_TEXT_ENTRY_ENABLED", "true")
+    assert (
+        await client.post("pilot/plans", json={"steps": [type_step]})
+    ).status_code == 403
+    monkeypatch.setenv("CURIE_PILOT_TEXT_APPS", APP)
+    decision = await plan(client, [FOCUS, type_step])
+    assert (
+        await client.post("pilot/decide", headers=admin, json=decision)
+    ).status_code == 403
+    auth = await client.post(
+        "pilot/decide", headers=admin, json=dict(decision, text_consent=True)
+    )
+    assert auth.status_code == 200
+    assert (
+        await client.post(
+            "pilot/next", headers=admin, json={"id": decision["id"], "index": 0}
+        )
+    ).status_code == 200
+    step1 = await client.post(
+        "pilot/next", headers=admin, json={"id": decision["id"], "index": 1}
+    )
+    assert step1.json()["step"] == type_step
+
+    # External stop file clears in-memory state even if stop file is manually removed.
+    from services.companion.pilot import _stop_file, latch_stop
+
+    latch_stop()
+    assert api.pilot.status()["stopped"]
+    _stop_file().unlink()
+    assert api.pilot.active is None and not api.pilot.pending
+
+    # PilotPreviewTool returns clean ToolResult instead of raising on 403.
+    from agent.tooling.control_tools import PilotPreviewTool
+    from services.trained_voice import api as bridge
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.ASGITransport(app=bridge.app), **kw),
+    )
+    res = await PilotPreviewTool().execute(
+        {"dry_run": True, "steps": [FOCUS]}, ToolContext("owner")
+    )
+    assert res.data["status"] == "rejected" and res.data["http_status"] == 403
+
+
+async def test_fast_lane_three_tier_router_reasoning_cooldown_and_metrics(
+    client, cloud, monkeypatch
+):
+    from llm import providers
+
+    local, sent = cloud
+    # Decoupled: CURIE_REMOTE_MODELS_ENABLED stays false while fast lane works!
+    assert not providers._remote_enabled()
+
+    # Tier 1 templates work and rewrite to clean canonical prompts.
+    for msg, expected_fragment in (
+        ("What is photosynthesis?", "Explain briefly in plain text: photosynthesis."),
+        (
+            "Explain quantum entanglement",
+            "Explain briefly in plain text: quantum entanglement.",
+        ),
+        ("What is the capital of Japan?", "State the capital of japan."),
+        ("Write a haiku about autumn", "Write an original haiku about autumn."),
+        ("Tell me a dad joke!", "Tell a short clean dad joke."),
+    ):
+        prev = (
+            await client.post(
+                "casual/preview",
+                json={"message": msg, "provider": "nvidia", "opt_in": True},
+            )
+        ).json()
+        assert prev["reason"] == "public-casual"
+        assert prev["public_prompt"] == expected_fragment
+
+    # Tier 0 blocks private/secret turns even inside template patterns.
+    for private_msg in (
+        "Explain my bank statement",
+        "What is my email password",
+        "Explain /etc/passwd",
+        "Write a haiku about my Schwab portfolio",
+        "What is 4532 0151 1283 0366",
+    ):
+        prev = (
+            await client.post(
+                "casual/preview",
+                json={"message": private_msg, "provider": "nvidia", "opt_in": True},
+            )
+        ).json()
+        assert prev["reason"] == "private-or-unknown" and prev["public_prompt"] is None
+
+    # Tier 2 optional local embedding semantic gate (default off -> opt-in).
+    monkeypatch.setenv("CURIE_FAST_LANE_SEMANTIC_GATE", "true")
+    import llm.manager as llm_manager
+
+    def fake_embed(text):
+        low = text.lower()
+        if any(
+            k in low for k in ("photosynthesis", "water", "joke", "leaves", "gravity")
+        ):
+            return [1.0, 0.0]
+        return [0.0, 1.0]
+
+    monkeypatch.setattr(llm_manager, "embed_text_local", fake_embed)
+    sem_ok = (
+        await client.post(
+            "casual/preview",
+            json={
+                "message": "Does gravity bend starlight?",
+                "provider": "openrouter",
+                "opt_in": True,
+            },
+        )
+    ).json()
+    assert sem_ok["reason"] == "public-casual"
+    # Internal capitalized proper noun stays local in semantic gate.
+    sem_name = (
+        await client.post(
+            "casual/preview",
+            json={
+                "message": "Does Alice like gravity?",
+                "provider": "openrouter",
+                "opt_in": True,
+            },
+        )
+    ).json()
+    assert sem_name["reason"] == "private-or-unknown"
+
+    # Non-allowlisted (paid) model slug fails closed.
+    monkeypatch.setenv("CURIE_FAST_LANE_NVIDIA_MODEL", "openai/gpt-5-paid")
+    paid_prev = (
+        await client.post(
+            "casual/preview",
+            json={"message": "hello", "provider": "nvidia", "opt_in": True},
+        )
+    ).json()
+    assert paid_prev["reason"] == "disabled"
+    monkeypatch.delenv("CURIE_FAST_LANE_NVIDIA_MODEL")
+
+    # Reasoning <think> tag is stripped; empty content falls back cleanly.
+    responses = [
+        httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "<think>internal</think>Clean answer."}}
+                ]
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": None, "reasoning_content": "burned tokens"}}
+                ]
+            },
+        ),
+        httpx.Response(429, headers={"Retry-After": "120"}),
+    ]
+    real_client = type(client)
+
+    def scripted_client(**options):
+        def handler(request):
+            sent.append(request)
+            return responses.pop(0)
+
+        return real_client(transport=httpx.MockTransport(handler), **options)
+
+    monkeypatch.setattr(httpx, "AsyncClient", scripted_client)
+    body = {"message": "hello", "provider": "openrouter", "opt_in": True}
+    r1 = (await client.post("casual", json=body)).json()
+    assert r1["text"] == "Clean answer." and r1["routing"]["provider"] == "openrouter"
+    r2 = (await client.post("casual", json=body)).json()
+    assert r2["text"] == "local answer" and r2["routing"]["reason"] == "unavailable"
+    # 429 engages cooldown circuit breaker; next call falls back locally in 0ms without hitting network.
+    r3 = (await client.post("casual", json=body)).json()
+    assert r3["routing"]["reason"] == "rate-limit" and r3["routing"]["attempted"]
+    calls_before = len(sent)
+    r4 = (await client.post("casual", json=body)).json()
+    assert (
+        r4["routing"]["reason"] == "rate-limit"
+        and not r4["routing"]["attempted"]
+        and r4["routing"]["cooldown"]
+    )
+    assert len(sent) == calls_before
+
+    # /status exposes rolling metrics and active cooldown.
+    st = (await client.get("status")).json()
+    assert st["cloud"]["cooldowns"]["openrouter"] > 0
+    assert st["cloud"]["metrics"]["openrouter"]["rate_limits"] == 1
+    assert st["cloud"]["metrics"]["local"]["calls"] >= 3
+
+
+async def test_mock_mac_end_to_end_pilot_workflow(client, admin, pilot, monkeypatch):
+    from agent.tooling.registry import _build_runtime_registry
+    from services.trained_voice import api as bridge
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.ASGITransport(app=bridge.app), **kw),
+    )
+    stream = api.presence.stream()
+    assert '"idle"' in await anext(stream)
+    registry = _build_runtime_registry()
+    steps = [FOCUS, {"app": APP, "action": "press", "target": "Save As..."}]
+    proposed = await registry.execute(
+        "mac_pilot_preview", {"dry_run": False, "steps": steps}, ToolContext("owner")
+    )
+    assert proposed.data["status"] == "approval-needed"
+    assert '"approval-needed"' in await anext(stream)
+
+    pending = (await client.get("pilot/pending", headers=admin)).json()["plans"]
+    assert len(pending) == 1 and pending[0]["id"] == proposed.data["id"]
+    p = pending[0]
+    auth = (
+        await client.post(
+            "pilot/decide",
+            headers=admin,
+            json={
+                "id": p["id"],
+                "payload_hash": p["payload_hash"],
+                "approval_token": p["approval_token"],
+                "approve": True,
+            },
+        )
+    ).json()
+    assert auth["status"] == "authorized"
+    assert '"tool-running"' in await anext(stream)
+
+    step0 = (
+        await client.post("pilot/next", headers=admin, json={"id": p["id"], "index": 0})
+    ).json()
+    assert step0["step"] == FOCUS
+
+    # Emergency stop mid-plan blocks step 1, refuses new plans, and invalidates across reset.
+    assert (await client.post("pilot/stop")).json()["stopped"]
+    assert '"error"' in await anext(stream)
+    assert (
+        await client.post("pilot/next", headers=admin, json={"id": p["id"], "index": 1})
+    ).status_code == 409
+    assert (
+        await client.post("pilot/plans", json={"steps": [FOCUS]})
+    ).status_code == 403
+    assert not (await client.post("pilot/reset", headers=admin)).json()["stopped"]
+    assert (
+        await client.post("pilot/next", headers=admin, json={"id": p["id"], "index": 1})
+    ).status_code == 409
+    await stream.aclose()

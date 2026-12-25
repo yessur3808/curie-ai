@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 from .bootstrap import ROOT
+from services.companion import api as companion_api
 from services.companion.api import router as companion_router
 from services.companion.presence import presence
 from .paths import VoicePaths
@@ -356,6 +357,7 @@ async def make_voice(text, profile, mode="professional", cues=None):
     sessions = voice_session_manager()
     if sessions is not None:
         sessions.register_artifact(name, now_ms(), 3_600_000)
+    companion_api.wake.mark_tts_activity()
     return "/audio/" + name
 
 
@@ -555,13 +557,13 @@ async def speak_stream(req: Speech):
                         )
                         try:
                             async for event in stream:
-                                if (
-                                    event.get("type") == "audio"
-                                    and first_audio_ms is None
-                                ):
-                                    first_audio_ms = round(
-                                        (time.perf_counter() - speech_started) * 1000
-                                    )
+                                if event.get("type") == "audio":
+                                    companion_api.wake.mark_tts_activity()
+                                    if first_audio_ms is None:
+                                        first_audio_ms = round(
+                                            (time.perf_counter() - speech_started)
+                                            * 1000
+                                        )
                                 yield json.dumps(event) + "\n"
                         finally:
                             await stream.aclose()

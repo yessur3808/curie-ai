@@ -4,6 +4,8 @@ import asyncio
 from contextlib import contextmanager
 import json
 
+from fastapi import HTTPException
+
 from . import owner
 
 
@@ -25,9 +27,12 @@ class Presence:
         self.changed.set()
         self.changed = asyncio.Event()
         if state != "idle" or transcript:
-            self.expiry = asyncio.get_running_loop().call_later(
-                ttl, self.publish, "idle"
-            )
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self.expiry = loop.call_later(ttl, self.publish, "idle")
         return self.current
 
     @contextmanager
@@ -45,6 +50,12 @@ class Presence:
 
         try:
             yield update
+        except HTTPException as exc:
+            # Expected 4xx rejections (e.g. playback active or quiet audio)
+            # must not lock the orb in error state for 120 seconds.
+            if exc.status_code >= 500:
+                update("error")
+            raise
         except Exception:
             update("error")
             raise

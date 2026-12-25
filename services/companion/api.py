@@ -17,6 +17,8 @@ from .pilot import Decision, Next, Pilot, Plan, Result, Strict
 from .presence import presence
 from .wake import Wake
 
+MAX_BODY_BYTES = 270000
+
 
 def _matches(expected, actual):
     return bool(expected) and secrets.compare_digest(expected.encode(), actual.encode())
@@ -47,14 +49,29 @@ class PrivateRoute(APIRoute):
             ):
                 raise HTTPException(401, "Companion authentication required")
             if request.method == "POST":
-                size = request.headers.get("content-length", "")
-                if (
-                    not size.isdecimal()
-                    or len(size) > 6
-                    or int(size) > 270000
-                    or "transfer-encoding" in request.headers
-                ):
-                    raise HTTPException(413, "Bounded request required")
+                size = request.headers.get("content-length")
+                if size is not None:
+                    if (
+                        not size.isdecimal()
+                        or len(size) > 7
+                        or int(size) > MAX_BODY_BYTES
+                    ):
+                        raise HTTPException(413, "Bounded request required")
+                # Enforce the exact byte cap on streamed / chunked / HTTP/2 bodies
+                # without breaking empty-body control endpoints like /pilot/stop.
+                original_receive = request._receive
+                received = 0
+
+                async def bounded_receive():
+                    nonlocal received
+                    message = await original_receive()
+                    if message.get("type") == "http.request":
+                        received += len(message.get("body", b""))
+                        if received > MAX_BODY_BYTES:
+                            raise HTTPException(413, "Bounded request required")
+                    return message
+
+                request._receive = bounded_receive
             try:
                 response = await handle(request)
             except RequestValidationError as exc:
@@ -86,6 +103,11 @@ async def status():
         "cloud": {
             "enabled": fast_lane.available(),
             "providers": list(fast_lane.PROVIDERS),
+            "models": {
+                p: fast_lane.selected_model(p) for p in fast_lane.PROVIDER_ENDPOINTS
+            },
+            "cooldowns": fast_lane.cooldowns(),
+            "metrics": fast_lane.metrics(),
         },
     }
 
@@ -123,12 +145,17 @@ async def capture(
     file: UploadFile = File(...),
     source: str = Form(...),
     playback_active: bool = Form(...),
+    challenge_id: str | None = Form(default=None),
 ):
     if mode == "enroll":
         await require_owner(request)
     with presence.activity(owner(), "listening"):
         return await wake.evaluate(
-            mode, await file.read(270000), source, playback_active
+            mode,
+            await file.read(MAX_BODY_BYTES),
+            source,
+            playback_active,
+            challenge_id=challenge_id,
         )
 
 
@@ -148,7 +175,10 @@ async def pending():
 @router.post("/pilot/decide", dependencies=owner_only)
 async def decide(decision: Decision):
     result = pilot.decide(decision)
-    presence.publish("tool-running" if decision.approve else "idle")
+    if decision.approve:
+        presence.publish("tool-running")
+    else:
+        presence.publish("approval-needed" if pilot.pending_plans() else "idle")
     return result
 
 
