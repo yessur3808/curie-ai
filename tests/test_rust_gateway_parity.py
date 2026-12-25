@@ -498,3 +498,166 @@ def test_gateway_live_websocket_owner_pinning_and_streaming(rust_gateway):
         frames = [recv_text(sock), recv_text(sock), recv_text(sock)]
         assert [f["type"] for f in frames] == ["delta", "delta", "done"]
         assert frames[-1]["text"] == "Bonjour"
+
+
+def test_gateway_phase2_connectors_queue_dedup_and_signed_line_webhook(
+    rust_gateway, monkeypatch
+):
+    import base64
+    import hashlib
+    import hmac
+
+    base_url, token, _ = rust_gateway
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Direct ingest + dedup + FIFO pop
+    st1, _, b1 = _http_call(
+        f"{base_url}/api/gateway/connectors/ingest",
+        method="POST",
+        headers=auth,
+        payload={
+            "channel": "telegram",
+            "conversation_id": "c-100",
+            "message_id": "msg-1",
+            "user_id": "yaser",
+            "text": "First message",
+        },
+    )
+    assert st1 == 200
+    assert json.loads(b1)["status"] == "enqueued"
+
+    st_dup, _, b_dup = _http_call(
+        f"{base_url}/api/gateway/connectors/ingest",
+        method="POST",
+        headers=auth,
+        payload={
+            "channel": "telegram",
+            "conversation_id": "c-100",
+            "message_id": "msg-1",
+            "user_id": "yaser",
+            "text": "First message",
+        },
+    )
+    assert st_dup == 200
+    assert json.loads(b_dup)["status"] == "duplicate_ignored"
+
+    st_pop, _, b_pop = _http_call(
+        f"{base_url}/api/gateway/connectors/pop",
+        method="POST",
+        headers=auth,
+        payload={"channel": "telegram", "conversation_id": "c-100"},
+    )
+    assert st_pop == 200
+    popped = json.loads(b_pop)
+    assert popped["found"] is True
+    assert popped["message_id"] == "msg-1"
+
+    st_stat, _, b_stat = _http_call(
+        f"{base_url}/api/gateway/connectors/status", headers=auth
+    )
+    assert st_stat == 200
+    stat_json = json.loads(b_stat)
+    assert stat_json["enqueued_total"] >= 1
+    assert stat_json["duplicate_total"] >= 1
+    assert stat_json["delivered_total"] >= 1
+
+    # Unsigned webhook is rejected with 401
+    bad_raw = b'{"message_id":"line-1","text":"hi"}'
+    bad_sig = base64.b64encode(
+        hmac.new(b"wrong-secret", bad_raw, hashlib.sha256).digest()
+    ).decode("ascii")
+    st_bad, _, _ = _http_call(
+        f"{base_url}/line/webhook",
+        method="POST",
+        headers={"X-Line-Signature": bad_sig},
+        payload={"message_id": "line-1", "text": "hi"},
+    )
+    assert st_bad == 401
+
+
+def test_gateway_phase4a_python_free_direct_llm_server(tmp_path):
+    class _MockLlamaHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"model":"qwen3-rust-direct","choices":[{"delta":{"content":"Fast "}}]}\n\n'
+                    b'data: {"model":"qwen3-rust-direct","choices":[{"delta":{"content":"local"}}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.wfile.flush()
+                return
+            out = json.dumps(
+                {
+                    "model": "qwen3-rust-direct",
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "Direct Rust LLM"}}
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockLlamaHandler)
+    llm_port = llm_srv.server_address[1]
+    t = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+    t.start()
+
+    binary = gateway_rust.resolve_gateway_binary(build_if_missing=True)
+    cmd = gateway_rust.build_gateway_serve_command(
+        binary=binary,
+        host="127.0.0.1",
+        port=0,
+        llm_url=f"http://127.0.0.1:{llm_port}",
+        llm_model="qwen3-rust-direct",
+        state_dir=tmp_path / "direct-state",
+        print_addr=True,
+    )
+    env = dict(os.environ)
+    env.pop("CURIE_API_AUTH_TOKEN", None)
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    try:
+        assert proc.stdout is not None
+        base_url = proc.stdout.readline().strip().removeprefix("LISTENING ").strip()
+
+        st, _, raw = _http_call(
+            f"{base_url}/chat",
+            method="POST",
+            payload={"user_id": "yaser", "message": "hello"},
+        )
+        assert st == 200
+        data = json.loads(raw)
+        assert data["text"] == "Direct Rust LLM"
+        assert data["model_used"] == "qwen3-rust-direct"
+
+        st_s, hdr_s, raw_s = _http_call(
+            f"{base_url}/chat/stream",
+            method="POST",
+            payload={"user_id": "yaser", "message": "stream", "stream": True},
+        )
+        assert st_s == 200
+        assert "text/event-stream" in hdr_s.get("Content-Type", "")
+        text_s = raw_s.decode("utf-8")
+        assert "Fast " in text_s and "Fast local" in text_s
+
+        st_l, _, raw_l = _http_call(f"{base_url}/api/gateway/llm/status")
+        assert st_l == 200
+        llm_stat = json.loads(raw_l)
+        assert llm_stat["local_breaker"]["state"] == "closed"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+        llm_srv.shutdown()
+        llm_srv.server_close()

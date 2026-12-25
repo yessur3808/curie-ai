@@ -56,11 +56,11 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, native RFC-6455 WebSocket `/ws/chat` with origin/token/owner-pinning/streaming, embedded `/api/presence/*` default-OFF flags).
 - **Remaining in Phase 1 before default cutover**: 7-day canary soak alongside `connectors/api.py` and multipart `/transcribe` + `/analyze-attachment` forwarding.
 
-### Phase 2 — Native Rust Connector Runtime (`curie-connectors`)
-- **Replaces**: `connectors/telegram.py` (57 KB), `connectors/discord_bot.py`, `connectors/slack_bot.py`, `connectors/whatsapp.py`, `connectors/signal.py`, `connectors/lifecycle.py`.
-- **Reuses directly**: `native/connector_gateway`, `native/media_transport`.
-- **Why high value**: Long-lived async polling/websocket connectors are I/O-bound and run 24/7; Rust async tasks consume kilobytes per connection and handle backpressure/cancellation deterministically.
-- **Parity gate**: Shadow-mode ingress comparison using `native/connector_gateway` ordering/dedup tests + live dry-run webhook corpus.
+### Phase 2 — Native Rust Connector Runtime (`curie-connectors`) — **Phase 2A Implemented**
+- **Phase 2A implemented in**: `gateway/src/connectors.rs` + `gateway/src/crypto.rs` (RFC-2104 HMAC-SHA256) mounted inside `curie-gateway`:
+  - Constant-time signature verification for **Slack v0** (with 5-minute replay window), **LINE** (`X-Line-Signature`), **Meta/WhatsApp** (`X-Hub-Signature-256`), and **Telegram** (`X-Telegram-Bot-Api-Secret-Token`).
+  - Bounded per-conversation FIFO `ConnectorHub` with TTL deduplication, backpressure (`429`), and `/api/gateway/connectors/{ingest,pop,status}` + `/line/webhook`, `/slack/webhook`, `/telegram/webhook`, `/whatsapp/webhook`.
+- **Remaining in Phase 2**: Outbound long-polling/WebSocket bot runners (`connectors/telegram.py`, `discord_bot.py`, `slack_bot.py`) using `native/connector_gateway` + `native/media_transport`.
 
 ### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A Implemented**
 - **Phase 3A implemented in**: `gateway/src/crypto.rs` (RFC-6234 SHA-256) and `gateway/src/policy.rs` (deterministic Cloud Fast Lane Privacy Router blocking `memory`, `email`, `calendar`, `files`, `secrets`, `personal_data`, `tool_evidence` + immutable owner-bound SHA-256 `ActionPreviewStore` exposed on `/api/gateway/previews` and `/api/presence/cloud/route-preview`).
@@ -69,12 +69,11 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Security win**: Memory isolation, Fernet/AES-GCM Vault decryption, immutable action-preview hash binding, and Cloud Fast Lane Privacy Router enforcement move into strongly-typed, compile-time-checked Rust with zero `eval`/dynamic-import surface.
 - **Parity gate**: Bit-for-bit pass on `tests/test_phase*.py`, `tests/test_dashboard_action_boundary.py`, `tests/test_action_previews.py`, and security regression suites.
 
-### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`)
-- **Replaces**: `llm/manager.py`, `agent/tooling/*`, `services/proactive_*`, `services/cron_runner.py`.
-- **Direct benefits**:
-  - Streaming SSE client straight to local `llama.cpp` / `strix-llm` and opt-in free NVIDIA Nemotron / OpenRouter endpoints (with native circuit breaker, token counter, and automatic rate-limit fallback).
-  - Bounded process sandboxing for shell/git/browser tools with deterministic timeouts and `rlimit`/cgroup memory caps.
-- **Parity gate**: Run `curie-evaluate` (`evaluation/release.py`) golden conversation & tool-calling benchmarks comparing Python vs. Rust outputs.
+### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`) — **Phase 4A Implemented**
+- **Phase 4A implemented in**: `gateway/src/llm.rs` (`DirectLlmClient` + `ProviderCircuitBreaker`), enabled via `curie gateway serve --llm-url http://127.0.0.1:8080 --llm-model <name>`:
+  - Python-free direct OpenAI-compatible client straight to local `llama.cpp` / `strix-llm` (`/v1/chat/completions`), translating both JSON and SSE token streams into Curie's canonical `/chat` and `/chat/stream` protocol.
+  - Built-in circuit breaker with immediate open on HTTP 429 rate limits and live telemetry at `GET /api/gateway/llm/status`.
+- **Remaining in Phase 4**: Opt-in HTTPS free cloud provider transport (NVIDIA Nemotron / OpenRouter via Vault secrets) and bounded Rust tool sandboxing for shell/git/browser skills.
 
 ### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement)
 - **Extends**: `presence/` into a single cross-platform binary with `#[cfg(target_os = "macos")]` feature flags:

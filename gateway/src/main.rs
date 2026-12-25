@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use curie_gateway::dashboard::{collect_dashboard_snapshot, format_dashboard_table};
+use curie_gateway::llm::DirectLlmClient;
 use curie_gateway::server::{start_gateway, GatewayConfig};
 use curie_gateway::upstream::LoopbackUpstream;
 use curie_presence::state::PresenceStore;
@@ -72,6 +73,8 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
     let mut web_dir = default_web_dir();
     let mut state_dir = home_curie_dir().join("presence");
     let mut upstream_url: Option<String> = None;
+    let mut llm_url: Option<String> = None;
+    let mut llm_model: Option<String> = None;
     let mut max_inflight: usize = 32;
     let mut max_per_owner: usize = 4;
     let mut reduced_motion = false;
@@ -113,6 +116,18 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
                     process::exit(2);
                 }));
             }
+            "--llm-url" => {
+                llm_url = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--llm-url requires a loopback URL");
+                    process::exit(2);
+                }));
+            }
+            "--llm-model" => {
+                llm_model = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--llm-model requires a model identifier");
+                    process::exit(2);
+                }));
+            }
             "--max-inflight" => {
                 max_inflight = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                     eprintln!("Invalid --max-inflight");
@@ -150,6 +165,17 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         None => None,
     };
 
+    let direct_llm = match llm_url {
+        Some(raw) => match DirectLlmClient::new(&raw, llm_model) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                eprintln!("Invalid --llm-url: {err}");
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     let presence = match PresenceStore::new(state_dir, None, reduced_motion) {
         Ok(p) => p,
         Err(err) => {
@@ -164,6 +190,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         web_dir,
         api_auth_token,
         upstream,
+        direct_llm,
         max_inflight,
         max_per_owner,
         lease_ttl: Duration::from_secs(90),

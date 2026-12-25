@@ -1,7 +1,9 @@
 pub mod admission;
 pub mod auth;
+pub mod connectors;
 pub mod crypto;
 pub mod dashboard;
+pub mod llm;
 pub mod metrics;
 pub mod policy;
 pub mod server;
@@ -25,8 +27,13 @@ mod tests {
 
     use crate::admission::{validate_chat_request, AdmissionCoordinator, AdmissionOutcome};
     use crate::auth::{authorize_request, constant_time_eq, is_valid_audio_artifact_name};
-    use crate::crypto::sha256_hex;
+    use crate::connectors::{
+        verify_line_signature, verify_meta_signature, verify_slack_signature,
+        verify_telegram_secret, ConnectorHub, InboundEnvelope, IngestOutcome,
+    };
+    use crate::crypto::{base64_encode, hmac_sha256, hmac_sha256_hex, sha256_hex};
     use crate::dashboard::collect_dashboard_snapshot;
+    use crate::llm::{DirectLlmClient, ProviderCircuitBreaker};
     use crate::policy::{
         evaluate_privacy_route, ActionPreviewStore, PreviewError, PRIVATE_DOMAINS,
     };
@@ -200,6 +207,7 @@ mod tests {
                 web_dir: web_dir.clone(),
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
+                direct_llm: None,
                 max_inflight: 8,
                 max_per_owner: 2,
                 lease_ttl: Duration::from_secs(30),
@@ -454,6 +462,7 @@ mod tests {
                 web_dir: web_dir.clone(),
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
+                direct_llm: None,
                 max_inflight: 8,
                 max_per_owner: 2,
                 lease_ttl: Duration::from_secs(30),
@@ -536,6 +545,168 @@ Sec-WebSocket-Version: 13\r\n\r\n"
                 .and_then(JsonValue::as_str),
             Some("done")
         );
+
+        gw.stop();
+        let _ = fs::remove_dir_all(&web_dir);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn phase2_webhook_signatures_and_connector_fifo_dedup_queue() {
+        // RFC 4231 Test Case 2 for HMAC-SHA256 ("Jefe", "what do ya want for nothing?")
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" // pragma: allowlist secret
+        );
+
+        let body = br#"{"message_id":"m1","text":"hello"}"#;
+        let line_sig = base64_encode(&hmac_sha256(b"line-sec", body));
+        assert!(verify_line_signature("line-sec", &line_sig, body));
+        assert!(!verify_line_signature("line-sec", "bad-sig", body));
+
+        let meta_sig = format!("sha256={}", hmac_sha256_hex(b"meta-sec", body));
+        assert!(verify_meta_signature("meta-sec", &meta_sig, body));
+
+        let ts = 1_700_000_000i64;
+        let slack_base = format!("v0:{ts}:{}", std::str::from_utf8(body).unwrap());
+        let slack_sig = format!(
+            "v0={}",
+            hmac_sha256_hex(b"slack-sec", slack_base.as_bytes())
+        );
+        assert!(verify_slack_signature(
+            "slack-sec",
+            &ts.to_string(),
+            &slack_sig,
+            body,
+            ts + 60
+        ));
+        assert!(!verify_slack_signature(
+            "slack-sec",
+            &ts.to_string(),
+            &slack_sig,
+            body,
+            ts + 400
+        ));
+
+        assert!(verify_telegram_secret("tg-tok", "tg-tok"));
+        assert!(!verify_telegram_secret("tg-tok", "wrong"));
+
+        let hub = ConnectorHub::new(16, 2, Duration::from_secs(60));
+        let mk = |id: &str| InboundEnvelope {
+            channel: "telegram".to_string(),
+            conversation_id: "chat-1".to_string(),
+            message_id: id.to_string(),
+            user_id: "yaser".to_string(),
+            text: format!("msg {id}"),
+            received_at: "2026-12-25T17:00:00Z".to_string(),
+        };
+        assert_eq!(
+            hub.ingest(mk("1")),
+            IngestOutcome::Enqueued { queue_depth: 1 }
+        );
+        assert_eq!(hub.ingest(mk("1")), IngestOutcome::Duplicate);
+        assert_eq!(
+            hub.ingest(mk("2")),
+            IngestOutcome::Enqueued { queue_depth: 2 }
+        );
+        assert_eq!(hub.ingest(mk("3")), IngestOutcome::QueueFull);
+        assert_eq!(hub.pop_next("telegram", "chat-1").unwrap().message_id, "1");
+        assert_eq!(hub.pop_next("telegram", "chat-1").unwrap().message_id, "2");
+        assert!(hub.pop_next("telegram", "chat-1").is_none());
+    }
+
+    #[test]
+    fn phase4a_direct_rust_llm_non_streaming_streaming_and_circuit_breaker() {
+        let breaker = ProviderCircuitBreaker::new(2, Duration::from_secs(30));
+        assert!(breaker.allow_call());
+        breaker.record_failure(true);
+        assert!(breaker.is_open());
+        assert!(!breaker.allow_call());
+
+        let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in llm_listener.incoming().flatten().take(2) {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("\"stream\":true") {
+                    let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"model\":\"qwen3-local\",\"choices\":[{\"delta\":{\"content\":\"Pure \"}}]}\n\n\
+data: {\"model\":\"qwen3-local\",\"choices\":[{\"delta\":{\"content\":\"Rust!\"}}]}\n\n\
+data: [DONE]\n\n";
+                    let _ = s.write_all(sse.as_bytes());
+                } else {
+                    let body = r#"{"model":"qwen3-local","choices":[{"message":{"role":"assistant","content":"Zero Python reply"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let web_dir = temp_dir("llm-web");
+        let state_dir = temp_dir("llm-state");
+        fs::write(web_dir.join("index.html"), "<h1>HUD</h1>").unwrap();
+        let presence = PresenceStore::new(state_dir.clone(), None, false).unwrap();
+        let llm_client = DirectLlmClient::new(
+            &format!("http://{llm_addr}"),
+            Some("qwen3-local".to_string()),
+        )
+        .unwrap();
+
+        let gw = start_gateway(
+            GatewayConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                web_dir: web_dir.clone(),
+                api_auth_token: None,
+                upstream: None,
+                direct_llm: Some(llm_client),
+                max_inflight: 8,
+                max_per_owner: 2,
+                lease_ttl: Duration::from_secs(30),
+                replay_ttl: Duration::from_secs(60),
+            },
+            presence,
+        )
+        .unwrap();
+
+        let (st1, _, b1) = http_call(
+            gw.addr,
+            "POST",
+            "/chat",
+            None,
+            Some(r#"{"user_id":"yaser","message":"hello direct"}"#),
+        );
+        assert_eq!(st1, 200);
+        let p1 = parse_json(&b1).unwrap();
+        assert_eq!(
+            p1.get("text").and_then(JsonValue::as_str),
+            Some("Zero Python reply")
+        );
+        assert_eq!(
+            p1.get("model_used").and_then(JsonValue::as_str),
+            Some("qwen3-local")
+        );
+
+        let (st2, h2, b2) = http_call(
+            gw.addr,
+            "POST",
+            "/chat/stream",
+            None,
+            Some(r#"{"user_id":"yaser","message":"stream direct","stream":true}"#),
+        );
+        assert_eq!(st2, 200);
+        assert!(h2.contains("text/event-stream"));
+        assert!(b2.contains("event: delta"));
+        assert!(b2.contains("Pure "));
+        assert!(b2.contains("event: done"));
+        assert!(b2.contains("Pure Rust!"));
 
         gw.stop();
         let _ = fs::remove_dir_all(&web_dir);

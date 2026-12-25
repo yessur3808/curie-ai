@@ -257,6 +257,8 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
         host=getattr(args, "host", "127.0.0.1"),
         port=getattr(args, "port", 8000),
         upstream_url=getattr(args, "upstream_url", None),
+        llm_url=getattr(args, "llm_url", None),
+        llm_model=getattr(args, "llm_model", None),
         max_inflight=getattr(args, "max_inflight", 32),
         max_per_owner=getattr(args, "max_per_owner", 4),
         reduced_motion=getattr(args, "reduced_motion", False),
@@ -1166,7 +1168,19 @@ Examples:
         "--upstream-url",
         default=None,
         metavar="URL",
-        help="Optional loopback upstream Curie workflow or llama.cpp URL",
+        help="Optional loopback upstream Curie workflow URL",
+    )
+    p_gw_serve.add_argument(
+        "--llm-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback llama.cpp / strix-llm URL for Python-free direct chat",
+    )
+    p_gw_serve.add_argument(
+        "--llm-model",
+        default=None,
+        metavar="MODEL",
+        help="Model name to request from --llm-url",
     )
     p_gw_serve.add_argument(
         "--max-inflight", type=int, default=32, help="Global max in-flight requests"

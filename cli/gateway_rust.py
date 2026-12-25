@@ -65,6 +65,8 @@ def build_gateway_serve_command(
     host: str = "127.0.0.1",
     port: int = 8000,
     upstream_url: str | None = None,
+    llm_url: str | None = None,
+    llm_model: str | None = None,
     state_dir: Path | None = None,
     max_inflight: int = 32,
     max_per_owner: int = 4,
@@ -72,6 +74,7 @@ def build_gateway_serve_command(
     print_addr: bool = False,
 ) -> list[str]:
     validated_upstream = _validate_backend_url(upstream_url)
+    validated_llm = _validate_backend_url(llm_url)
     cmd = [
         str(binary),
         "serve",
@@ -90,6 +93,10 @@ def build_gateway_serve_command(
         cmd.extend(["--state-dir", str(state_dir)])
     if validated_upstream:
         cmd.extend(["--upstream-url", validated_upstream])
+    if validated_llm:
+        cmd.extend(["--llm-url", validated_llm])
+    if llm_model:
+        cmd.extend(["--llm-model", llm_model])
     if reduced_motion:
         cmd.append("--reduced-motion")
     if print_addr:
@@ -117,6 +124,8 @@ def run_gateway_serve(
     host: str = "127.0.0.1",
     port: int = 8000,
     upstream_url: str | None = None,
+    llm_url: str | None = None,
+    llm_model: str | None = None,
     max_inflight: int = 32,
     max_per_owner: int = 4,
     reduced_motion: bool = False,
@@ -127,6 +136,8 @@ def run_gateway_serve(
         host=host,
         port=port,
         upstream_url=upstream_url,
+        llm_url=llm_url,
+        llm_model=llm_model,
         max_inflight=max_inflight,
         max_per_owner=max_per_owner,
         reduced_motion=reduced_motion,

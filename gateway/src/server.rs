@@ -25,6 +25,11 @@ use curie_presence::state::{now_iso_utc, PresenceStore};
 
 use crate::admission::{validate_chat_request, AdmissionCoordinator, AdmissionOutcome};
 use crate::auth::authorize_request;
+use crate::connectors::{
+    unix_now_secs, verify_line_signature, verify_meta_signature, verify_slack_signature,
+    verify_telegram_secret, ConnectorHub, InboundEnvelope, IngestOutcome,
+};
+use crate::llm::DirectLlmClient;
 use crate::metrics::GatewayMetrics;
 use crate::policy::{evaluate_privacy_route, ActionPreviewStore};
 use crate::upstream::LoopbackUpstream;
@@ -40,6 +45,7 @@ pub struct GatewayConfig {
     pub web_dir: PathBuf,
     pub api_auth_token: Option<String>,
     pub upstream: Option<LoopbackUpstream>,
+    pub direct_llm: Option<DirectLlmClient>,
     pub max_inflight: usize,
     pub max_per_owner: usize,
     pub lease_ttl: Duration,
@@ -53,6 +59,7 @@ struct SharedGateway {
     metrics: GatewayMetrics,
     presence: PresenceStore,
     previews: ActionPreviewStore,
+    connectors: ConnectorHub,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -97,6 +104,7 @@ pub fn start_gateway(
         metrics: GatewayMetrics::new(),
         presence,
         previews: ActionPreviewStore::new(),
+        connectors: ConnectorHub::new(2048, 32, Duration::from_secs(600)),
         cfg,
         req_seq: Arc::new(AtomicU64::new(1)),
     };
@@ -263,7 +271,7 @@ fn handle_connection(
                 if content_length > 0 {
                     reader.read_exact(&mut body)?;
                 }
-                handle_post(route, &body, gw, &mut writer)
+                handle_post(route, &headers, &body, gw, &mut writer)
             }
         }
         _ => write_json(
@@ -291,11 +299,15 @@ fn handle_get(
             ("timestamp", JsonValue::from(now_iso_utc())),
             (
                 "workflow_initialized",
-                JsonValue::from(gw.cfg.upstream.is_some()),
+                JsonValue::from(gw.cfg.upstream.is_some() || gw.cfg.direct_llm.is_some()),
             ),
             (
                 "upstream_configured",
                 JsonValue::from(gw.cfg.upstream.is_some()),
+            ),
+            (
+                "direct_llm_configured",
+                JsonValue::from(gw.cfg.direct_llm.is_some()),
             ),
             (
                 "uptime_seconds",
@@ -312,6 +324,21 @@ fn handle_get(
             ("metrics", gw.metrics.snapshot_json()),
             ("admission", gw.admission.snapshot_json()),
         ]);
+        return write_json(writer, 200, &payload);
+    }
+
+    if route == "/api/gateway/connectors/status" {
+        return write_json(writer, 200, &gw.connectors.status_json());
+    }
+
+    if route == "/api/gateway/llm/status" {
+        let payload = match &gw.cfg.direct_llm {
+            Some(llm) => llm.status_json(),
+            None => JsonValue::object([
+                ("runtime", JsonValue::from("rust-direct-llm")),
+                ("configured", JsonValue::from(false)),
+            ]),
+        };
         return write_json(writer, 200, &payload);
     }
 
@@ -344,6 +371,8 @@ fn handle_get(
                     JsonValue::from("websocket_chat"),
                     JsonValue::from("privacy_router"),
                     JsonValue::from("action_previews"),
+                    JsonValue::from("connector_ingress_queue"),
+                    JsonValue::from("direct_rust_llm"),
                     JsonValue::from("presence_hud"),
                 ]),
             ),
@@ -428,10 +457,19 @@ X-Content-Type-Options: nosniff\r\n\r\n";
 
 fn handle_post(
     route: &str,
+    headers: &HashMap<String, String>,
     body_bytes: &[u8],
     gw: &SharedGateway,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
+    // Signed platform webhook ingress (Phase 2 Rust connector gateway)
+    if matches!(
+        route,
+        "/line/webhook" | "/slack/webhook" | "/telegram/webhook" | "/whatsapp/webhook"
+    ) {
+        return handle_signed_webhook(route, headers, body_bytes, gw, writer);
+    }
+
     let body = if body_bytes.is_empty() {
         JsonValue::object(std::iter::empty::<(&str, JsonValue)>())
     } else {
@@ -477,6 +515,14 @@ fn handle_post(
         return handle_preview_consume(&body, &gw.previews, writer);
     }
 
+    // Phase 2 Connector Ingress & Pop endpoints
+    if route == "/api/gateway/connectors/ingest" {
+        return handle_connector_ingest(&body, &gw.connectors, writer);
+    }
+    if route == "/api/gateway/connectors/pop" {
+        return handle_connector_pop(&body, &gw.connectors, writer);
+    }
+
     if route == "/chat" || route == "/chat/stream" {
         return handle_chat_post(route, &body, body_bytes, gw, writer);
     }
@@ -508,27 +554,47 @@ fn handle_chat_post(
         }
     };
 
-    let Some(upstream) = &gw.cfg.upstream else {
+    let want_stream = route == "/chat/stream" || validated.stream;
+    if want_stream {
+        if let Some(upstream) = &gw.cfg.upstream {
+            return match upstream.stream_sse("/chat/stream", raw_body, writer) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    gw.metrics.record_upstream_error();
+                    write_json(
+                        writer,
+                        502,
+                        &JsonValue::object([("detail", JsonValue::from(err))]),
+                    )
+                }
+            };
+        }
+        if let Some(llm) = &gw.cfg.direct_llm {
+            return match llm.stream_local_to_curie_sse(&validated.message, writer) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    gw.metrics.record_upstream_error();
+                    write_json(
+                        writer,
+                        502,
+                        &JsonValue::object([("detail", JsonValue::from(err))]),
+                    )
+                }
+            };
+        }
         return write_json(
             writer,
             500,
             &JsonValue::object([("detail", JsonValue::from("System not initialized"))]),
         );
-    };
+    }
 
-    let want_stream = route == "/chat/stream" || validated.stream;
-    if want_stream {
-        return match upstream.stream_sse("/chat/stream", raw_body, writer) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                gw.metrics.record_upstream_error();
-                write_json(
-                    writer,
-                    502,
-                    &JsonValue::object([("detail", JsonValue::from(err))]),
-                )
-            }
-        };
+    if gw.cfg.upstream.is_none() && gw.cfg.direct_llm.is_none() {
+        return write_json(
+            writer,
+            500,
+            &JsonValue::object([("detail", JsonValue::from("System not initialized"))]),
+        );
     }
 
     let lease_token =
@@ -580,48 +646,93 @@ fn handle_chat_post(
             }
         };
 
-    match upstream.forward_json("POST", "/chat", Some(raw_body), Duration::from_secs(60)) {
-        Ok(resp) if resp.status == 200 => {
-            if let Some(parsed) = LoopbackUpstream::parse_json_response(&resp) {
-                let _ = gw.admission.finish(
-                    &validated.request_id,
-                    lease_token,
-                    parsed.clone(),
-                    gw.cfg.replay_ttl,
-                );
-                write_json(writer, 200, &parsed)
-            } else {
+    if let Some(upstream) = &gw.cfg.upstream {
+        return match upstream.forward_json("POST", "/chat", Some(raw_body), Duration::from_secs(60))
+        {
+            Ok(resp) if resp.status == 200 => {
+                if let Some(parsed) = LoopbackUpstream::parse_json_response(&resp) {
+                    let _ = gw.admission.finish(
+                        &validated.request_id,
+                        lease_token,
+                        parsed.clone(),
+                        gw.cfg.replay_ttl,
+                    );
+                    write_json(writer, 200, &parsed)
+                } else {
+                    gw.admission.fail(&validated.request_id, lease_token);
+                    gw.metrics.record_upstream_error();
+                    write_json(
+                        writer,
+                        502,
+                        &JsonValue::object([(
+                            "detail",
+                            JsonValue::from("Upstream returned invalid JSON"),
+                        )]),
+                    )
+                }
+            }
+            Ok(resp) => {
+                gw.admission.fail(&validated.request_id, lease_token);
+                write_bytes(
+                    writer,
+                    resp.status,
+                    "application/json; charset=utf-8",
+                    &resp.body,
+                )
+            }
+            Err(err) => {
                 gw.admission.fail(&validated.request_id, lease_token);
                 gw.metrics.record_upstream_error();
                 write_json(
                     writer,
                     502,
-                    &JsonValue::object([(
-                        "detail",
-                        JsonValue::from("Upstream returned invalid JSON"),
-                    )]),
+                    &JsonValue::object([("detail", JsonValue::from(err))]),
                 )
             }
-        }
-        Ok(resp) => {
-            gw.admission.fail(&validated.request_id, lease_token);
-            write_bytes(
-                writer,
-                resp.status,
-                "application/json; charset=utf-8",
-                &resp.body,
-            )
-        }
-        Err(err) => {
-            gw.admission.fail(&validated.request_id, lease_token);
-            gw.metrics.record_upstream_error();
-            write_json(
-                writer,
-                502,
-                &JsonValue::object([("detail", JsonValue::from(err))]),
-            )
-        }
+        };
     }
+
+    if let Some(llm) = &gw.cfg.direct_llm {
+        return match llm.complete_local(&validated.message) {
+            Ok(reply) => {
+                let response = JsonValue::object([
+                    ("text", JsonValue::from(reply.text)),
+                    ("timestamp", JsonValue::from(now_iso_utc())),
+                    ("model_used", JsonValue::from(reply.model_used)),
+                    (
+                        "processing_time_ms",
+                        JsonValue::from(reply.processing_time_ms),
+                    ),
+                    ("voice_url", JsonValue::Null),
+                    ("route", JsonValue::from(reply.route)),
+                    ("provider", JsonValue::from(reply.provider)),
+                ]);
+                let _ = gw.admission.finish(
+                    &validated.request_id,
+                    lease_token,
+                    response.clone(),
+                    gw.cfg.replay_ttl,
+                );
+                write_json(writer, 200, &response)
+            }
+            Err(err) => {
+                gw.admission.fail(&validated.request_id, lease_token);
+                gw.metrics.record_upstream_error();
+                write_json(
+                    writer,
+                    502,
+                    &JsonValue::object([("detail", JsonValue::from(err))]),
+                )
+            }
+        };
+    }
+
+    gw.admission.fail(&validated.request_id, lease_token);
+    write_json(
+        writer,
+        500,
+        &JsonValue::object([("detail", JsonValue::from("System not initialized"))]),
+    )
 }
 
 fn handle_presence_post(
@@ -748,6 +859,239 @@ fn handle_presence_post(
             writer,
             404,
             &JsonValue::object([("detail", JsonValue::from("Unknown presence endpoint"))]),
+        ),
+    }
+}
+
+fn handle_signed_webhook(
+    route: &str,
+    headers: &HashMap<String, String>,
+    raw_body: &[u8],
+    gw: &SharedGateway,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let verified = match route {
+        "/line/webhook" => {
+            let secret = std::env::var("LINE_CHANNEL_SECRET").unwrap_or_default();
+            let sig = headers
+                .get("x-line-signature")
+                .map(String::as_str)
+                .unwrap_or("");
+            !secret.is_empty() && verify_line_signature(&secret, sig, raw_body)
+        }
+        "/slack/webhook" => {
+            let secret = std::env::var("SLACK_SIGNING_SECRET").unwrap_or_default();
+            let ts = headers
+                .get("x-slack-request-timestamp")
+                .map(String::as_str)
+                .unwrap_or("");
+            let sig = headers
+                .get("x-slack-signature")
+                .map(String::as_str)
+                .unwrap_or("");
+            !secret.is_empty()
+                && verify_slack_signature(&secret, ts, sig, raw_body, unix_now_secs())
+        }
+        "/telegram/webhook" => {
+            let secret = std::env::var("TELEGRAM_WEBHOOK_SECRET").unwrap_or_default();
+            let sig = headers
+                .get("x-telegram-bot-api-secret-token")
+                .map(String::as_str)
+                .unwrap_or("");
+            verify_telegram_secret(&secret, sig)
+        }
+        "/whatsapp/webhook" => {
+            let secret = std::env::var("WHATSAPP_APP_SECRET").unwrap_or_default();
+            let sig = headers
+                .get("x-hub-signature-256")
+                .map(String::as_str)
+                .unwrap_or("");
+            !secret.is_empty() && verify_meta_signature(&secret, sig, raw_body)
+        }
+        _ => false,
+    };
+
+    if !verified {
+        gw.connectors.record_signature_failure();
+        return write_json(
+            writer,
+            401,
+            &JsonValue::object([("detail", JsonValue::from("Invalid webhook signature"))]),
+        );
+    }
+
+    let channel = route
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("webhook");
+    let parsed = std::str::from_utf8(raw_body)
+        .ok()
+        .and_then(|s| parse_json(s).ok())
+        .unwrap_or_else(|| JsonValue::object(std::iter::empty::<(&str, JsonValue)>()));
+    let seq = gw.req_seq.fetch_add(1, Ordering::Relaxed);
+    let msg_id = parsed
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{channel}-{seq}"));
+    let conv_id = parsed
+        .get("conversation_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("default")
+        .to_string();
+    let user_id = parsed
+        .get("user_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("webhook-user")
+        .to_string();
+    let text = parsed
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    match gw.connectors.ingest(InboundEnvelope {
+        channel: channel.to_string(),
+        conversation_id: conv_id,
+        message_id: msg_id,
+        user_id,
+        text,
+        received_at: now_iso_utc(),
+    }) {
+        IngestOutcome::Enqueued { queue_depth } => write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("status", JsonValue::from("enqueued")),
+                ("channel", JsonValue::from(channel)),
+                ("queue_depth", JsonValue::from(queue_depth)),
+            ]),
+        ),
+        IngestOutcome::Duplicate => write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("status", JsonValue::from("duplicate_ignored")),
+                ("channel", JsonValue::from(channel)),
+            ]),
+        ),
+        IngestOutcome::QueueFull => write_json(
+            writer,
+            429,
+            &JsonValue::object([("detail", JsonValue::from("Connector queue is full"))]),
+        ),
+    }
+}
+
+fn handle_connector_ingest(
+    body: &JsonValue,
+    hub: &ConnectorHub,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let channel = body
+        .get("channel")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let conversation_id = body
+        .get("conversation_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let message_id = body
+        .get("message_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let user_id = body
+        .get("user_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let text = body.get("text").and_then(JsonValue::as_str).unwrap_or("");
+    if channel.is_empty() || conversation_id.is_empty() || message_id.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("channel, conversation_id, and message_id are required"),
+            )]),
+        );
+    }
+    match hub.ingest(InboundEnvelope {
+        channel: channel.to_string(),
+        conversation_id: conversation_id.to_string(),
+        message_id: message_id.to_string(),
+        user_id: user_id.to_string(),
+        text: text.to_string(),
+        received_at: now_iso_utc(),
+    }) {
+        IngestOutcome::Enqueued { queue_depth } => write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("status", JsonValue::from("enqueued")),
+                ("queue_depth", JsonValue::from(queue_depth)),
+            ]),
+        ),
+        IngestOutcome::Duplicate => write_json(
+            writer,
+            200,
+            &JsonValue::object([("status", JsonValue::from("duplicate_ignored"))]),
+        ),
+        IngestOutcome::QueueFull => write_json(
+            writer,
+            429,
+            &JsonValue::object([("detail", JsonValue::from("Connector queue is full"))]),
+        ),
+    }
+}
+
+fn handle_connector_pop(
+    body: &JsonValue,
+    hub: &ConnectorHub,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let channel = body
+        .get("channel")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let conversation_id = body
+        .get("conversation_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if channel.is_empty() || conversation_id.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("channel and conversation_id are required"),
+            )]),
+        );
+    }
+    match hub.pop_next(channel, conversation_id) {
+        Some(env) => write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("found", JsonValue::from(true)),
+                ("channel", JsonValue::from(env.channel)),
+                ("conversation_id", JsonValue::from(env.conversation_id)),
+                ("message_id", JsonValue::from(env.message_id)),
+                ("user_id", JsonValue::from(env.user_id)),
+                ("text", JsonValue::from(env.text)),
+                ("received_at", JsonValue::from(env.received_at)),
+            ]),
+        ),
+        None => write_json(
+            writer,
+            200,
+            &JsonValue::object([("found", JsonValue::from(false))]),
         ),
     }
 }
