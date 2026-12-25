@@ -1,4 +1,4 @@
-"""Tests for Curie Presence HUD server, CLI command, safety invariants, and macOS companion structure."""
+"""End-to-end tests for the compiled Rust `curie-presence` binary, CLI launcher, and safety invariants."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
-import threading
+import subprocess
 import urllib.error
 import urllib.request
 
@@ -15,7 +15,7 @@ import pytest
 from cli import presence_hud
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MACOS_ROOT = REPO_ROOT / "macos" / "CurieCompanion"
+PRESENCE_ROOT = REPO_ROOT / "presence"
 
 
 def _http_json(
@@ -42,22 +42,40 @@ def _http_json(
 
 
 @pytest.fixture()
-def presence_server(tmp_path):
-    server, state, shutdown_event = presence_hud.create_presence_server(
+def rust_presence_server(tmp_path):
+    binary = presence_hud.resolve_presence_binary(build_if_missing=True)
+    state_dir = tmp_path / "presence-state"
+    cmd = presence_hud.build_presence_command(
+        binary=binary,
         port=0,
-        state_dir=tmp_path / "presence-state",
+        state_dir=state_dir,
+        print_addr=True,
     )
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{port}", state, tmp_path / "presence-state"
-    shutdown_event.set()
-    server.shutdown()
-    server.server_close()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        first_line = proc.stdout.readline().strip()
+        assert first_line.startswith(
+            "LISTENING http://127.0.0.1:"
+        ), f"Unexpected startup output: {first_line!r}"
+        base_url = first_line.removeprefix("LISTENING ").strip()
+        yield base_url, state_dir
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
 
 
-def test_default_flags_are_off_and_headers_are_hardened(presence_server):
-    base_url, _, _ = presence_server
+def test_rust_presence_default_flags_off_and_hardened_headers(rust_presence_server):
+    base_url, _ = rust_presence_server
     with urllib.request.urlopen(f"{base_url}/", timeout=3) as resp:
         assert resp.status == 200
         html = resp.read().decode("utf-8")
@@ -68,6 +86,7 @@ def test_default_flags_are_off_and_headers_are_hardened(presence_server):
 
     status, _, state = _http_json(f"{base_url}/api/presence/state")
     assert status == 200
+    assert state["runtime"] == "rust-curie-presence"
     assert state["adapterMode"] == "mock"
     assert state["flags"] == {
         "wake_listening": False,
@@ -80,17 +99,17 @@ def test_default_flags_are_off_and_headers_are_hardened(presence_server):
     assert state["cloud"]["vaultStatus"]["plaintextFilesForbidden"] is True
 
 
-def test_path_traversal_and_unknown_assets_return_404(presence_server):
-    base_url, _, _ = presence_server
+def test_rust_presence_blocks_path_traversal(rust_presence_server):
+    base_url, _ = rust_presence_server
     for bad_path in ("/../cli/main.py", "/%2e%2e/main.py", "/secrets.env"):
         status, _, _ = _http_json(f"{base_url}{bad_path}")
         assert status == 404
 
 
-def test_wake_enrollment_persists_owner_only_0600_voiceprint_and_rejects_media(
-    presence_server,
+def test_rust_presence_wake_enrollment_0600_voiceprint_and_media_rejection(
+    rust_presence_server,
 ):
-    base_url, _, state_dir = presence_server
+    base_url, state_dir = rust_presence_server
 
     # Cannot enable wake before enrollment
     status, _, body = _http_json(
@@ -147,12 +166,11 @@ def test_wake_enrollment_persists_owner_only_0600_voiceprint_and_rejects_media(
     assert not vp_file.exists()
 
 
-def test_pilot_sensitive_input_refusal_approval_gate_and_emergency_stop(
-    presence_server,
+def test_rust_presence_pilot_sensitive_refusal_approval_gate_and_estop(
+    rust_presence_server,
 ):
-    base_url, _, _ = presence_server
+    base_url, _ = rust_presence_server
 
-    # Refuse AXSecureTextField, passwords, and payment cards
     for bad in (
         {"text": "abc", "targetRole": "AXSecureTextField"},
         {"text": "4111-1111-1111-1111", "targetRole": "AXTextField"},
@@ -180,13 +198,13 @@ def test_pilot_sensitive_input_refusal_approval_gate_and_emergency_stop(
         method="POST",
         payload={
             "plan_id": "pilot-demo-01",
-            "payload_hash": "sha256:9f4b2c7d8e1a6b3f",
+            "payload_hash": "sha256:demo-plan-0001",
         },
     )
     assert status == 200
     assert approved["status"] == "completed_dry_run"
 
-    # Emergency stop engages and blocks further approvals
+    # Emergency stop engages
     status, _, stopped = _http_json(
         f"{base_url}/api/presence/pilot/emergency-stop",
         method="POST",
@@ -197,12 +215,11 @@ def test_pilot_sensitive_input_refusal_approval_gate_and_emergency_stop(
     assert stopped["enabled"] is False
 
 
-def test_cloud_fast_lane_rejects_plaintext_api_keys_and_enforces_kill_switch(
-    presence_server,
+def test_rust_presence_cloud_rejects_plaintext_keys_and_enforces_kill_switch(
+    rust_presence_server,
 ):
-    base_url, _, _ = presence_server
+    base_url, _ = rust_presence_server
 
-    # Plaintext key submission must be rejected with HTTP 400
     forbidden_field = "nvidia_" + "api_key"
     status, _, err = _http_json(
         f"{base_url}/api/presence/cloud/config",
@@ -212,7 +229,6 @@ def test_cloud_fast_lane_rejects_plaintext_api_keys_and_enforces_kill_switch(
     assert status == 400
     assert "vault" in err["detail"].lower()
 
-    # Valid opt-in only permits NVIDIA Nemotron and OpenRouter free
     status, _, cloud = _http_json(
         f"{base_url}/api/presence/cloud/config",
         method="POST",
@@ -225,7 +241,6 @@ def test_cloud_fast_lane_rejects_plaintext_api_keys_and_enforces_kill_switch(
     assert cloud["enabled"] is True
     assert cloud["selected_providers"] == ["nvidia_nim", "openrouter"]
 
-    # Kill switch immediately disables
     status, _, killed = _http_json(
         f"{base_url}/api/presence/cloud/kill-switch",
         method="POST",
@@ -263,40 +278,11 @@ def test_cli_presence_parser_defaults():
     assert args.reduced_motion is False
 
 
-def test_macos_companion_swift_package_structure_and_invariants():
-    expected_files = [
-        MACOS_ROOT / "Package.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "PresenceContract.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "SafetyGuards.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "KeychainStore.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "CurieChannelClient.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "WakeVoiceEngine.swift",
-        MACOS_ROOT
-        / "Sources"
-        / "CurieCompanionCore"
-        / "PilotAccessibilityEngine.swift",
-        MACOS_ROOT / "Sources" / "CurieCompanion" / "CurieCompanionApp.swift",
-        MACOS_ROOT / "Tests" / "CurieCompanionTests" / "CurieCompanionCoreTests.swift",
-    ]
-    for path in expected_files:
-        assert path.is_file(), f"Missing macOS companion file: {path}"
-
-    contract_src = (
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "PresenceContract.swift"
-    ).read_text(encoding="utf-8")
-    assert "wakeListening: Bool = false" in contract_src
-    assert "pilotEnabled: Bool = false" in contract_src
-    assert "cloudFastLane: Bool = false" in contract_src
-
-    guards_src = (
-        MACOS_ROOT / "Sources" / "CurieCompanionCore" / "SafetyGuards.swift"
-    ).read_text(encoding="utf-8")
-    assert "axsecuretextfield" in guards_src
-    assert "isLikelyPaymentCard" in guards_src
-
-    app_src = (
-        MACOS_ROOT / "Sources" / "CurieCompanion" / "CurieCompanionApp.swift"
-    ).read_text(encoding="utf-8")
-    assert "accessibilityReduceMotion" in app_src
-    assert "MenuBarExtra" in app_src
-    assert "NSPanel" in app_src
+def test_no_swift_files_remain_and_rust_presence_crate_exists():
+    assert not (REPO_ROOT / "macos").exists()
+    assert (PRESENCE_ROOT / "Cargo.toml").is_file()
+    assert (PRESENCE_ROOT / "src" / "main.rs").is_file()
+    assert (PRESENCE_ROOT / "src" / "http.rs").is_file()
+    assert (PRESENCE_ROOT / "src" / "guards.rs").is_file()
+    assert (PRESENCE_ROOT / "src" / "macos.rs").is_file()
+    assert (REPO_ROOT / "docs" / "RUST_CORE_MIGRATION_ROADMAP.md").is_file()

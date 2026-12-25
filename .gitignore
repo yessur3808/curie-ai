@@ -118,6 +118,10 @@ dmypy.json
 # Pyre
 .pyre/
 
+# Rust build artifacts
+presence/target/
+native/target/
+
 ### Misc ###
 *.bak
 *.backup

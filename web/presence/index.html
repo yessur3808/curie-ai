@@ -413,9 +413,9 @@
           </div>
           <ol class="setup-steps">
             <li>Connect Mac &amp; yi-server over <strong>Tailscale</strong> (or local loopback tunnel).</li>
-            <li>Store Curie API Bearer token in <strong>macOS Keychain</strong> (never plaintext files).</li>
-            <li>Build &amp; run <code>macos/CurieCompanion</code> via Xcode or <code>swift build</code> on macOS 14+.</li>
-            <li>Grant <strong>Microphone</strong> (local Wake/Voice ID) and <strong>Accessibility</strong> (Pilot <code>AXUIElement</code>) in System Settings → Privacy &amp; Security.</li>
+            <li>Store Curie API Bearer token in <strong>macOS Keychain</strong> (service <code>ai.curie.companion.channel</code>, never plaintext files).</li>
+            <li>Build &amp; run the unified Rust binary: <code>cargo build --release --manifest-path presence/Cargo.toml</code> (no Swift or Python required).</li>
+            <li>Grant <strong>Microphone</strong> (local Wake/Voice ID) and <strong>Accessibility</strong> (Pilot <code>AXIsProcessTrusted</code>) in System Settings → Privacy &amp; Security.</li>
             <li>Leave <strong>Screen Recording</strong> OFF unless you explicitly enable optional vision consent.</li>
             <li>Enroll 3 owner phrases locally, then test Pilot in <strong>Dry-Run Mode</strong> first.</li>
           </ol>
