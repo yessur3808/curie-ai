@@ -58,17 +58,34 @@ impl LoopbackUpstream {
         body: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<UpstreamResponse, String> {
+        let ct = if body.is_some_and(|b| !b.is_empty()) {
+            Some("application/json")
+        } else {
+            None
+        };
+        self.forward_raw(method, path, ct, body.unwrap_or(&[]), timeout)
+    }
+
+    /// Binary-safe raw HTTP/1.1 forwarding preserving exact `Content-Type` (e.g.,
+    /// `multipart/form-data; boundary=...` for `/transcribe` and `/analyze-attachment`).
+    pub fn forward_raw(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, String> {
         let mut stream = TcpStream::connect(&self.host_port)
             .map_err(|e| format!("upstream connect failed: {e}"))?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| e.to_string())?;
         stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(15)))
             .map_err(|e| e.to_string())?;
 
         let full_path = format!("{}{}", self.base_path, path);
-        let payload = body.unwrap_or(&[]);
         let mut req = format!(
             "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
             self.host_port
@@ -77,10 +94,10 @@ impl LoopbackUpstream {
             req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
         }
         if !payload.is_empty() {
-            req.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                payload.len()
-            ));
+            if let Some(ct) = content_type.filter(|s| !s.is_empty()) {
+                req.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
         }
         req.push_str("\r\n");
         stream

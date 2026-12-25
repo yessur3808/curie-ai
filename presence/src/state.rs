@@ -10,6 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::guards::{contains_forbidden_secret_field, validate_backend_url};
 use crate::json::JsonValue;
 use crate::macos::probe_host_platform;
+use crate::voice_dsp::{
+    decode_base64, extract_voice_embedding, pcm16_le_bytes_to_samples, VoiceEmbedding,
+    VoiceprintProfile,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -149,6 +153,8 @@ struct InnerState {
     owner_label: String,
     voiceprint_updated_at: Option<String>,
     enrollment_samples: Vec<EnrollmentSample>,
+    enrollment_embeddings: Vec<VoiceEmbedding>,
+    voiceprint_profile: Option<VoiceprintProfile>,
     threshold: f64,
     last_verification: Option<VerificationRecord>,
     rejection_log: Vec<VerificationRecord>,
@@ -229,6 +235,8 @@ impl PresenceStore {
             owner_label: "Owner".to_string(),
             voiceprint_updated_at: None,
             enrollment_samples: Vec::new(),
+            enrollment_embeddings: Vec::new(),
+            voiceprint_profile: None,
             threshold: 0.78,
             last_verification: None,
             rejection_log: Vec::new(),
@@ -416,6 +424,23 @@ impl PresenceStore {
             .and_then(JsonValue::as_f64)
             .unwrap_or(0.92);
 
+        let sample_rate_hz = payload
+            .get("sampleRateHz")
+            .and_then(JsonValue::as_f64)
+            .map(|n| n as u32)
+            .unwrap_or(16_000);
+        if let Some(pcm_b64) = payload.get("pcm16_b64").and_then(JsonValue::as_str) {
+            let raw = decode_base64(pcm_b64)
+                .map_err(|e| StateError::BadRequest(format!("Invalid pcm16_b64: {e}")))?;
+            let pcm = pcm16_le_bytes_to_samples(&raw)
+                .map_err(|e| StateError::BadRequest(format!("Invalid PCM16 sample buffer: {e}")))?;
+            let emb = extract_voice_embedding(&pcm, sample_rate_hz);
+            guard.enrollment_embeddings.push(emb);
+            if guard.enrollment_embeddings.len() > 3 {
+                guard.enrollment_embeddings.truncate(3);
+            }
+        }
+
         let sample = EnrollmentSample {
             index: guard.enrollment_samples.len() + 1,
             phrase,
@@ -430,6 +455,8 @@ impl PresenceStore {
         if guard.enrollment_samples.len() >= 3 {
             guard.voice_id_enrolled = true;
             guard.voiceprint_updated_at = Some(now_iso_utc());
+            guard.voiceprint_profile =
+                VoiceprintProfile::from_embeddings(&guard.enrollment_embeddings);
             persist_owner_voiceprint_0600(&guard).map_err(|e| {
                 StateError::BadRequest(format!("Failed to persist local voiceprint: {e}"))
             })?;
@@ -449,6 +476,8 @@ impl PresenceStore {
         guard.voice_id_enrolled = false;
         guard.voiceprint_updated_at = None;
         guard.enrollment_samples.clear();
+        guard.enrollment_embeddings.clear();
+        guard.voiceprint_profile = None;
         guard.last_verification = None;
         let path = voiceprint_path(&guard.state_dir);
         let _ = fs::remove_file(path);
@@ -463,16 +492,6 @@ impl PresenceStore {
     }
 
     pub fn verify_wake_speaker(&self, payload: &JsonValue) -> JsonValue {
-        let speaker_type = payload
-            .get("speakerType")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let score = payload
-            .get("score")
-            .and_then(JsonValue::as_f64)
-            .unwrap_or(0.0);
-
         let mut guard = self.inner.lock().expect("presence state lock poisoned");
         let phrase = payload
             .get("phraseHeard")
@@ -480,17 +499,59 @@ impl PresenceStore {
             .unwrap_or(&guard.wake_phrase)
             .to_string();
         let threshold = guard.threshold;
-        let accepted = guard.voice_id_enrolled && speaker_type == "owner" && score >= threshold;
-        let reason = if !guard.voice_id_enrolled {
-            "voiceprint_not_enrolled"
-        } else if speaker_type == "media" {
-            "media_playback_rejected"
-        } else if speaker_type != "owner" {
-            "non_owner_voice_rejected"
-        } else if score < threshold {
-            "similarity_below_threshold"
+
+        // If raw local PCM16 audio is supplied and an acoustic owner voiceprint is enrolled,
+        // score it directly on-device using pure-Rust formant DSP (zero cloud audio).
+        let (speaker_type, score, accepted, reason) = if let (Some(pcm_b64), Some(profile)) = (
+            payload.get("pcm16_b64").and_then(JsonValue::as_str),
+            guard.voiceprint_profile.as_ref(),
+        ) {
+            let sr = payload
+                .get("sampleRateHz")
+                .and_then(JsonValue::as_f64)
+                .map(|n| n as u32)
+                .unwrap_or(16_000);
+            match decode_base64(pcm_b64).and_then(|raw| pcm16_le_bytes_to_samples(&raw)) {
+                Ok(samples) => {
+                    let probe = extract_voice_embedding(&samples, sr);
+                    let decision = profile.verify(&probe, threshold);
+                    (
+                        decision.speaker_type,
+                        decision.score,
+                        decision.accepted,
+                        decision.reason,
+                    )
+                }
+                Err(_) => (
+                    "unknown".to_string(),
+                    0.0,
+                    false,
+                    "invalid_local_pcm16_audio".to_string(),
+                ),
+            }
         } else {
-            "owner_verified"
+            let speaker_type = payload
+                .get("speakerType")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let score = payload
+                .get("score")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+            let accepted = guard.voice_id_enrolled && speaker_type == "owner" && score >= threshold;
+            let reason = if !guard.voice_id_enrolled {
+                "voiceprint_not_enrolled"
+            } else if speaker_type == "media" {
+                "media_playback_rejected"
+            } else if speaker_type != "owner" {
+                "non_owner_voice_rejected"
+            } else if score < threshold {
+                "similarity_below_threshold"
+            } else {
+                "owner_verified"
+            };
+            (speaker_type, score, accepted, reason.to_string())
         };
 
         let rec = VerificationRecord {
@@ -500,7 +561,7 @@ impl PresenceStore {
             threshold,
             phrase_heard: phrase,
             accepted,
-            reason: reason.to_string(),
+            reason,
         };
         let json = build_verification_json(&rec);
         guard.last_verification = Some(rec.clone());
@@ -763,14 +824,25 @@ fn persist_owner_voiceprint_0600(state: &InnerState) -> std::io::Result<()> {
         #[cfg(unix)]
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
+    let centroid_json = match &state.voiceprint_profile {
+        Some(profile) => JsonValue::Array(
+            profile
+                .centroid
+                .iter()
+                .map(|&v| JsonValue::from((v * 100_000.0).round() / 100_000.0))
+                .collect(),
+        ),
+        None => JsonValue::Null,
+    };
     let payload = JsonValue::object([
-        ("schema_version", JsonValue::from(1i64)),
+        ("schema_version", JsonValue::from(2i64)),
         ("owner", JsonValue::from(state.owner_label.as_str())),
         ("wake_phrase", JsonValue::from(state.wake_phrase.as_str())),
         (
             "sample_count",
             JsonValue::from(state.enrollment_samples.len()),
         ),
+        ("embedding_centroid", centroid_json),
         (
             "cloud_audio_policy",
             JsonValue::from("forbidden_local_only"),

@@ -223,6 +223,7 @@ mod tests {
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
                 direct_llm: None,
+                companion_bff: None,
                 max_inflight: 8,
                 max_per_owner: 2,
                 lease_ttl: Duration::from_secs(30),
@@ -480,6 +481,7 @@ mod tests {
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
                 direct_llm: None,
+                companion_bff: None,
                 max_inflight: 8,
                 max_per_owner: 2,
                 lease_ttl: Duration::from_secs(30),
@@ -686,6 +688,7 @@ data: [DONE]\n\n";
                 api_auth_token: None,
                 upstream: None,
                 direct_llm: Some(llm_client),
+                companion_bff: None,
                 max_inflight: 8,
                 max_per_owner: 2,
                 lease_ttl: Duration::from_secs(30),
@@ -886,5 +889,167 @@ data: [DONE]\n\n";
             );
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gateway_multipart_forwarding_and_unified_companion_v1_bff() {
+        use curie_presence::companion_bff::CompanionBffClient;
+        use std::io::{BufRead, BufReader};
+        use std::sync::{Arc, Mutex};
+
+        // Mock upstream receiving raw binary multipart POST /transcribe
+        let mp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mp_addr = mp_listener.local_addr().unwrap();
+        type CapturedMultipart = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        let mp_seen: CapturedMultipart = Arc::new(Mutex::new(Vec::new()));
+        let mp_seen_bg = Arc::clone(&mp_seen);
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = mp_listener.accept() {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut headers_raw = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    headers_raw.push_str(&line);
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                mp_seen_bg.lock().unwrap().push((headers_raw, body));
+                let out = r#"{"text":"transcribed ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        // Mock Companion v1 bridge for unified BFF inside curie-gateway
+        let comp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let comp_addr = comp_listener.local_addr().unwrap();
+        let comp_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let comp_seen_bg = Arc::clone(&comp_seen);
+        thread::spawn(move || {
+            for mut s in comp_listener.incoming().take(2).flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                comp_seen_bg.lock().unwrap().push(raw);
+                let out = r#"{"presence":{"state":"idle","seq":1}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let web_dir = temp_dir("gw-mp-web");
+        let state_dir = temp_dir("gw-mp-state");
+        let token = "gw-mp-token".to_string();
+        let upstream =
+            LoopbackUpstream::parse(&format!("http://{mp_addr}"), Some(token.clone())).unwrap();
+        let bff = CompanionBffClient::new(
+            &format!("http://{comp_addr}/companion/v1"),
+            Some("gw-voice-tok".to_string()),
+            Some("gw-owner-tok".to_string()),
+        )
+        .unwrap();
+        let presence = PresenceStore::new(state_dir.clone(), None, false).unwrap();
+
+        let gw = start_gateway(
+            GatewayConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                web_dir: web_dir.clone(),
+                workspace_root: web_dir.clone(),
+                state_dir: state_dir.clone(),
+                api_auth_token: Some(token.clone()),
+                upstream: Some(upstream),
+                direct_llm: None,
+                companion_bff: Some(bff),
+                max_inflight: 8,
+                max_per_owner: 2,
+                lease_ttl: Duration::from_secs(30),
+                replay_ttl: Duration::from_secs(60),
+            },
+            presence,
+        )
+        .unwrap();
+
+        // 1) Binary multipart POST /transcribe forwards exact boundary and non-UTF8 bytes
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            b"--curie-bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        mp_body.extend_from_slice(&[0x52, 0x49, 0x46, 0x46, 0xFF, 0xFE, 0x00, 0x80]);
+        mp_body.extend_from_slice(b"\r\n--curie-bound--\r\n");
+
+        let mut sock = TcpStream::connect(gw.addr).unwrap();
+        let mp_req = format!(
+            "POST /transcribe HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary=curie-bound\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            mp_body.len()
+        );
+        sock.write_all(mp_req.as_bytes()).unwrap();
+        sock.write_all(&mp_body).unwrap();
+        let mut mp_resp = String::new();
+        sock.read_to_string(&mut mp_resp).unwrap();
+        assert!(mp_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(mp_resp.contains("transcribed ok"));
+
+        let recorded_mp = mp_seen.lock().unwrap();
+        assert_eq!(recorded_mp.len(), 1);
+        assert!(recorded_mp[0]
+            .0
+            .contains("multipart/form-data; boundary=curie-bound"));
+        assert_eq!(recorded_mp[0].1, mp_body);
+
+        // 2) Unified Companion v1 BFF inside curie-gateway works via CSRF without browser holding API token
+        let (st_csrf, _, csrf_raw) = http_call(gw.addr, "GET", "/api/presence/csrf", None, None);
+        assert_eq!(st_csrf, 200);
+        let csrf = parse_json(&csrf_raw)
+            .unwrap()
+            .get("csrf_token")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        let (st_status, _, _) = http_call(gw.addr, "GET", "/companion/v1/status", None, None);
+        assert_eq!(st_status, 200);
+
+        let (st_no_csrf, _, _) =
+            http_call(gw.addr, "DELETE", "/companion/v1/wake/enroll", None, None);
+        assert_eq!(st_no_csrf, 403);
+
+        let mut del_sock = TcpStream::connect(gw.addr).unwrap();
+        let del_req = format!(
+            "DELETE /companion/v1/wake/enroll HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:8000\r\nX-Curie-CSRF: {csrf}\r\nConnection: close\r\n\r\n"
+        );
+        del_sock.write_all(del_req.as_bytes()).unwrap();
+        let mut del_resp = String::new();
+        del_sock.read_to_string(&mut del_resp).unwrap();
+        assert!(del_resp.starts_with("HTTP/1.1 200 OK"));
+
+        let comp_reqs = comp_seen.lock().unwrap();
+        assert_eq!(comp_reqs.len(), 2);
+        assert!(comp_reqs[0].contains("Authorization: Bearer gw-voice-tok"));
+        assert!(!comp_reqs[0].contains("X-Curie-Owner-Token"));
+        assert!(comp_reqs[1].contains("Authorization: Bearer gw-voice-tok"));
+        assert!(comp_reqs[1].contains("X-Curie-Owner-Token: gw-owner-tok"));
+
+        gw.stop();
+        let _ = fs::remove_dir_all(&web_dir);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

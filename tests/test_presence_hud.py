@@ -441,4 +441,69 @@ def test_no_swift_files_remain_and_rust_presence_crate_exists():
     assert (PRESENCE_ROOT / "src" / "http.rs").is_file()
     assert (PRESENCE_ROOT / "src" / "guards.rs").is_file()
     assert (PRESENCE_ROOT / "src" / "macos.rs").is_file()
+    assert (PRESENCE_ROOT / "src" / "voice_dsp.rs").is_file()
     assert (REPO_ROOT / "docs" / "RUST_CORE_MIGRATION_ROADMAP.md").is_file()
+
+
+def test_rust_presence_phase5b_local_pcm16_voiceprint_dsp(rust_presence_server):
+    import base64
+    import math
+    import struct
+
+    base_url, state_dir = rust_presence_server
+
+    def _synth_b64(f0: float, formants: tuple[float, ...], n: int = 2400) -> str:
+        sr = 16000.0
+        pcm = bytearray()
+        for i in range(n):
+            t = i / sr
+            v = 0.50 * math.sin(2.0 * math.pi * f0 * t)
+            for idx, freq in enumerate(formants):
+                v += (0.30 / (idx + 1)) * math.sin(2.0 * math.pi * freq * t)
+            sample = int(max(-0.95, min(0.95, v)) * 20000.0)
+            pcm.extend(struct.pack("<h", sample))
+        return base64.b64encode(bytes(pcm)).decode("ascii")
+
+    # Enroll 3 local owner PCM16 samples
+    for idx, f0 in enumerate((124.0, 127.0, 123.0), start=1):
+        status, _, wake = _http_json(
+            f"{base_url}/api/presence/wake/enroll",
+            method="POST",
+            payload={
+                "phrase": f"Curie local dsp {idx}",
+                "pcm16_b64": _synth_b64(f0, (395.0, 1080.0, 2000.0)),
+                "sampleRateHz": 16000,
+            },
+        )
+        assert status == 200
+    assert wake["voiceIdEnrolled"] is True
+    vp_data = json.loads((state_dir / "voiceprints" / "owner.vp.json").read_text())
+    assert len(vp_data["embedding_centroid"]) == 16
+
+    # Verify matching owner PCM16 probe
+    st_ok, _, res_ok = _http_json(
+        f"{base_url}/api/presence/wake/verify",
+        method="POST",
+        payload={
+            "pcm16_b64": _synth_b64(126.0, (398.0, 1085.0, 2005.0)),
+            "sampleRateHz": 16000,
+        },
+    )
+    assert st_ok == 200
+    assert res_ok["accepted"] is True
+    assert res_ok["reason"] == "owner_verified"
+    assert res_ok["cloudAudioSent"] is False
+
+    # Reject distinct speaker PCM16 probe
+    st_no, _, res_no = _http_json(
+        f"{base_url}/api/presence/wake/verify",
+        method="POST",
+        payload={
+            "pcm16_b64": _synth_b64(275.0, (780.0, 2700.0, 4800.0)),
+            "sampleRateHz": 16000,
+        },
+    )
+    assert st_no == 200
+    assert res_no["accepted"] is False
+    assert res_no["reason"] == "non_owner_voice_rejected"
+    assert res_no["cloudAudioSent"] is False

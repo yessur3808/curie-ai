@@ -19,6 +19,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use curie_presence::companion_bff::{
+    generate_csrf_nonce, validate_browser_csrf, CompanionBffClient,
+};
 use curie_presence::guards::{contains_forbidden_secret_field, inspect_pilot_sensitive_input};
 use curie_presence::json::{parse_json, JsonValue};
 use curie_presence::state::{now_iso_utc, PresenceStore};
@@ -41,7 +44,8 @@ use crate::ws::{
     authorize_ws_upgrade, extract_query_param, handle_ws_chat_session, is_allowed_ws_origin,
 };
 
-const MAX_BODY_BYTES: usize = 131_072;
+const MAX_BODY_BYTES: usize = 270_000;
+const MAX_MULTIPART_BODY_BYTES: usize = 15 * 1024 * 1024;
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'";
 
 #[derive(Clone)]
@@ -54,6 +58,7 @@ pub struct GatewayConfig {
     pub api_auth_token: Option<String>,
     pub upstream: Option<LoopbackUpstream>,
     pub direct_llm: Option<DirectLlmClient>,
+    pub companion_bff: Option<CompanionBffClient>,
     pub max_inflight: usize,
     pub max_per_owner: usize,
     pub lease_ttl: Duration,
@@ -70,6 +75,7 @@ struct SharedGateway {
     connectors: ConnectorHub,
     memory: SessionMemoryStore,
     scheduler: CronScheduler,
+    csrf_token: String,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -118,6 +124,7 @@ pub fn start_gateway(
         connectors: ConnectorHub::new(2048, 32, Duration::from_secs(600)),
         memory: SessionMemoryStore::new(24, 512),
         scheduler: CronScheduler::new(Some(cron_path)),
+        csrf_token: generate_csrf_nonce(),
         cfg,
         req_seq: Arc::new(AtomicU64::new(1)),
     };
@@ -254,8 +261,16 @@ fn handle_connection(
         );
     }
 
-    // Constant-time auth gate matching connectors/api.py
-    if !authorize_request(gw.cfg.api_auth_token.as_deref(), method, route, &headers) {
+    let is_companion_bff_route = gw.cfg.companion_bff.is_some()
+        && (route == "/api/presence/csrf" || route.starts_with("/companion/v1/"));
+    let is_static_hud = method == "GET" && static_asset(route).is_some();
+
+    // Constant-time auth gate matching connectors/api.py.
+    // Loopback Companion v1 BFF routes enforce CSRF + same-origin instead of browser-held API tokens.
+    if !is_companion_bff_route
+        && !is_static_hud
+        && !authorize_request(gw.cfg.api_auth_token.as_deref(), method, route, &headers)
+    {
         gw.metrics.record_auth_failure();
         let res = write_json(
             &mut writer,
@@ -270,10 +285,15 @@ fn handle_connection(
     let result = match method {
         "GET" => handle_get(route, raw_target, gw, &mut writer, shutdown),
         "POST" => {
-            if content_length > MAX_BODY_BYTES {
+            let max_allowed = if matches!(route, "/transcribe" | "/analyze-attachment") {
+                MAX_MULTIPART_BODY_BYTES
+            } else {
+                MAX_BODY_BYTES
+            };
+            if content_length > max_allowed {
                 write_json(
                     &mut writer,
-                    400,
+                    413,
                     &JsonValue::object([(
                         "detail",
                         JsonValue::from("Request body exceeds size limit"),
@@ -287,6 +307,7 @@ fn handle_connection(
                 handle_post(route, &headers, &body, gw, &mut writer)
             }
         }
+        "DELETE" => handle_delete(route, &headers, gw, &mut writer),
         _ => write_json(
             &mut writer,
             405,
@@ -413,6 +434,55 @@ fn handle_get(
         return write_json(writer, 200, &payload);
     }
 
+    if route == "/api/presence/csrf" {
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("csrf_token", JsonValue::from(gw.csrf_token.as_str())),
+                (
+                    "companion_v1_configured",
+                    JsonValue::from(gw.cfg.companion_bff.is_some()),
+                ),
+            ]),
+        );
+    }
+
+    if route == "/companion/v1/events" {
+        return match &gw.cfg.companion_bff {
+            Some(bff) => match bff.stream_events(writer) {
+                Ok(()) => Ok(()),
+                Err(msg) => write_json(
+                    writer,
+                    502,
+                    &JsonValue::object([("detail", JsonValue::from(msg))]),
+                ),
+            },
+            None => write_json(
+                writer,
+                503,
+                &JsonValue::object([(
+                    "detail",
+                    JsonValue::from("Companion v1 BFF not configured (pass --companion-url)"),
+                )]),
+            ),
+        };
+    }
+
+    if matches!(
+        route,
+        "/companion/v1/status" | "/companion/v1/pilot/pending"
+    ) {
+        let sub_path = route.strip_prefix("/companion/v1").unwrap_or(route);
+        return proxy_companion_v1_json(
+            gw.cfg.companion_bff.as_ref(),
+            "GET",
+            sub_path,
+            None,
+            writer,
+        );
+    }
+
     if route == "/api/presence/state" {
         return write_json(writer, 200, &gw.presence.snapshot_json());
     }
@@ -495,6 +565,68 @@ fn handle_post(
     gw: &SharedGateway,
     writer: &mut TcpStream,
 ) -> std::io::Result<()> {
+    // Binary-safe multipart forwarding for /transcribe & /analyze-attachment (Phase 1 parity)
+    if matches!(route, "/transcribe" | "/analyze-attachment") {
+        let Some(upstream) = &gw.cfg.upstream else {
+            return write_json(
+                writer,
+                503,
+                &JsonValue::object([(
+                    "detail",
+                    JsonValue::from("No upstream configured for multipart media endpoints"),
+                )]),
+            );
+        };
+        let ct = headers.get("content-type").map(String::as_str);
+        return match upstream.forward_raw("POST", route, ct, body_bytes, Duration::from_secs(60)) {
+            Ok(resp) => write_bytes(
+                writer,
+                resp.status,
+                "application/json; charset=utf-8",
+                &resp.body,
+            ),
+            Err(err) => {
+                gw.metrics.record_upstream_error();
+                write_json(
+                    writer,
+                    502,
+                    &JsonValue::object([("detail", JsonValue::from(err))]),
+                )
+            }
+        };
+    }
+
+    // Companion v1 loopback BFF mutations (CSRF + Origin enforced, server-side tokens injected)
+    if matches!(
+        route,
+        "/companion/v1/presence"
+            | "/companion/v1/pilot/plans"
+            | "/companion/v1/pilot/decide"
+            | "/companion/v1/pilot/next"
+            | "/companion/v1/pilot/result"
+            | "/companion/v1/pilot/stop"
+            | "/companion/v1/pilot/reset"
+            | "/companion/v1/casual/preview"
+            | "/companion/v1/casual"
+            | "/companion/v1/casual/stop"
+    ) {
+        if let Err(err) = validate_browser_csrf(&gw.csrf_token, headers) {
+            return write_json(
+                writer,
+                403,
+                &JsonValue::object([("detail", JsonValue::from(err))]),
+            );
+        }
+        let sub_path = route.strip_prefix("/companion/v1").unwrap_or(route);
+        return proxy_companion_v1_json(
+            gw.cfg.companion_bff.as_ref(),
+            "POST",
+            sub_path,
+            Some(body_bytes),
+            writer,
+        );
+    }
+
     // Signed platform webhook ingress (Phase 2 Rust connector gateway)
     if matches!(
         route,
@@ -1517,6 +1649,67 @@ fn handle_preview_consume(
     }
 }
 
+fn handle_delete(
+    route: &str,
+    headers: &HashMap<String, String>,
+    gw: &SharedGateway,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if route == "/companion/v1/wake/enroll" {
+        if let Err(err) = validate_browser_csrf(&gw.csrf_token, headers) {
+            return write_json(
+                writer,
+                403,
+                &JsonValue::object([("detail", JsonValue::from(err))]),
+            );
+        }
+        return proxy_companion_v1_json(
+            gw.cfg.companion_bff.as_ref(),
+            "DELETE",
+            "/wake/enroll",
+            None,
+            writer,
+        );
+    }
+    write_json(
+        writer,
+        404,
+        &JsonValue::object([("detail", JsonValue::from("Not found"))]),
+    )
+}
+
+fn proxy_companion_v1_json(
+    bff: Option<&CompanionBffClient>,
+    method: &str,
+    sub_path: &str,
+    body: Option<&[u8]>,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let Some(client) = bff else {
+        return write_json(
+            writer,
+            503,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("Companion v1 BFF not configured (pass --companion-url)"),
+            )]),
+        );
+    };
+    match client.proxy_request(method, sub_path, body, Duration::from_secs(15)) {
+        Ok(resp) => write_bytes(
+            writer,
+            resp.status,
+            "application/json; charset=utf-8",
+            &resp.body,
+        ),
+        Err(msg) => write_json(
+            writer,
+            502,
+            &JsonValue::object([("detail", JsonValue::from(msg))]),
+        ),
+    }
+}
+
 fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
@@ -1526,6 +1719,8 @@ fn status_reason(code: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",

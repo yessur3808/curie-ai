@@ -48,7 +48,21 @@ def mock_upstream():
 
         def do_POST(self):  # noqa: N802
             length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_body = self.rfile.read(length)
+            if self.path == "/transcribe":
+                state["last_multipart_ct"] = self.headers.get("Content-Type", "")
+                state["last_multipart_bytes"] = raw_body
+                out = json.dumps(
+                    {"text": "multipart ok", "bytes": len(raw_body)}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+
+            body = json.loads(raw_body.decode("utf-8"))
             if self.path == "/chat/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -582,7 +596,21 @@ def test_gateway_phase4a_python_free_direct_llm_server(tmp_path):
 
         def do_POST(self):  # noqa: N802
             length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_body = self.rfile.read(length)
+            if self.path == "/transcribe":
+                state["last_multipart_ct"] = self.headers.get("Content-Type", "")
+                state["last_multipart_bytes"] = raw_body
+                out = json.dumps(
+                    {"text": "multipart ok", "bytes": len(raw_body)}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+
+            body = json.loads(raw_body.decode("utf-8"))
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -905,3 +933,35 @@ def test_phase3c_rust_gateway_decrypts_real_python_fernet_vault(tmp_path, monkey
     finally:
         proc.terminate()
         proc.wait(timeout=3)
+
+
+def test_gateway_phase1_multipart_transcribe_binary_forwarding(rust_gateway):
+    base_url, token, upstream_state = rust_gateway
+    boundary = "curie-multipart-boundary"
+    binary_chunk = b"RIFF\xff\xfe\x00\x80WAVE"
+    multipart_payload = (
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+            "Content-Type: audio/wav\r\n\r\n"
+        ).encode("ascii")
+        + binary_chunk
+        + f"\r\n--{boundary}--\r\n".encode("ascii")
+    )
+
+    req = urllib.request.Request(
+        f"{base_url}/transcribe",
+        data=multipart_payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        assert resp.status == 200
+        body = json.loads(resp.read().decode("utf-8"))
+    assert body["text"] == "multipart ok"
+    assert body["bytes"] == len(multipart_payload)
+    assert f"boundary={boundary}" in upstream_state["last_multipart_ct"]
+    assert upstream_state["last_multipart_bytes"] == multipart_payload

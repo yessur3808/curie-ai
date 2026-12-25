@@ -4,6 +4,7 @@ pub mod http;
 pub mod json;
 pub mod macos;
 pub mod state;
+pub mod voice_dsp;
 
 #[cfg(test)]
 mod tests {
@@ -441,5 +442,165 @@ mod tests {
         server.stop();
         let _ = fs::remove_dir_all(&state_dir);
         let _ = fs::remove_dir_all(&web_dir);
+    }
+
+    #[test]
+    fn phase5b_local_voice_dsp_enrolls_owner_and_rejects_other_speaker_and_broadband_media() {
+        use crate::voice_dsp::{
+            decode_base64, extract_voice_embedding, pcm16_le_bytes_to_samples, VoiceprintProfile,
+        };
+        use std::f64::consts::PI;
+
+        fn synth_voice(sr: u32, len: usize, f0: f64, formants: &[f64]) -> Vec<i16> {
+            (0..len)
+                .map(|i| {
+                    let t = (i as f64) / (sr as f64);
+                    let mut v = 0.50 * (2.0 * PI * f0 * t).sin();
+                    for (idx, &f) in formants.iter().enumerate() {
+                        let gain = 0.30 / ((idx + 1) as f64);
+                        v += gain * (2.0 * PI * f * t).sin();
+                    }
+                    (v.clamp(-0.95, 0.95) * 20_000.0) as i16
+                })
+                .collect()
+        }
+
+        // Deterministic PRNG broadband noise simulating compressed TV/media background
+        fn synth_broadband_media(len: usize) -> Vec<i16> {
+            let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let norm = ((state & 0xFFFF) as f64 / 32_768.0) - 1.0;
+                    (norm * 14_000.0) as i16
+                })
+                .collect()
+        }
+
+        fn encode_b64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b0 = bytes[i] as u32;
+                let b1 = if i + 1 < bytes.len() {
+                    bytes[i + 1] as u32
+                } else {
+                    0
+                };
+                let b2 = if i + 2 < bytes.len() {
+                    bytes[i + 2] as u32
+                } else {
+                    0
+                };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+                out.push(if i + 1 < bytes.len() {
+                    TABLE[((triple >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if i + 2 < bytes.len() {
+                    TABLE[(triple & 63) as usize] as char
+                } else {
+                    '='
+                });
+                i += 3;
+            }
+            out
+        }
+
+        let sr = 16_000u32;
+        let owner_s1 = synth_voice(sr, 2400, 125.0, &[390.0, 1080.0, 2000.0]);
+        let owner_s2 = synth_voice(sr, 2400, 128.0, &[400.0, 1090.0, 1990.0]);
+        let owner_s3 = synth_voice(sr, 2400, 122.0, &[395.0, 1070.0, 2010.0]);
+        let owner_probe = synth_voice(sr, 2400, 126.0, &[398.0, 1085.0, 2005.0]);
+        let other_speaker = synth_voice(sr, 2400, 275.0, &[780.0, 2700.0, 4800.0]);
+        let media_noise = synth_broadband_media(2400);
+
+        let e1 = extract_voice_embedding(&owner_s1, sr);
+        let e2 = extract_voice_embedding(&owner_s2, sr);
+        let e3 = extract_voice_embedding(&owner_s3, sr);
+        assert!(!e1.cloud_audio_sent);
+        let profile = VoiceprintProfile::from_embeddings(&[e1, e2, e3]).unwrap();
+
+        let owner_res = profile.verify(&extract_voice_embedding(&owner_probe, sr), 0.78);
+        assert!(owner_res.accepted, "owner probe rejected: {owner_res:?}");
+        assert_eq!(owner_res.reason, "owner_verified");
+        assert!(!owner_res.cloud_audio_sent);
+
+        let stranger_res = profile.verify(&extract_voice_embedding(&other_speaker, sr), 0.78);
+        assert!(
+            !stranger_res.accepted,
+            "other speaker should be rejected: {stranger_res:?}"
+        );
+        assert_eq!(stranger_res.reason, "non_owner_voice_rejected");
+
+        let media_res = profile.verify(&extract_voice_embedding(&media_noise, sr), 0.78);
+        assert!(
+            !media_res.accepted,
+            "broadband media should be rejected: {media_res:?}"
+        );
+        assert_eq!(media_res.reason, "media_playback_rejected");
+
+        // Verify base64 + PCM16 LE round-trip and PresenceStore local enrollment/verification
+        let to_b64 = |pcm: &[i16]| -> String {
+            let mut raw = Vec::with_capacity(pcm.len() * 2);
+            for s in pcm {
+                raw.extend_from_slice(&s.to_le_bytes());
+            }
+            encode_b64(&raw)
+        };
+        let b64 = to_b64(&owner_probe);
+        let roundtrip = pcm16_le_bytes_to_samples(&decode_base64(&b64).unwrap()).unwrap();
+        assert_eq!(roundtrip, owner_probe);
+
+        let state_dir = temp_dir("voice-dsp-state");
+        let store = PresenceStore::new(state_dir.clone(), None, false).unwrap();
+        for (idx, pcm) in [&owner_s1, &owner_s2, &owner_s3].iter().enumerate() {
+            let payload = JsonValue::object([
+                (
+                    "phrase",
+                    JsonValue::from(format!("Curie phrase {}", idx + 1)),
+                ),
+                ("pcm16_b64", JsonValue::from(to_b64(pcm))),
+                ("sampleRateHz", JsonValue::from(16_000i64)),
+            ]);
+            store.record_wake_enrollment(&payload).unwrap();
+        }
+        let vp_text = fs::read_to_string(state_dir.join("voiceprints/owner.vp.json")).unwrap();
+        assert!(vp_text.contains("embedding_centroid"));
+
+        let verified = store.verify_wake_speaker(&JsonValue::object([
+            ("pcm16_b64", JsonValue::from(to_b64(&owner_probe))),
+            ("sampleRateHz", JsonValue::from(16_000i64)),
+        ]));
+        assert_eq!(
+            verified.get("accepted").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            verified.get("cloudAudioSent").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let rejected_other = store.verify_wake_speaker(&JsonValue::object([
+            ("pcm16_b64", JsonValue::from(to_b64(&other_speaker))),
+            ("sampleRateHz", JsonValue::from(16_000i64)),
+        ]));
+        assert_eq!(
+            rejected_other.get("accepted").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            rejected_other.get("reason").and_then(JsonValue::as_str),
+            Some("non_owner_voice_rejected")
+        );
+
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

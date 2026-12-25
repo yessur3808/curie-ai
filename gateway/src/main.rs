@@ -10,6 +10,7 @@ use curie_gateway::dashboard::{collect_dashboard_snapshot, format_dashboard_tabl
 use curie_gateway::llm::DirectLlmClient;
 use curie_gateway::server::{start_gateway, GatewayConfig};
 use curie_gateway::upstream::LoopbackUpstream;
+use curie_presence::companion_bff::CompanionBffClient;
 use curie_presence::state::PresenceStore;
 
 fn home_curie_dir() -> PathBuf {
@@ -75,6 +76,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
     let mut upstream_url: Option<String> = None;
     let mut llm_url: Option<String> = None;
     let mut llm_model: Option<String> = None;
+    let mut companion_url: Option<String> = None;
     let mut max_inflight: usize = 32;
     let mut max_per_owner: usize = 4;
     let mut reduced_motion = false;
@@ -128,6 +130,12 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
                     process::exit(2);
                 }));
             }
+            "--companion-url" => {
+                companion_url = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--companion-url requires a loopback URL");
+                    process::exit(2);
+                }));
+            }
             "--max-inflight" => {
                 max_inflight = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
                     eprintln!("Invalid --max-inflight");
@@ -176,6 +184,17 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         None => None,
     };
 
+    let companion_bff = match companion_url {
+        Some(raw) => match CompanionBffClient::from_env(&raw) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                eprintln!("Invalid --companion-url: {err}");
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     let presence = match PresenceStore::new(state_dir.clone(), None, reduced_motion) {
         Ok(p) => p,
         Err(err) => {
@@ -194,6 +213,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         api_auth_token,
         upstream,
         direct_llm,
+        companion_bff,
         max_inflight,
         max_per_owner,
         lease_ttl: Duration::from_secs(90),

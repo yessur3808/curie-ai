@@ -264,6 +264,7 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
         upstream_url=getattr(args, "upstream_url", None),
         llm_url=getattr(args, "llm_url", None),
         llm_model=getattr(args, "llm_model", None),
+        companion_url=getattr(args, "companion_url", None),
         max_inflight=getattr(args, "max_inflight", 32),
         max_per_owner=getattr(args, "max_per_owner", 4),
         reduced_motion=getattr(args, "reduced_motion", False),
@@ -1193,6 +1194,12 @@ Examples:
         default=None,
         metavar="MODEL",
         help="Model name to request from --llm-url",
+    )
+    p_gw_serve.add_argument(
+        "--companion-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback Companion v1 URL (e.g. http://127.0.0.1:8010/companion/v1) for unified BFF",
     )
     p_gw_serve.add_argument(
         "--max-inflight", type=int, default=32, help="Global max in-flight requests"

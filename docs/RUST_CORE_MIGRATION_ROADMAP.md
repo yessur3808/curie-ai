@@ -49,12 +49,12 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Implemented in**: `gateway/` (`curie-gateway` binary), `cli/gateway_rust.py`, `curie gateway serve` / `curie gateway dashboard`.
 - **Replaces (behind `CURIE_RUST_GATEWAY=true`, default OFF)**: HTTP/SSE admission & proxy layer of `connectors/api.py`, `cli/dashboard.py --once`, and embeds `presence/` in a single binary.
 - **Measured on `yi-server` (release build, zero external crates)**:
-  - Stripped binary size: **668 KiB** (`gateway/target/release/curie-gateway`)
-  - Resident memory (live under load): **2,892 KiB (~2.8 MiB RSS)** vs ~120 MiB FastAPI/uvicorn
-  - Live HTTP `/health` latency (100 sequential requests): **p50 = 38 µs**, **p95 = 76 µs**, **31.96 ms** total wall time
-  - Native `dashboard --once --json` parsing real 8.2 MB `~/.curie/tasks.json`: **56.1 ms**
-- **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, native RFC-6455 WebSocket `/ws/chat` with origin/token/owner-pinning/streaming, embedded `/api/presence/*` default-OFF flags).
-- **Remaining in Phase 1 before default cutover**: 7-day canary soak alongside `connectors/api.py` and multipart `/transcribe` + `/analyze-attachment` forwarding.
+  - Stripped binary size: **893 KiB** (`gateway/target/release/curie-gateway`)
+  - Resident memory (live under load): **3,100 KiB (~3.0 MiB RSS)** vs ~120 MiB FastAPI/uvicorn
+  - Live HTTP `/health` latency (100 sequential requests): **p50 = 28 µs**, **p95 = 75 µs**, **30.6 ms** total wall time
+  - Native `dashboard --once --json` parsing real 8.2 MB `~/.curie/tasks.json`: **56.1 ms** (**1.17 ms** on fresh dirs)
+- **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, native RFC-6455 WebSocket `/ws/chat` with origin/token/owner-pinning/streaming, binary-safe multipart `/transcribe` & `/analyze-attachment` forwarding, unified Companion v1 loopback BFF with CSRF + server-side voice/owner token injection, and embedded `/api/presence/*` default-OFF flags).
+- **Remaining in Phase 1 before default cutover**: 7-day canary soak alongside `connectors/api.py`.
 
 ### Phase 2 — Native Rust Connector Runtime (`curie-connectors`) — **Phase 2A + 2B Implemented**
 - **Phase 2A implemented in**: `gateway/src/connectors.rs` + `gateway/src/crypto.rs` (RFC-2104 HMAC-SHA256) mounted inside `curie-gateway`:
@@ -76,9 +76,10 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Phase 4B implemented in**: `gateway/src/sandbox.rs` (shell-free read-only tool sandbox with binary/subcommand allowlist, workspace canonicalization blocking `.env`/`.ssh`/keys/`..`, deterministic timeout kill, 32 KiB output cap, and secret redaction at `POST /api/gateway/tools/exec`) and `gateway/src/scheduler.rs` (pure-Rust 5-field UTC cron parser & `0600`-persisted prompt scheduler at `/api/gateway/cron/{list,add,toggle,remove,due}`).
 - **Remaining in Phase 4**: Opt-in HTTPS free cloud provider transport (NVIDIA Nemotron / OpenRouter via Vault secrets).
 
-### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement) — **Phase 5A Implemented**
+### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement) — **Phase 5A + 5B Implemented**
 - **Phase 5A implemented in**: `presence/src/macos.rs` (defense-in-depth `execute_pilot_step_native` enforcing Emergency Stop, sensitive-input refusal, safe app-name validation, App Allowlist, Dry-Run short-circuit, Linux refusal `ubuntu_host_cannot_directly_control_macos`, and macOS `AXIsProcessTrusted()` + `/usr/bin/open -a` without shell interpolation; plus pure-Rust local PCM16 mono VAD & clipping analyzer `analyze_pcm16_frame` with `cloud_audio_sent = false`).
-- **Remaining in Phase 5 (requires macOS hardware)**: Live CoreAudio microphone stream capture (`cpal`), on-device speaker-embedding scoring, interactive `AXUIElement` tree clicks/typing, and optional lightweight floating WebView (`tao` + `wry`) rendering `web/presence/`.
+- **Phase 5B implemented in**: `presence/src/voice_dsp.rs` + `presence/src/state.rs` (pure-Rust, zero-dependency local acoustic Voice ID DSP: 12-band Goertzel speech-formant filterbank + spectral flatness + autocorrelation pitch strength + ZCR + RMS -> L2-normalized 16-dim owner voiceprint centroid persisted in `0600` `owner.vp.json`, cosine-similarity owner verification, and broadband TV/media rejection with `cloud_audio_sent = false`).
+- **Remaining in Phase 5 (requires macOS hardware)**: Live CoreAudio microphone stream capture (`cpal`), interactive `AXUIElement` tree clicks/typing, and optional lightweight floating WebView (`tao` + `wry`) rendering `web/presence/`.
 
 ---
 
