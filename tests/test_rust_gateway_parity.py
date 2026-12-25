@@ -314,3 +314,187 @@ def test_cli_gateway_parser():
     dash_args = _build_parser().parse_args(["gateway", "dashboard", "--json"])
     assert dash_args.gateway_action == "dashboard"
     assert dash_args.json is True
+
+
+def test_gateway_rust_privacy_router_and_immutable_action_previews(rust_gateway):
+    base_url, token, _ = rust_gateway
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Default OFF -> casual prompt stays local
+    st_off, _, raw_off = _http_call(
+        f"{base_url}/api/presence/cloud/route-preview",
+        method="POST",
+        headers=auth,
+        payload={"prompt": "Why is the sky blue?", "context_flags": {}},
+    )
+    assert st_off == 200
+    assert json.loads(raw_off)["route"] == "local"
+
+    # Opt in to NVIDIA Nemotron free -> casual eligible, private domains blocked
+    st_cfg, _, _ = _http_call(
+        f"{base_url}/api/presence/cloud/config",
+        method="POST",
+        headers=auth,
+        payload={"enabled": True, "selected_providers": ["nvidia_nim"]},
+    )
+    assert st_cfg == 200
+
+    st_ok, _, raw_ok = _http_call(
+        f"{base_url}/api/presence/cloud/route-preview",
+        method="POST",
+        headers=auth,
+        payload={"prompt": "Explain orbital resonance", "context_flags": {}},
+    )
+    assert st_ok == 200
+    assert json.loads(raw_ok)["route"] == "cloud_fast_lane"
+
+    st_priv, _, raw_priv = _http_call(
+        f"{base_url}/api/presence/cloud/route-preview",
+        method="POST",
+        headers=auth,
+        payload={"prompt": "Check my Gmail inbox", "context_flags": {"memory": True}},
+    )
+    assert st_priv == 200
+    priv = json.loads(raw_priv)
+    assert priv["route"] == "local"
+    assert "email" in priv["blocked_domains"]
+    assert "memory" in priv["blocked_domains"]
+
+    # Immutable SHA-256 Action Previews: create, block wrong owner/hash, consume once, block replay
+    st_cr, _, raw_cr = _http_call(
+        f"{base_url}/api/gateway/previews",
+        method="POST",
+        headers=auth,
+        payload={
+            "owner_id": "owner-yaser",
+            "action": "gmail_send",
+            "summary": "Send status update",
+            "payload": {"recipient": "team@example.com", "subject": "Update"},
+        },
+    )
+    assert st_cr == 200
+    preview = json.loads(raw_cr)
+    assert len(preview["id"]) == 16
+    assert len(preview["payload_hash"]) == 64
+
+    # Cross-owner blocked (403)
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/previews/consume",
+            method="POST",
+            headers=auth,
+            payload={
+                "owner_id": "other-user",
+                "preview_id": preview["id"],
+                "expected_hash": preview["payload_hash"],
+            },
+        )[0]
+        == 403
+    )
+
+    # Tampered hash blocked (403)
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/previews/consume",
+            method="POST",
+            headers=auth,
+            payload={
+                "owner_id": "owner-yaser",
+                "preview_id": preview["id"],
+                "expected_hash": "0" * 64,
+            },
+        )[0]
+        == 403
+    )
+
+    # Valid consume succeeds (200), replay fails (409)
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/previews/consume",
+            method="POST",
+            headers=auth,
+            payload={
+                "owner_id": "owner-yaser",
+                "preview_id": preview["id"],
+                "expected_hash": preview["payload_hash"],
+                "expected_action": "gmail_send",
+            },
+        )[0]
+        == 200
+    )
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/previews/consume",
+            method="POST",
+            headers=auth,
+            payload={
+                "owner_id": "owner-yaser",
+                "preview_id": preview["id"],
+                "expected_hash": preview["payload_hash"],
+            },
+        )[0]
+        == 409
+    )
+
+
+def test_gateway_live_websocket_owner_pinning_and_streaming(rust_gateway):
+    import socket
+    from urllib.parse import urlsplit
+
+    base_url, token, _ = rust_gateway
+    parsed = urlsplit(base_url)
+
+    def send_masked(sock: socket.socket, text: str) -> None:
+        raw = text.encode("utf-8")
+        mask = b"\x12\x34\x56\x78"
+        header = bytearray([0x81, 0x80 | len(raw)])
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+        sock.sendall(bytes(header) + masked)
+
+    def recv_text(sock: socket.socket) -> dict:
+        head = sock.recv(2)
+        assert len(head) == 2
+        length = head[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(sock.recv(2), "big")
+        data = b""
+        while len(data) < length:
+            chunk = sock.recv(length - len(data))
+            assert chunk
+            data += chunk
+        return json.loads(data.decode("utf-8"))
+
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=5) as sock:
+        upgrade = (
+            f"GET /ws/chat?token={token} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{parsed.port}\r\n"
+            "Origin: http://127.0.0.1:8000\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(upgrade.encode("ascii"))
+        handshake = sock.recv(1024).decode("ascii")
+        assert "101 Switching Protocols" in handshake
+        assert "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in handshake  # pragma: allowlist secret
+
+        # Pin owner to yaser
+        send_masked(sock, json.dumps({"user_id": "yaser", "message": "hello ws"}))
+        reply = recv_text(sock)
+        assert reply["text"] == "Echo: hello ws"
+        assert reply["session_id"].startswith("ws-rust-")
+
+        # Attempt to switch user on live socket -> refused
+        send_masked(sock, json.dumps({"user_id": "other", "message": "hijack"}))
+        err = recv_text(sock)
+        assert err["error"] == "A live session cannot change users"
+
+        # Streaming turn emits delta + done frames
+        send_masked(
+            sock, json.dumps({"user_id": "yaser", "message": "stream", "stream": True})
+        )
+        frames = [recv_text(sock), recv_text(sock), recv_text(sock)]
+        assert [f["type"] for f in frames] == ["delta", "delta", "done"]
+        assert frames[-1]["text"] == "Bonjour"

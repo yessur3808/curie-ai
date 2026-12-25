@@ -53,8 +53,8 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
   - Resident memory (live under load): **2,892 KiB (~2.8 MiB RSS)** vs ~120 MiB FastAPI/uvicorn
   - Live HTTP `/health` latency (100 sequential requests): **p50 = 38 µs**, **p95 = 76 µs**, **31.96 ms** total wall time
   - Native `dashboard --once --json` parsing real 8.2 MB `~/.curie/tasks.json`: **56.1 ms**
-- **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, embedded `/api/presence/*` default-OFF flags).
-- **Remaining in Phase 1 before default cutover**: Native WebSocket `/ws/chat` frame upgrade and 7-day canary soak alongside `connectors/api.py`.
+- **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, native RFC-6455 WebSocket `/ws/chat` with origin/token/owner-pinning/streaming, embedded `/api/presence/*` default-OFF flags).
+- **Remaining in Phase 1 before default cutover**: 7-day canary soak alongside `connectors/api.py` and multipart `/transcribe` + `/analyze-attachment` forwarding.
 
 ### Phase 2 — Native Rust Connector Runtime (`curie-connectors`)
 - **Replaces**: `connectors/telegram.py` (57 KB), `connectors/discord_bot.py`, `connectors/slack_bot.py`, `connectors/whatsapp.py`, `connectors/signal.py`, `connectors/lifecycle.py`.
@@ -62,8 +62,9 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Why high value**: Long-lived async polling/websocket connectors are I/O-bound and run 24/7; Rust async tasks consume kilobytes per connection and handle backpressure/cancellation deterministically.
 - **Parity gate**: Shadow-mode ingress comparison using `native/connector_gateway` ordering/dedup tests + live dry-run webhook corpus.
 
-### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`)
-- **Replaces**: `agent/kernel/*`, `agent/orchestration/turn_pipeline.py`, `agent/orchestration/routing_service.py`, `agent/intent_router.py`, `services/action_previews.py`, `services/credential_vault.py`, `services/vault_runtime.py`.
+### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A Implemented**
+- **Phase 3A implemented in**: `gateway/src/crypto.rs` (RFC-6234 SHA-256) and `gateway/src/policy.rs` (deterministic Cloud Fast Lane Privacy Router blocking `memory`, `email`, `calendar`, `files`, `secrets`, `personal_data`, `tool_evidence` + immutable owner-bound SHA-256 `ActionPreviewStore` exposed on `/api/gateway/previews` and `/api/presence/cloud/route-preview`).
+- **Remaining in Phase 3**: `agent/kernel/*`, `agent/orchestration/turn_pipeline.py`, `agent/orchestration/routing_service.py`, `agent/intent_router.py`, `services/credential_vault.py`, `services/vault_runtime.py`.
 - **Reuses directly**: `native/memory_kernel`, `native/device_resolver`, `native/task_engine`, `presence/src/guards.rs`.
 - **Security win**: Memory isolation, Fernet/AES-GCM Vault decryption, immutable action-preview hash binding, and Cloud Fast Lane Privacy Router enforcement move into strongly-typed, compile-time-checked Rust with zero `eval`/dynamic-import surface.
 - **Parity gate**: Bit-for-bit pass on `tests/test_phase*.py`, `tests/test_dashboard_action_boundary.py`, `tests/test_action_previews.py`, and security regression suites.

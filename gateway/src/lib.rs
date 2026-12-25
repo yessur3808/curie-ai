@@ -1,9 +1,12 @@
 pub mod admission;
 pub mod auth;
+pub mod crypto;
 pub mod dashboard;
 pub mod metrics;
+pub mod policy;
 pub mod server;
 pub mod upstream;
+pub mod ws;
 
 #[cfg(test)]
 mod tests {
@@ -22,9 +25,14 @@ mod tests {
 
     use crate::admission::{validate_chat_request, AdmissionCoordinator, AdmissionOutcome};
     use crate::auth::{authorize_request, constant_time_eq, is_valid_audio_artifact_name};
+    use crate::crypto::sha256_hex;
     use crate::dashboard::collect_dashboard_snapshot;
+    use crate::policy::{
+        evaluate_privacy_route, ActionPreviewStore, PreviewError, PRIVATE_DOMAINS,
+    };
     use crate::server::{start_gateway, GatewayConfig};
     use crate::upstream::LoopbackUpstream;
+    use crate::ws::{is_allowed_ws_origin, read_ws_frame, websocket_accept_key, WsFrame};
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -276,5 +284,261 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&curie_dir);
+    }
+
+    #[test]
+    fn crypto_rfc_vectors_for_sha1_ws_accept_and_sha256() {
+        // RFC 6455 Section 1.3 official test vector
+        assert_eq!(
+            websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" // pragma: allowlist secret
+        );
+        // RFC 6234 / FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" // pragma: allowlist secret
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" // pragma: allowlist secret
+        );
+    }
+
+    #[test]
+    fn privacy_router_enforces_defaults_private_domains_rate_limit_and_kill_switch() {
+        let empty = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+        let off_cfg = JsonValue::object([
+            ("enabled", JsonValue::from(false)),
+            ("kill_switch", JsonValue::from(false)),
+        ]);
+        assert_eq!(
+            evaluate_privacy_route("Why is the sky blue?", &empty, &off_cfg).route,
+            "local"
+        );
+
+        let on_cfg = JsonValue::object([
+            ("enabled", JsonValue::from(true)),
+            ("kill_switch", JsonValue::from(false)),
+            ("rate_limited", JsonValue::from(false)),
+            (
+                "selected_providers",
+                JsonValue::Array(vec![JsonValue::from("nvidia_nim")]),
+            ),
+        ]);
+        let casual = evaluate_privacy_route("Why is the sky blue?", &empty, &on_cfg);
+        assert_eq!(casual.route, "cloud_fast_lane");
+        assert!(casual.eligible);
+
+        for &domain in PRIVATE_DOMAINS {
+            let ctx = JsonValue::object([(domain, JsonValue::from(true))]);
+            let d = evaluate_privacy_route("Quick question", &ctx, &on_cfg);
+            assert_eq!(d.route, "local");
+            assert!(d.blocked_domains.contains(&domain.to_string()));
+        }
+
+        let gmail_prompt = evaluate_privacy_route("Summarize my Gmail inbox", &empty, &on_cfg);
+        assert_eq!(gmail_prompt.route, "local");
+        assert!(gmail_prompt.blocked_domains.contains(&"email".to_string()));
+
+        let killed = JsonValue::object([
+            ("enabled", JsonValue::from(true)),
+            ("kill_switch", JsonValue::from(true)),
+            (
+                "selected_providers",
+                JsonValue::Array(vec![JsonValue::from("nvidia_nim")]),
+            ),
+        ]);
+        assert_eq!(
+            evaluate_privacy_route("Why is the sky blue?", &empty, &killed).route,
+            "local"
+        );
+    }
+
+    #[test]
+    fn action_preview_store_enforces_owner_hash_and_single_use() {
+        let store = ActionPreviewStore::new();
+        let payload = JsonValue::object([("recipient", JsonValue::from("alice@example.com"))]);
+        let rec = store.create(
+            "owner-1",
+            "gmail_send",
+            "Send one email",
+            &payload,
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(
+            store
+                .consume("owner-2", &rec.id, &rec.payload_hash, Some("gmail_send"))
+                .unwrap_err(),
+            PreviewError::OwnerMismatch
+        );
+        assert_eq!(
+            store
+                .consume("owner-1", &rec.id, "tampered", Some("gmail_send"))
+                .unwrap_err(),
+            PreviewError::HashMismatch
+        );
+        assert!(store
+            .consume("owner-1", &rec.id, &rec.payload_hash, Some("gmail_send"))
+            .is_ok());
+        assert_eq!(
+            store
+                .consume("owner-1", &rec.id, &rec.payload_hash, Some("gmail_send"))
+                .unwrap_err(),
+            PreviewError::AlreadyConsumed
+        );
+    }
+
+    fn send_masked_client_text(stream: &mut TcpStream, text: &str) {
+        let payload = text.as_bytes();
+        let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+        let mut frame = vec![0x81u8];
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn live_websocket_chat_enforces_origin_auth_owner_pinning_and_streaming() {
+        assert!(is_allowed_ws_origin(Some("http://127.0.0.1:8000"), None));
+        assert!(!is_allowed_ws_origin(Some("https://evil.example"), None));
+        assert!(is_allowed_ws_origin(
+            Some("https://my-mac.tail.ts.net"),
+            Some("https://my-mac.tail.ts.net")
+        ));
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in upstream_listener.incoming().flatten().take(2) {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /chat/stream") {
+                    let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: delta\ndata: {\"text\":\"Hi \"}\n\nevent: done\ndata: {\"text\":\"Hi there\",\"model_used\":\"local\",\"processing_time_ms\":5.0}\n\n";
+                    let _ = s.write_all(sse.as_bytes());
+                } else {
+                    let body = r#"{"text":"Hello WS","timestamp":"2026-12-25T15:00:00Z","model_used":"local","processing_time_ms":3.0,"voice_url":null}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let web_dir = temp_dir("ws-web");
+        let state_dir = temp_dir("ws-state");
+        fs::write(web_dir.join("index.html"), "<h1>HUD</h1>").unwrap();
+        let presence = PresenceStore::new(state_dir.clone(), None, false).unwrap();
+        let token = "ws-secret-token".to_string();
+        let upstream =
+            LoopbackUpstream::parse(&format!("http://{upstream_addr}"), Some(token.clone()))
+                .unwrap();
+
+        let gw = start_gateway(
+            GatewayConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                web_dir: web_dir.clone(),
+                api_auth_token: Some(token.clone()),
+                upstream: Some(upstream),
+                max_inflight: 8,
+                max_per_owner: 2,
+                lease_ttl: Duration::from_secs(30),
+                replay_ttl: Duration::from_secs(60),
+            },
+            presence,
+        )
+        .unwrap();
+
+        // Unauthorized WS rejected with 401
+        let (st_unauth, _, _) = http_call(gw.addr, "GET", "/ws/chat", None, None);
+        assert_eq!(st_unauth, 401);
+
+        // Connect with valid ?token= and RFC-6455 handshake
+        let mut ws = TcpStream::connect(gw.addr).unwrap();
+        let upgrade = format!(
+            "GET /ws/chat?token={token} HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+Origin: http://127.0.0.1:8000\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(upgrade.as_bytes()).unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws.read(&mut resp_buf).unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.contains("101 Switching Protocols"));
+        assert!(resp_head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")); // pragma: allowlist secret
+
+        // 1) Normal chat turn pins session owner to "yaser"
+        send_masked_client_text(&mut ws, r#"{"user_id":"yaser","message":"hello"}"#);
+        let WsFrame::Text(reply1) = read_ws_frame(&mut ws).unwrap().unwrap() else {
+            panic!("expected text frame");
+        };
+        assert_eq!(
+            parse_json(&reply1)
+                .unwrap()
+                .get("text")
+                .and_then(JsonValue::as_str),
+            Some("Hello WS")
+        );
+
+        // 2) Switching user_id on same socket is refused
+        send_masked_client_text(&mut ws, r#"{"user_id":"intruder","message":"hi"}"#);
+        let WsFrame::Text(reply_err) = read_ws_frame(&mut ws).unwrap().unwrap() else {
+            panic!("expected error frame");
+        };
+        assert_eq!(
+            parse_json(&reply_err)
+                .unwrap()
+                .get("error")
+                .and_then(JsonValue::as_str),
+            Some("A live session cannot change users")
+        );
+
+        // 3) Streaming turn emits delta then done frames
+        send_masked_client_text(
+            &mut ws,
+            r#"{"user_id":"yaser","message":"stream","stream":true}"#,
+        );
+        let WsFrame::Text(delta_f) = read_ws_frame(&mut ws).unwrap().unwrap() else {
+            panic!("expected delta frame");
+        };
+        assert_eq!(
+            parse_json(&delta_f)
+                .unwrap()
+                .get("type")
+                .and_then(JsonValue::as_str),
+            Some("delta")
+        );
+        let WsFrame::Text(done_f) = read_ws_frame(&mut ws).unwrap().unwrap() else {
+            panic!("expected done frame");
+        };
+        assert_eq!(
+            parse_json(&done_f)
+                .unwrap()
+                .get("type")
+                .and_then(JsonValue::as_str),
+            Some("done")
+        );
+
+        gw.stop();
+        let _ = fs::remove_dir_all(&web_dir);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

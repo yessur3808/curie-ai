@@ -26,7 +26,9 @@ use curie_presence::state::{now_iso_utc, PresenceStore};
 use crate::admission::{validate_chat_request, AdmissionCoordinator, AdmissionOutcome};
 use crate::auth::authorize_request;
 use crate::metrics::GatewayMetrics;
+use crate::policy::{evaluate_privacy_route, ActionPreviewStore};
 use crate::upstream::LoopbackUpstream;
+use crate::ws::{authorize_ws_upgrade, handle_ws_chat_session, is_allowed_ws_origin};
 
 const MAX_BODY_BYTES: usize = 131_072;
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'";
@@ -50,6 +52,7 @@ struct SharedGateway {
     admission: AdmissionCoordinator,
     metrics: GatewayMetrics,
     presence: PresenceStore,
+    previews: ActionPreviewStore,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -93,6 +96,7 @@ pub fn start_gateway(
         admission: AdmissionCoordinator::new(cfg.max_inflight, cfg.max_per_owner, 512),
         metrics: GatewayMetrics::new(),
         presence,
+        previews: ActionPreviewStore::new(),
         cfg,
         req_seq: Arc::new(AtomicU64::new(1)),
     };
@@ -184,6 +188,49 @@ fn handle_connection(
             }
             headers.insert(key, val);
         }
+    }
+
+    // Handle RFC-6455 WebSocket upgrade on GET /ws/chat with origin + token parity
+    if method == "GET" && route == "/ws/chat" {
+        let extra_origins = std::env::var("CURIE_ALLOWED_ORIGINS").ok();
+        if !is_allowed_ws_origin(
+            headers.get("origin").map(String::as_str),
+            extra_origins.as_deref(),
+        ) {
+            gw.metrics.record_auth_failure();
+            return write_json(
+                &mut writer,
+                403,
+                &JsonValue::object([("detail", JsonValue::from("Origin not allowed"))]),
+            );
+        }
+        if !authorize_ws_upgrade(gw.cfg.api_auth_token.as_deref(), raw_target, &headers) {
+            gw.metrics.record_auth_failure();
+            return write_json(
+                &mut writer,
+                401,
+                &JsonValue::object([("detail", JsonValue::from("Unauthorized"))]),
+            );
+        }
+        let Some(ws_key) = headers.get("sec-websocket-key").cloned() else {
+            return write_json(
+                &mut writer,
+                400,
+                &JsonValue::object([(
+                    "detail",
+                    JsonValue::from("Missing Sec-WebSocket-Key header"),
+                )]),
+            );
+        };
+        let seq = gw.req_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("ws-rust-{seq:08x}");
+        return handle_ws_chat_session(
+            &mut reader,
+            &mut writer,
+            &ws_key,
+            session_id,
+            gw.cfg.upstream.as_ref(),
+        );
     }
 
     // Constant-time auth gate matching connectors/api.py
@@ -294,6 +341,9 @@ fn handle_get(
                     JsonValue::from("chat_admission"),
                     JsonValue::from("idempotency_replay"),
                     JsonValue::from("sse_streaming"),
+                    JsonValue::from("websocket_chat"),
+                    JsonValue::from("privacy_router"),
+                    JsonValue::from("action_previews"),
                     JsonValue::from("presence_hud"),
                 ]),
             ),
@@ -417,6 +467,14 @@ fn handle_post(
     // Route embedded Presence HUD endpoints
     if route.starts_with("/api/presence/") {
         return handle_presence_post(route, &body, &gw.presence, writer);
+    }
+
+    // Phase 3A Immutable Action Preview endpoints
+    if route == "/api/gateway/previews" {
+        return handle_preview_create(&body, &gw.previews, writer);
+    }
+    if route == "/api/gateway/previews/consume" {
+        return handle_preview_consume(&body, &gw.previews, writer);
     }
 
     if route == "/chat" || route == "/chat/stream" {
@@ -676,15 +734,127 @@ fn handle_presence_post(
                 ),
             }
         }
-        "/api/presence/cloud/route-preview" => write_json(
-            writer,
-            200,
-            &JsonValue::object([("status", JsonValue::from("recorded"))]),
-        ),
+        "/api/presence/cloud/route-preview" => {
+            let prompt = body.get("prompt").and_then(JsonValue::as_str).unwrap_or("");
+            let empty_ctx = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+            let ctx = body.get("context_flags").unwrap_or(&empty_ctx);
+            let snap = store.snapshot_json();
+            let empty_cloud = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+            let cloud = snap.get("cloud").unwrap_or(&empty_cloud);
+            let decision = evaluate_privacy_route(prompt, ctx, cloud);
+            write_json(writer, 200, &decision.to_json())
+        }
         _ => write_json(
             writer,
             404,
             &JsonValue::object([("detail", JsonValue::from("Unknown presence endpoint"))]),
+        ),
+    }
+}
+
+fn handle_preview_create(
+    body: &JsonValue,
+    store: &ActionPreviewStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let owner_id = body
+        .get("owner_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let action = body
+        .get("action")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if owner_id.is_empty() || action.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("owner_id and action are required"),
+            )]),
+        );
+    }
+    let summary = body
+        .get("summary")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(action);
+    let empty_payload = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+    let payload = body.get("payload").unwrap_or(&empty_payload);
+    let ttl_secs = body
+        .get("ttl_seconds")
+        .and_then(JsonValue::as_f64)
+        .map(|v| (v as u64).clamp(1, 3600))
+        .unwrap_or(1800);
+    let rec = store.create(
+        owner_id,
+        action,
+        summary,
+        payload,
+        Duration::from_secs(ttl_secs),
+    );
+    write_json(
+        writer,
+        200,
+        &JsonValue::object([
+            ("id", JsonValue::from(rec.id)),
+            ("owner_scope_hash", JsonValue::from(rec.owner_scope_hash)),
+            ("action", JsonValue::from(rec.action)),
+            ("summary", JsonValue::from(rec.summary)),
+            ("payload_hash", JsonValue::from(rec.payload_hash)),
+            ("created_at", JsonValue::from(rec.created_at)),
+        ]),
+    )
+}
+
+fn handle_preview_consume(
+    body: &JsonValue,
+    store: &ActionPreviewStore,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let owner_id = body
+        .get("owner_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let preview_id = body
+        .get("preview_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let expected_hash = body
+        .get("expected_hash")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if owner_id.is_empty() || preview_id.is_empty() || expected_hash.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("owner_id, preview_id, and expected_hash are required"),
+            )]),
+        );
+    }
+    let expected_action = body.get("expected_action").and_then(JsonValue::as_str);
+    match store.consume(owner_id, preview_id, expected_hash, expected_action) {
+        Ok(rec) => write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("consumed", JsonValue::from(true)),
+                ("id", JsonValue::from(rec.id)),
+                ("action", JsonValue::from(rec.action)),
+                ("payload_hash", JsonValue::from(rec.payload_hash)),
+            ]),
+        ),
+        Err(err) => write_json(
+            writer,
+            err.status_code(),
+            &JsonValue::object([("detail", JsonValue::from(err.message()))]),
         ),
     }
 }
