@@ -233,6 +233,20 @@ def _cmd_canvas(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_presence(args: argparse.Namespace) -> int:
+    from cli.presence_hud import show_presence
+
+    show_presence(
+        port=getattr(args, "port", 0),
+        backend_url=(
+            None if getattr(args, "mock", False) else getattr(args, "backend_url", None)
+        ),
+        open_browser=not getattr(args, "no_open", False),
+        reduced_motion=getattr(args, "reduced_motion", False),
+    )
+    return 0
+
+
 def _cmd_sessions(args: argparse.Namespace) -> int:
     """Manage and inspect conversation sessions."""
     from cli import ui
@@ -1085,6 +1099,41 @@ Examples:
         help="Include finished tasks",
     )
     p_canvas.set_defaults(func=_cmd_canvas)
+
+    # ── presence ───────────────────────────────────────────────────────────
+    p_presence = subs.add_parser(
+        "presence",
+        help="Open the low-resource Curie Presence HUD & Companion Control Center",
+    )
+    p_presence.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Localhost port to bind (default: ephemeral free port)",
+    )
+    p_presence.add_argument(
+        "--backend-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Optional loopback or HTTPS Tailscale Curie backend URL",
+    )
+    p_presence.add_argument(
+        "--mock",
+        action="store_true",
+        help="Force isolated mock/dry-run adapter mode",
+    )
+    p_presence.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the browser",
+    )
+    p_presence.add_argument(
+        "--reduced-motion",
+        action="store_true",
+        help="Start HUD with reduced-motion enabled",
+    )
+    p_presence.set_defaults(func=_cmd_presence)
 
     # ── sessions ───────────────────────────────────────────────────────────
     p_sessions = subs.add_parser(
