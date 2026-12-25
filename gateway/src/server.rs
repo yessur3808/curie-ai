@@ -29,6 +29,7 @@ use crate::connectors::{
     unix_now_secs, verify_line_signature, verify_meta_signature, verify_slack_signature,
     verify_telegram_secret, ConnectorHub, InboundEnvelope, IngestOutcome,
 };
+use crate::kernel::{classify_turn, SessionMemoryStore};
 use crate::llm::DirectLlmClient;
 use crate::metrics::GatewayMetrics;
 use crate::policy::{evaluate_privacy_route, ActionPreviewStore};
@@ -60,6 +61,7 @@ struct SharedGateway {
     presence: PresenceStore,
     previews: ActionPreviewStore,
     connectors: ConnectorHub,
+    memory: SessionMemoryStore,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -105,6 +107,7 @@ pub fn start_gateway(
         presence,
         previews: ActionPreviewStore::new(),
         connectors: ConnectorHub::new(2048, 32, Duration::from_secs(600)),
+        memory: SessionMemoryStore::new(24, 512),
         cfg,
         req_seq: Arc::new(AtomicU64::new(1)),
     };
@@ -373,6 +376,8 @@ fn handle_get(
                     JsonValue::from("action_previews"),
                     JsonValue::from("connector_ingress_queue"),
                     JsonValue::from("direct_rust_llm"),
+                    JsonValue::from("turn_kernel_classifier"),
+                    JsonValue::from("isolated_session_memory"),
                     JsonValue::from("presence_hud"),
                 ]),
             ),
@@ -523,6 +528,50 @@ fn handle_post(
         return handle_connector_pop(&body, &gw.connectors, writer);
     }
 
+    // Phase 3B Turn Kernel Classifier & Owner-Isolated Session Memory endpoints
+    if route == "/api/gateway/kernel/classify" {
+        let text = body.get("text").and_then(JsonValue::as_str).unwrap_or("");
+        return write_json(writer, 200, &classify_turn(text).to_json());
+    }
+    if route == "/api/gateway/sessions/list" {
+        let owner_id = body
+            .get("owner_id")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if owner_id.is_empty() {
+            return write_json(
+                writer,
+                400,
+                &JsonValue::object([("detail", JsonValue::from("owner_id is required"))]),
+            );
+        }
+        return write_json(writer, 200, &gw.memory.owner_summary_json(owner_id));
+    }
+    if route == "/api/gateway/sessions/clear" {
+        let owner_id = body
+            .get("owner_id")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if owner_id.is_empty() {
+            return write_json(
+                writer,
+                400,
+                &JsonValue::object([("detail", JsonValue::from("owner_id is required"))]),
+            );
+        }
+        let cleared = gw.memory.clear_owner(owner_id);
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("status", JsonValue::from("ok")),
+                ("cleared_sessions", JsonValue::from(cleared)),
+            ]),
+        );
+    }
+
     if route == "/chat" || route == "/chat/stream" {
         return handle_chat_post(route, &body, body_bytes, gw, writer);
     }
@@ -570,8 +619,15 @@ fn handle_chat_post(
             };
         }
         if let Some(llm) = &gw.cfg.direct_llm {
-            return match llm.stream_local_to_curie_sse(&validated.message, writer) {
-                Ok(()) => Ok(()),
+            let history = gw.memory.history(&validated.user_id, "api");
+            return match llm.stream_local_to_curie_sse(&validated.message, &history, writer) {
+                Ok(reply_text) => {
+                    gw.memory
+                        .append_turn(&validated.user_id, "api", "user", &validated.message);
+                    gw.memory
+                        .append_turn(&validated.user_id, "api", "assistant", &reply_text);
+                    Ok(())
+                }
                 Err(err) => {
                     gw.metrics.record_upstream_error();
                     write_json(
@@ -693,8 +749,14 @@ fn handle_chat_post(
     }
 
     if let Some(llm) = &gw.cfg.direct_llm {
-        return match llm.complete_local(&validated.message) {
+        let history = gw.memory.history(&validated.user_id, "api");
+        let classification = classify_turn(&validated.message);
+        return match llm.complete_local(&validated.message, &history) {
             Ok(reply) => {
+                gw.memory
+                    .append_turn(&validated.user_id, "api", "user", &validated.message);
+                gw.memory
+                    .append_turn(&validated.user_id, "api", "assistant", &reply.text);
                 let response = JsonValue::object([
                     ("text", JsonValue::from(reply.text)),
                     ("timestamp", JsonValue::from(now_iso_utc())),
@@ -706,6 +768,7 @@ fn handle_chat_post(
                     ("voice_url", JsonValue::Null),
                     ("route", JsonValue::from(reply.route)),
                     ("provider", JsonValue::from(reply.provider)),
+                    ("intent", JsonValue::from(classification.intent)),
                 ]);
                 let _ = gw.admission.finish(
                     &validated.request_id,

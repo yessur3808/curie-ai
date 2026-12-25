@@ -656,6 +656,43 @@ def test_gateway_phase4a_python_free_direct_llm_server(tmp_path):
         assert st_l == 200
         llm_stat = json.loads(raw_l)
         assert llm_stat["local_breaker"]["state"] == "closed"
+
+        # Phase 3B: Turn Kernel classifier + owner-isolated session memory & clear
+        st_c, _, raw_c = _http_call(
+            f"{base_url}/api/gateway/kernel/classify",
+            method="POST",
+            payload={"text": "Send an email to Mina"},
+        )
+        assert st_c == 200
+        cls = json.loads(raw_c)
+        assert cls["intent"] == "gmail_send"
+        assert cls["requires_preview"] is True
+        assert cls["dashboard_allowed"] is False
+
+        st_s1, _, raw_s1 = _http_call(
+            f"{base_url}/api/gateway/sessions/list",
+            method="POST",
+            payload={"owner_id": "yaser"},
+        )
+        assert st_s1 == 200
+        assert json.loads(raw_s1)["sessions"][0]["turn_count"] >= 2
+
+        # Other owner sees zero sessions of yaser
+        st_s2, _, raw_s2 = _http_call(
+            f"{base_url}/api/gateway/sessions/list",
+            method="POST",
+            payload={"owner_id": "other-user"},
+        )
+        assert st_s2 == 200
+        assert json.loads(raw_s2)["sessions"] == []
+
+        st_clr, _, raw_clr = _http_call(
+            f"{base_url}/api/gateway/sessions/clear",
+            method="POST",
+            payload={"owner_id": "yaser"},
+        )
+        assert st_clr == 200
+        assert json.loads(raw_clr)["cleared_sessions"] >= 1
     finally:
         proc.terminate()
         proc.wait(timeout=3)

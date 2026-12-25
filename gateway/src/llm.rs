@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use curie_presence::json::{parse_json, JsonValue};
 use curie_presence::state::now_iso_utc;
 
+use crate::kernel::MemoryTurn;
 use crate::upstream::LoopbackUpstream;
 
 #[derive(Debug, Clone)]
@@ -143,34 +144,46 @@ impl DirectLlmClient {
         })
     }
 
-    fn build_openai_body(&self, user_message: &str, stream: bool) -> Vec<u8> {
+    fn build_openai_body(
+        &self,
+        user_message: &str,
+        history: &[MemoryTurn],
+        stream: bool,
+    ) -> Vec<u8> {
+        let mut messages = Vec::with_capacity(history.len() + 2);
+        messages.push(JsonValue::object([
+            ("role", JsonValue::from("system")),
+            ("content", JsonValue::from(self.system_prompt.as_str())),
+        ]));
+        for turn in history {
+            messages.push(JsonValue::object([
+                ("role", JsonValue::from(turn.role.as_str())),
+                ("content", JsonValue::from(turn.content.as_str())),
+            ]));
+        }
+        messages.push(JsonValue::object([
+            ("role", JsonValue::from("user")),
+            ("content", JsonValue::from(user_message)),
+        ]));
         JsonValue::object([
             ("model", JsonValue::from(self.model_name.as_str())),
             ("stream", JsonValue::from(stream)),
-            (
-                "messages",
-                JsonValue::Array(vec![
-                    JsonValue::object([
-                        ("role", JsonValue::from("system")),
-                        ("content", JsonValue::from(self.system_prompt.as_str())),
-                    ]),
-                    JsonValue::object([
-                        ("role", JsonValue::from("user")),
-                        ("content", JsonValue::from(user_message)),
-                    ]),
-                ]),
-            ),
+            ("messages", JsonValue::Array(messages)),
         ])
         .to_json_string()
         .into_bytes()
     }
 
-    pub fn complete_local(&self, user_message: &str) -> Result<LlmReply, String> {
+    pub fn complete_local(
+        &self,
+        user_message: &str,
+        history: &[MemoryTurn],
+    ) -> Result<LlmReply, String> {
         if !self.local_breaker.allow_call() {
             return Err("Local LLM circuit breaker is open; retry shortly".to_string());
         }
         let started = Instant::now();
-        let body = self.build_openai_body(user_message, false);
+        let body = self.build_openai_body(user_message, history, false);
         match self.local_endpoint.forward_json(
             "POST",
             "/v1/chat/completions",
@@ -213,13 +226,14 @@ impl DirectLlmClient {
     pub fn stream_local_to_curie_sse(
         &self,
         user_message: &str,
+        history: &[MemoryTurn],
         client: &mut TcpStream,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         if !self.local_breaker.allow_call() {
             return Err("Local LLM circuit breaker is open; retry shortly".to_string());
         }
         let started = Instant::now();
-        let body = self.build_openai_body(user_message, true);
+        let body = self.build_openai_body(user_message, history, true);
         let mut upstream = TcpStream::connect(&self.local_endpoint.host_port)
             .map_err(|e| format!("local llm connect failed: {e}"))?;
         upstream
@@ -316,7 +330,7 @@ Connection: close\r\n\r\n";
 
         self.local_breaker.record_success();
         let done_json = JsonValue::object([
-            ("text", JsonValue::from(accumulated)),
+            ("text", JsonValue::from(accumulated.as_str())),
             ("timestamp", JsonValue::from(now_iso_utc())),
             ("model_used", JsonValue::from(model_used)),
             (
@@ -330,7 +344,7 @@ Connection: close\r\n\r\n";
             .write_all(format!("event: done\ndata: {done_json}\n\n").as_bytes())
             .and_then(|_| client.flush())
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(accumulated)
     }
 
     pub fn status_json(&self) -> JsonValue {

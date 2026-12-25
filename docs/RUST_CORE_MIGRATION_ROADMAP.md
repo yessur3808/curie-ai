@@ -62,12 +62,10 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
   - Bounded per-conversation FIFO `ConnectorHub` with TTL deduplication, backpressure (`429`), and `/api/gateway/connectors/{ingest,pop,status}` + `/line/webhook`, `/slack/webhook`, `/telegram/webhook`, `/whatsapp/webhook`.
 - **Remaining in Phase 2**: Outbound long-polling/WebSocket bot runners (`connectors/telegram.py`, `discord_bot.py`, `slack_bot.py`) using `native/connector_gateway` + `native/media_transport`.
 
-### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A Implemented**
+### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A + 3B Implemented**
 - **Phase 3A implemented in**: `gateway/src/crypto.rs` (RFC-6234 SHA-256) and `gateway/src/policy.rs` (deterministic Cloud Fast Lane Privacy Router blocking `memory`, `email`, `calendar`, `files`, `secrets`, `personal_data`, `tool_evidence` + immutable owner-bound SHA-256 `ActionPreviewStore` exposed on `/api/gateway/previews` and `/api/presence/cloud/route-preview`).
-- **Remaining in Phase 3**: `agent/kernel/*`, `agent/orchestration/turn_pipeline.py`, `agent/orchestration/routing_service.py`, `agent/intent_router.py`, `services/credential_vault.py`, `services/vault_runtime.py`.
-- **Reuses directly**: `native/memory_kernel`, `native/device_resolver`, `native/task_engine`, `presence/src/guards.rs`.
-- **Security win**: Memory isolation, Fernet/AES-GCM Vault decryption, immutable action-preview hash binding, and Cloud Fast Lane Privacy Router enforcement move into strongly-typed, compile-time-checked Rust with zero `eval`/dynamic-import surface.
-- **Parity gate**: Bit-for-bit pass on `tests/test_phase*.py`, `tests/test_dashboard_action_boundary.py`, `tests/test_action_previews.py`, and security regression suites.
+- **Phase 3B implemented in**: `gateway/src/kernel.rs` (zero-latency deterministic Turn Intent & Risk Recognizer matching `services/trained_voice/action_boundary.py`, secret-redacted per-owner isolated `SessionMemoryStore` wired directly into Python-free `DirectLlmClient` multi-turn chat, and `validate_vault_env_destination` matching `services/vault_runtime.py`).
+- **Remaining in Phase 3**: Full multi-step tool-planning loop and Infisical/Fernet AES-GCM Vault client in Rust (`services/credential_vault.py`, `services/vault_runtime.py`).
 
 ### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`) — **Phase 4A Implemented**
 - **Phase 4A implemented in**: `gateway/src/llm.rs` (`DirectLlmClient` + `ProviderCircuitBreaker`), enabled via `curie gateway serve --llm-url http://127.0.0.1:8080 --llm-model <name>`:
@@ -75,11 +73,9 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
   - Built-in circuit breaker with immediate open on HTTP 429 rate limits and live telemetry at `GET /api/gateway/llm/status`.
 - **Remaining in Phase 4**: Opt-in HTTPS free cloud provider transport (NVIDIA Nemotron / OpenRouter via Vault secrets) and bounded Rust tool sandboxing for shell/git/browser skills.
 
-### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement)
-- **Extends**: `presence/` into a single cross-platform binary with `#[cfg(target_os = "macos")]` feature flags:
-  - `cpal` / CoreAudio local microphone capture + local ONNX/VAD wake-word & speaker-embedding verification (zero cloud audio).
-  - Direct `ApplicationServices` (`AXUIElement`) action executor gated by `presence/src/guards.rs` + macOS Keychain (`Security.framework`).
-  - Optional lightweight native webview (`tao` + `wry`) for an always-on-top floating macOS Orb window rendering `web/presence/` at zero idle GPU/CPU cost.
+### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement) — **Phase 5A Implemented**
+- **Phase 5A implemented in**: `presence/src/macos.rs` (defense-in-depth `execute_pilot_step_native` enforcing Emergency Stop, sensitive-input refusal, safe app-name validation, App Allowlist, Dry-Run short-circuit, Linux refusal `ubuntu_host_cannot_directly_control_macos`, and macOS `AXIsProcessTrusted()` + `/usr/bin/open -a` without shell interpolation; plus pure-Rust local PCM16 mono VAD & clipping analyzer `analyze_pcm16_frame` with `cloud_audio_sent = false`).
+- **Remaining in Phase 5 (requires macOS hardware)**: Live CoreAudio microphone stream capture (`cpal`), on-device speaker-embedding scoring, interactive `AXUIElement` tree clicks/typing, and optional lightweight floating WebView (`tao` + `wry`) rendering `web/presence/`.
 
 ---
 

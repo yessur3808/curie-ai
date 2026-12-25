@@ -3,6 +3,7 @@ pub mod auth;
 pub mod connectors;
 pub mod crypto;
 pub mod dashboard;
+pub mod kernel;
 pub mod llm;
 pub mod metrics;
 pub mod policy;
@@ -33,6 +34,10 @@ mod tests {
     };
     use crate::crypto::{base64_encode, hmac_sha256, hmac_sha256_hex, sha256_hex};
     use crate::dashboard::collect_dashboard_snapshot;
+    use crate::kernel::{
+        classify_turn, redact_secrets_for_memory, validate_vault_env_destination,
+        SessionMemoryStore,
+    };
     use crate::llm::{DirectLlmClient, ProviderCircuitBreaker};
     use crate::policy::{
         evaluate_privacy_route, ActionPreviewStore, PreviewError, PRIVATE_DOMAINS,
@@ -711,5 +716,51 @@ data: [DONE]\n\n";
         gw.stop();
         let _ = fs::remove_dir_all(&web_dir);
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn phase3b_turn_kernel_classifier_vault_guard_and_owner_isolated_memory() {
+        // Vault env guard parity with services/vault_runtime.py
+        assert!(validate_vault_env_destination("NVIDIA_API_KEY").is_ok());
+        assert!(validate_vault_env_destination("OPENROUTER_API_KEY").is_ok());
+        assert!(validate_vault_env_destination("PATH").is_err());
+        assert!(validate_vault_env_destination("LD_PRELOAD").is_err());
+        assert!(validate_vault_env_destination("DYLD_INSERT_LIBRARIES").is_err());
+        assert!(validate_vault_env_destination("lowercase_key").is_err());
+
+        // Deterministic turn classifier + action boundary
+        let lamp = classify_turn("Turn off the desk lamp");
+        assert_eq!(lamp.intent, "home_control");
+        assert!(lamp.requires_preview);
+        assert!(!lamp.dashboard_allowed);
+
+        let mail = classify_turn("Send an email to Mina");
+        assert_eq!(mail.intent, "gmail_send");
+        assert!(mail.requires_preview);
+        assert!(mail.private_domains.contains(&"email"));
+
+        let chat = classify_turn("Why is the sky blue?");
+        assert_eq!(chat.intent, "conversation");
+        assert!(!chat.requires_preview);
+        assert!(chat.dashboard_allowed);
+
+        // Secret redaction before session memory persistence
+        let fake_tok = format!("{}abcdefghijklmnopqrstuv", "sk-");
+        let redacted = redact_secrets_for_memory(&format!("use {fake_tok} please"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert!(!redacted.contains(&fake_tok));
+
+        // Strict per-owner session memory isolation + atomic clear
+        let mem = SessionMemoryStore::new(4, 16);
+        mem.append_turn("owner-a", "api", "user", "Remember my cat is Luna");
+        mem.append_turn("owner-b", "api", "user", "Owner B secret");
+        assert_eq!(mem.history("owner-a", "api").len(), 1);
+        assert_eq!(mem.history("owner-b", "api").len(), 1);
+        assert!(mem.history("owner-a", "api")[0].content.contains("Luna"));
+        assert!(!mem.history("owner-a", "api")[0].content.contains("Owner B"));
+
+        assert_eq!(mem.clear_owner("owner-a"), 1);
+        assert!(mem.history("owner-a", "api").is_empty());
+        assert_eq!(mem.history("owner-b", "api").len(), 1);
     }
 }

@@ -18,6 +18,10 @@ mod tests {
     };
     use crate::http::start_server;
     use crate::json::{parse_json, JsonValue};
+    use crate::macos::{
+        analyze_pcm16_frame, execute_pilot_step_native, is_safe_app_name, probe_host_platform,
+        PilotNativeOutcome, PilotStepRequest,
+    };
     use crate::state::PresenceStore;
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -253,5 +257,82 @@ mod tests {
         server.stop();
         let _ = fs::remove_dir_all(&state_dir);
         let _ = fs::remove_dir_all(&web_dir);
+    }
+
+    #[test]
+    fn phase5_macos_pilot_executor_safety_gates_and_local_pcm16_vad() {
+        let host = probe_host_platform();
+        assert!(!host.cloud_audio_allowed);
+        assert!(!host.ubuntu_direct_control);
+
+        assert!(is_safe_app_name("Notes"));
+        assert!(!is_safe_app_name("Notes; rm -rf /"));
+        assert!(!is_safe_app_name("-a"));
+
+        let allowlist = vec!["Notes".to_string(), "Calendar".to_string()];
+        let safe_step = PilotStepRequest {
+            app_name: "Notes".to_string(),
+            action: "focus_app".to_string(),
+            target_role: "AXApplication".to_string(),
+            target_label: "Notes".to_string(),
+            text_payload: String::new(),
+        };
+
+        // Dry-run succeeds without mutating UI
+        assert!(matches!(
+            execute_pilot_step_native(&safe_step, &allowlist, true, false),
+            PilotNativeOutcome::DryRunSimulated { .. }
+        ));
+
+        // Emergency stop refuses immediately
+        assert!(matches!(
+            execute_pilot_step_native(&safe_step, &allowlist, true, true),
+            PilotNativeOutcome::Refused { .. }
+        ));
+
+        // Non-allowlisted app refused
+        let unallowed = PilotStepRequest {
+            app_name: "System Settings".to_string(),
+            ..safe_step.clone()
+        };
+        assert!(matches!(
+            execute_pilot_step_native(&unallowed, &allowlist, true, false),
+            PilotNativeOutcome::Refused { .. }
+        ));
+
+        // AXSecureTextField refused even in dry-run
+        let password_step = PilotStepRequest {
+            target_role: "AXSecureTextField".to_string(),
+            text_payload: "hunter2".to_string(),
+            ..safe_step.clone()
+        };
+        assert!(matches!(
+            execute_pilot_step_native(&password_step, &allowlist, true, false),
+            PilotNativeOutcome::Refused { .. }
+        ));
+
+        // On Linux host, live (dry_run=false) refuses direct macOS control
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            execute_pilot_step_native(&safe_step, &allowlist, false, false),
+            PilotNativeOutcome::Refused { reason } if reason.contains("ubuntu_host_cannot_directly_control_macos")
+        ));
+
+        // Local PCM16 VAD: silence vs synthetic speech-band sine wave, zero cloud audio
+        let silence = vec![0i16; 320];
+        let m_silent = analyze_pcm16_frame(&silence);
+        assert!(!m_silent.speech_likely);
+        assert!(!m_silent.cloud_audio_sent);
+
+        let speech_wave: Vec<i16> = (0..320)
+            .map(|i| {
+                let phase = (i as f64) * 2.0 * std::f64::consts::PI * 300.0 / 16_000.0;
+                (phase.sin() * 6000.0) as i16
+            })
+            .collect();
+        let m_speech = analyze_pcm16_frame(&speech_wave);
+        assert!(m_speech.speech_likely);
+        assert!(m_speech.rms_energy > 0.1);
+        assert!(!m_speech.cloud_audio_sent);
     }
 }
