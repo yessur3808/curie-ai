@@ -1586,6 +1586,22 @@ def _build_runtime_registry() -> ToolRegistry:
             chat_routable=False,
         )
     )
+    from services.companion import enabled
+
+    if enabled("CURIE_PILOT_ENABLED"):
+        from agent.tooling.control_tools import PilotPreviewTool
+        from services.companion.pilot import Plan
+
+        capabilities.append(
+            definition(
+                PilotPreviewTool(),
+                description="Preview allowlisted Mac Accessibility steps. Default dry run. Live proposals need separate approval on the paired Mac.",
+                input_schema=Plan.model_json_schema(),
+                approval_policy="runtime",
+                chat_routable=False,
+                tags=("mac", "preview", "approval"),
+            )
+        )
     return ToolRegistry(capabilities)
 
 

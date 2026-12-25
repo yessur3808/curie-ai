@@ -17,6 +17,8 @@ import tempfile
 import time
 import uuid
 from .bootstrap import ROOT
+from services.companion.api import router as companion_router
+from services.companion.presence import presence
 from .paths import VoicePaths
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -78,6 +80,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Curie Dashboard Conversation Bridge", lifespan=lifespan)
+app.include_router(companion_router)
 
 
 def _voice_api_token() -> str:
@@ -419,11 +422,21 @@ async def _voice_operation(
         sessions.finish_operation(session["session_id"], token, now_ms())
 
 
+@asynccontextmanager
+async def _visible_operation(user_id, operation, *, session_id):
+    state = {"chat": "thinking", "synthesis": "speaking", "transcription": "listening"}[
+        operation
+    ]
+    async with _voice_operation(user_id, operation, session_id=session_id) as session:
+        with presence.activity(user_id, state) as update:
+            yield (*session, update)
+
+
 @app.post("/speak")
 async def speak(req: Speech, request: Request):
-    async with _voice_operation(
+    async with _visible_operation(
         req.user_id, "synthesis", session_id=req.session_id
-    ) as (session_id, _):
+    ) as (session_id, _, _update):
         refresh_persona()
         status = voice_status()
         revision = str(status["revision"]) + ":" + status["personaRevision"]
@@ -507,9 +520,9 @@ async def speak_stream(req: Speech):
     async def events():
         speech_started = time.perf_counter()
         first_audio_ms = None
-        async with _voice_operation(
+        async with _visible_operation(
             req.user_id, "synthesis", session_id=req.session_id
-        ) as (session_id, _):
+        ) as (session_id, _, _update):
             yield json.dumps({"type": "ready", "session_id": session_id}) + "\n"
             try:
                 active = refresh_persona()
@@ -601,9 +614,12 @@ async def chat_voice_stream(req: Message):
         sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
         sentence_buf = SentenceBuffer(min_chars=18)
 
-        async with _voice_operation(req.user_id, "chat", session_id=req.session_id) as (
+        async with _visible_operation(
+            req.user_id, "chat", session_id=req.session_id
+        ) as (
             session_id,
             session_token,
+            update,
         ):
             yield json.dumps({"type": "ready", "session_id": session_id}) + "\n"
             active = refresh_persona()
@@ -623,23 +639,30 @@ async def chat_voice_stream(req: Message):
                 else str(uuid.uuid4())
             )
 
+            transcript = ""
+            speaking = False
+
             async def _on_token(delta: str) -> None:
-                nonlocal first_token_ms
+                nonlocal first_token_ms, transcript
                 if not delta:
                     return
                 if first_token_ms is None:
                     first_token_ms = round((time.perf_counter() - started) * 1000, 1)
+                transcript = (transcript + delta)[-2000:]
+                update("speaking" if speaking else "thinking", transcript)
                 await out_queue.put({"type": "text_delta", "text": delta})
                 for sentence in sentence_buf.feed(delta):
                     await sentence_queue.put(sentence)
 
             async def _tts_worker() -> None:
-                nonlocal first_audio_ms
+                nonlocal first_audio_ms, speaking
                 while True:
                     sentence = await sentence_queue.get()
                     if sentence is None:
                         break
                     try:
+                        speaking = True
+                        update("speaking", transcript)
                         url = await make_voice(sentence, req.voice_profile, "casual")
                         if first_audio_ms is None:
                             first_audio_ms = round(
@@ -710,6 +733,10 @@ async def chat_voice_stream(req: Message):
                     event = await out_queue.get()
                     if event is None:
                         break
+                    if event["type"] == "error":
+                        update("error")
+                    elif event["type"] == "done":
+                        update("speaking" if speaking else "thinking", event["text"])
                     yield json.dumps(event, ensure_ascii=False) + "\n"
             finally:
                 for task in (gen_task, tts_task):
@@ -730,9 +757,10 @@ async def chat_voice_stream(req: Message):
 @app.post("/chat")
 async def chat(req: Message, request: Request):
     started = time.perf_counter()
-    async with _voice_operation(req.user_id, "chat", session_id=req.session_id) as (
+    async with _visible_operation(req.user_id, "chat", session_id=req.session_id) as (
         session_id,
         session_token,
+        update,
     ):
         snapshot, sep, user = req.message.rpartition(
             "\nEND SNAPSHOT\nOwner's message: "
@@ -1002,6 +1030,7 @@ async def chat(req: Message, request: Request):
             )
         reply_ready_ms = round((time.perf_counter() - started) * 1000)
         voice_url = None
+        update("speaking" if req.voice_response else "thinking", text)
         if req.voice_response:
             try:
                 if sessions is not None:
@@ -1013,7 +1042,7 @@ async def chat(req: Message, request: Request):
                     make_voice(text[:24000], req.voice_profile, mode, voice_cues),
                 )
             except Exception:
-                pass
+                update("error", text)
         return {
             "text": text,
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1075,9 +1104,9 @@ async def transcribe(
     with tempfile.NamedTemporaryFile(suffix=suffix) as f:
         f.write(data)
         f.flush()
-        async with _voice_operation(
+        async with _visible_operation(
             user_id, "transcription", session_id=session_id
-        ) as (active_session, _):
+        ) as (active_session, _, update):
             from services.speech_runtime import (
                 SpeechRecognitionError,
                 transcribe_audio_native,
@@ -1101,6 +1130,7 @@ async def transcribe(
                 ) from error
             from .affect import incoming_cues
 
+            update("listening", result["text"])
             incoming_cues.put(
                 user_id, result["text"][:2000], result.get("voice_cues", {})
             )
