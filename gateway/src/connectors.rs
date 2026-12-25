@@ -79,12 +79,47 @@ pub enum IngestOutcome {
     QueueFull,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutboundDelivery {
+    pub delivery_id: String,
+    pub channel: String,
+    pub destination: String,
+    pub text: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_attempt_at_unix: i64,
+    pub last_error: Option<String>,
+}
+
+impl OutboundDelivery {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object([
+            ("delivery_id", JsonValue::from(self.delivery_id.as_str())),
+            ("channel", JsonValue::from(self.channel.as_str())),
+            ("destination", JsonValue::from(self.destination.as_str())),
+            ("text", JsonValue::from(self.text.as_str())),
+            ("attempts", JsonValue::from(self.attempts as i64)),
+            ("max_attempts", JsonValue::from(self.max_attempts as i64)),
+            (
+                "next_attempt_at_unix",
+                JsonValue::from(self.next_attempt_at_unix),
+            ),
+            ("last_error", JsonValue::from(self.last_error.clone())),
+        ])
+    }
+}
+
 struct QueueInner {
     max_total: usize,
     max_per_conversation: usize,
     dedup_ttl: Duration,
     queues: HashMap<String, VecDeque<InboundEnvelope>>,
     dedup: HashMap<String, Instant>,
+    outbound_seq: u64,
+    outbound_pending: VecDeque<OutboundDelivery>,
+    outbound_inflight: HashMap<String, OutboundDelivery>,
+    outbound_dead_letter: VecDeque<OutboundDelivery>,
+    outbound_delivered_total: u64,
     enqueued_total: u64,
     delivered_total: u64,
     duplicate_total: u64,
@@ -106,6 +141,11 @@ impl ConnectorHub {
                 dedup_ttl,
                 queues: HashMap::new(),
                 dedup: HashMap::new(),
+                outbound_seq: 1,
+                outbound_pending: VecDeque::new(),
+                outbound_inflight: HashMap::new(),
+                outbound_dead_letter: VecDeque::new(),
+                outbound_delivered_total: 0,
                 enqueued_total: 0,
                 delivered_total: 0,
                 duplicate_total: 0,
@@ -171,6 +211,82 @@ impl ConnectorHub {
         item
     }
 
+    /// Phase 2B: Enqueue an outbound connector reply with deterministic exponential backoff.
+    pub fn enqueue_outbound(
+        &self,
+        channel: &str,
+        destination: &str,
+        text: &str,
+        max_attempts: u32,
+        now_unix: i64,
+    ) -> Result<OutboundDelivery, &'static str> {
+        let mut guard = self.inner.lock().expect("connector hub lock poisoned");
+        if guard.outbound_pending.len() >= guard.max_total {
+            return Err("outbound_queue_full");
+        }
+        let id = format!("out-{:06}", guard.outbound_seq);
+        guard.outbound_seq += 1;
+        let job = OutboundDelivery {
+            delivery_id: id,
+            channel: channel.to_string(),
+            destination: destination.to_string(),
+            text: text.to_string(),
+            attempts: 0,
+            max_attempts: max_attempts.clamp(1, 10),
+            next_attempt_at_unix: now_unix,
+            last_error: None,
+        };
+        guard.outbound_pending.push_back(job.clone());
+        Ok(job)
+    }
+
+    pub fn pop_due_outbound(&self, now_unix: i64) -> Option<OutboundDelivery> {
+        let mut guard = self.inner.lock().expect("connector hub lock poisoned");
+        let idx = guard
+            .outbound_pending
+            .iter()
+            .position(|j| j.next_attempt_at_unix <= now_unix)?;
+        let mut job = guard.outbound_pending.remove(idx)?;
+        job.attempts += 1;
+        guard
+            .outbound_inflight
+            .insert(job.delivery_id.clone(), job.clone());
+        Some(job)
+    }
+
+    pub fn ack_outbound(&self, delivery_id: &str) -> bool {
+        let mut guard = self.inner.lock().expect("connector hub lock poisoned");
+        if guard.outbound_inflight.remove(delivery_id).is_some() {
+            guard.outbound_delivered_total += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fails an in-flight outbound delivery: reschedules with exponential backoff (`2^attempt`s,
+    /// capped at 300s) or moves to dead-letter queue once `attempts >= max_attempts`.
+    pub fn fail_outbound(
+        &self,
+        delivery_id: &str,
+        error: &str,
+        now_unix: i64,
+    ) -> Option<(&'static str, OutboundDelivery)> {
+        let mut guard = self.inner.lock().expect("connector hub lock poisoned");
+        let mut job = guard.outbound_inflight.remove(delivery_id)?;
+        job.last_error = Some(error.chars().take(200).collect());
+        if job.attempts >= job.max_attempts {
+            guard.outbound_dead_letter.push_front(job.clone());
+            guard.outbound_dead_letter.truncate(100);
+            Some(("dead_letter", job))
+        } else {
+            let backoff_secs = (1i64 << job.attempts.min(8)).min(300);
+            job.next_attempt_at_unix = now_unix + backoff_secs;
+            guard.outbound_pending.push_back(job.clone());
+            Some(("requeued_with_backoff", job))
+        }
+    }
+
     pub fn status_json(&self) -> JsonValue {
         let now = Instant::now();
         let mut guard = self.inner.lock().expect("connector hub lock poisoned");
@@ -202,6 +318,22 @@ impl ConnectorHub {
             (
                 "signature_failures_total",
                 JsonValue::from(guard.signature_failures_total as i64),
+            ),
+            (
+                "outbound_pending",
+                JsonValue::from(guard.outbound_pending.len()),
+            ),
+            (
+                "outbound_inflight",
+                JsonValue::from(guard.outbound_inflight.len()),
+            ),
+            (
+                "outbound_delivered_total",
+                JsonValue::from(guard.outbound_delivered_total as i64),
+            ),
+            (
+                "outbound_dead_letter",
+                JsonValue::from(guard.outbound_dead_letter.len()),
             ),
         ])
     }

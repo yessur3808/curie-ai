@@ -56,22 +56,24 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, native RFC-6455 WebSocket `/ws/chat` with origin/token/owner-pinning/streaming, embedded `/api/presence/*` default-OFF flags).
 - **Remaining in Phase 1 before default cutover**: 7-day canary soak alongside `connectors/api.py` and multipart `/transcribe` + `/analyze-attachment` forwarding.
 
-### Phase 2 — Native Rust Connector Runtime (`curie-connectors`) — **Phase 2A Implemented**
+### Phase 2 — Native Rust Connector Runtime (`curie-connectors`) — **Phase 2A + 2B Implemented**
 - **Phase 2A implemented in**: `gateway/src/connectors.rs` + `gateway/src/crypto.rs` (RFC-2104 HMAC-SHA256) mounted inside `curie-gateway`:
   - Constant-time signature verification for **Slack v0** (with 5-minute replay window), **LINE** (`X-Line-Signature`), **Meta/WhatsApp** (`X-Hub-Signature-256`), and **Telegram** (`X-Telegram-Bot-Api-Secret-Token`).
   - Bounded per-conversation FIFO `ConnectorHub` with TTL deduplication, backpressure (`429`), and `/api/gateway/connectors/{ingest,pop,status}` + `/line/webhook`, `/slack/webhook`, `/telegram/webhook`, `/whatsapp/webhook`.
-- **Remaining in Phase 2**: Outbound long-polling/WebSocket bot runners (`connectors/telegram.py`, `discord_bot.py`, `slack_bot.py`) using `native/connector_gateway` + `native/media_transport`.
+- **Phase 2B implemented in**: `gateway/src/connectors.rs` outbound delivery ledger (`/api/gateway/connectors/outbound/{enqueue,pop,ack,fail}`) with deterministic exponential backoff (`2^attempt`, capped at 300s) and dead-letter queue tracking.
+- **Remaining in Phase 2**: Platform-specific outbound HTTPS bot transport workers (Telegram/Discord/Slack API clients) replacing long-running Python bot loops.
 
 ### Phase 3 — Native Rust Turn Kernel, Privacy Router & Approval Gate (`curie-kernel`) — **Phase 3A + 3B Implemented**
 - **Phase 3A implemented in**: `gateway/src/crypto.rs` (RFC-6234 SHA-256) and `gateway/src/policy.rs` (deterministic Cloud Fast Lane Privacy Router blocking `memory`, `email`, `calendar`, `files`, `secrets`, `personal_data`, `tool_evidence` + immutable owner-bound SHA-256 `ActionPreviewStore` exposed on `/api/gateway/previews` and `/api/presence/cloud/route-preview`).
 - **Phase 3B implemented in**: `gateway/src/kernel.rs` (zero-latency deterministic Turn Intent & Risk Recognizer matching `services/trained_voice/action_boundary.py`, secret-redacted per-owner isolated `SessionMemoryStore` wired directly into Python-free `DirectLlmClient` multi-turn chat, and `validate_vault_env_destination` matching `services/vault_runtime.py`).
 - **Remaining in Phase 3**: Full multi-step tool-planning loop and Infisical/Fernet AES-GCM Vault client in Rust (`services/credential_vault.py`, `services/vault_runtime.py`).
 
-### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`) — **Phase 4A Implemented**
+### Phase 4 — Native Rust LLM Client & Tool Executor (`curie-llm`, `curie-tools`) — **Phase 4A + 4B Implemented**
 - **Phase 4A implemented in**: `gateway/src/llm.rs` (`DirectLlmClient` + `ProviderCircuitBreaker`), enabled via `curie gateway serve --llm-url http://127.0.0.1:8080 --llm-model <name>`:
-  - Python-free direct OpenAI-compatible client straight to local `llama.cpp` / `strix-llm` (`/v1/chat/completions`), translating both JSON and SSE token streams into Curie's canonical `/chat` and `/chat/stream` protocol.
+  - Python-free direct OpenAI-compatible client straight to local `llama.cpp` / `strix-llm` (`/v1/chat/completions`), translating both JSON and SSE token streams into Curie's canonical `/chat` and `/chat/stream` protocol with multi-turn owner-isolated memory.
   - Built-in circuit breaker with immediate open on HTTP 429 rate limits and live telemetry at `GET /api/gateway/llm/status`.
-- **Remaining in Phase 4**: Opt-in HTTPS free cloud provider transport (NVIDIA Nemotron / OpenRouter via Vault secrets) and bounded Rust tool sandboxing for shell/git/browser skills.
+- **Phase 4B implemented in**: `gateway/src/sandbox.rs` (shell-free read-only tool sandbox with binary/subcommand allowlist, workspace canonicalization blocking `.env`/`.ssh`/keys/`..`, deterministic timeout kill, 32 KiB output cap, and secret redaction at `POST /api/gateway/tools/exec`) and `gateway/src/scheduler.rs` (pure-Rust 5-field UTC cron parser & `0600`-persisted prompt scheduler at `/api/gateway/cron/{list,add,toggle,remove,due}`).
+- **Remaining in Phase 4**: Opt-in HTTPS free cloud provider transport (NVIDIA Nemotron / OpenRouter via Vault secrets).
 
 ### Phase 5 — Native Rust macOS Companion Enhancements (Wake DSP + AXUIElement) — **Phase 5A Implemented**
 - **Phase 5A implemented in**: `presence/src/macos.rs` (defense-in-depth `execute_pilot_step_native` enforcing Emergency Stop, sensitive-input refusal, safe app-name validation, App Allowlist, Dry-Run short-circuit, Linux refusal `ubuntu_host_cannot_directly_control_macos`, and macOS `AXIsProcessTrusted()` + `/usr/bin/open -a` without shell interpolation; plus pure-Rust local PCM16 mono VAD & clipping analyzer `analyze_pcm16_frame` with `cloud_audio_sent = false`).

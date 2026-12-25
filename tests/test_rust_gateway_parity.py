@@ -698,3 +698,141 @@ def test_gateway_phase4a_python_free_direct_llm_server(tmp_path):
         proc.wait(timeout=3)
         llm_srv.shutdown()
         llm_srv.server_close()
+
+
+def test_gateway_phase4b_sandbox_cron_and_phase2b_outbound_backoff(rust_gateway):
+    base_url, token, _ = rust_gateway
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Bounded sandbox: allows read-only uname, blocks sh and git push (403)
+    st_ok, _, raw_ok = _http_call(
+        f"{base_url}/api/gateway/tools/exec",
+        method="POST",
+        headers=auth,
+        payload={"program": "uname", "args": ["-s"]},
+    )
+    assert st_ok == 200
+    assert json.loads(raw_ok)["ok"] is True
+
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/tools/exec",
+            method="POST",
+            headers=auth,
+            payload={"program": "sh", "args": ["-c", "id"]},
+        )[0]
+        == 403
+    )
+    assert (
+        _http_call(
+            f"{base_url}/api/gateway/tools/exec",
+            method="POST",
+            headers=auth,
+            payload={"program": "git", "args": ["push"]},
+        )[0]
+        == 403
+    )
+
+    # Cron scheduler: add, evaluate due at 2026-12-25T15:30:00Z (1798212600), disable, remove
+    st_add, _, raw_add = _http_call(
+        f"{base_url}/api/gateway/cron/add",
+        method="POST",
+        headers=auth,
+        payload={
+            "owner_id": "yaser",
+            "schedule": "30 15 * 12 5",
+            "prompt": "Daily health summary",
+        },
+    )
+    assert st_add == 200
+    job = json.loads(raw_add)
+
+    st_due, _, raw_due = _http_call(
+        f"{base_url}/api/gateway/cron/due",
+        method="POST",
+        headers=auth,
+        payload={"unix_secs": 1798212600},
+    )
+    assert st_due == 200
+    assert len(json.loads(raw_due)["due_jobs"]) == 1
+
+    st_tog, _, _ = _http_call(
+        f"{base_url}/api/gateway/cron/toggle",
+        method="POST",
+        headers=auth,
+        payload={"id": job["id"], "enabled": False},
+    )
+    assert st_tog == 200
+    st_due2, _, raw_due2 = _http_call(
+        f"{base_url}/api/gateway/cron/due",
+        method="POST",
+        headers=auth,
+        payload={"unix_secs": 1798212600},
+    )
+    assert st_due2 == 200
+    assert json.loads(raw_due2)["due_jobs"] == []
+
+    # Outbound delivery backoff & dead-letter queue
+    st_enq, _, raw_enq = _http_call(
+        f"{base_url}/api/gateway/connectors/outbound/enqueue",
+        method="POST",
+        headers=auth,
+        payload={
+            "channel": "telegram",
+            "destination": "chat-42",
+            "text": "Alert",
+            "max_attempts": 2,
+            "now_unix": 1000,
+        },
+    )
+    assert st_enq == 200
+    delivery_id = json.loads(raw_enq)["delivery_id"]
+
+    st_p1, _, raw_p1 = _http_call(
+        f"{base_url}/api/gateway/connectors/outbound/pop",
+        method="POST",
+        headers=auth,
+        payload={"now_unix": 1000},
+    )
+    assert st_p1 == 200 and json.loads(raw_p1)["found"] is True
+
+    st_f1, _, raw_f1 = _http_call(
+        f"{base_url}/api/gateway/connectors/outbound/fail",
+        method="POST",
+        headers=auth,
+        payload={"delivery_id": delivery_id, "error": "rate_limit", "now_unix": 1000},
+    )
+    assert st_f1 == 200
+    assert json.loads(raw_f1)["outcome"] == "requeued_with_backoff"
+
+    # Not due at t=1001, due at t=1002
+    assert (
+        json.loads(
+            _http_call(
+                f"{base_url}/api/gateway/connectors/outbound/pop",
+                method="POST",
+                headers=auth,
+                payload={"now_unix": 1001},
+            )[2]
+        )["found"]
+        is False
+    )
+    assert (
+        json.loads(
+            _http_call(
+                f"{base_url}/api/gateway/connectors/outbound/pop",
+                method="POST",
+                headers=auth,
+                payload={"now_unix": 1002},
+            )[2]
+        )["found"]
+        is True
+    )
+    st_f2, _, raw_f2 = _http_call(
+        f"{base_url}/api/gateway/connectors/outbound/fail",
+        method="POST",
+        headers=auth,
+        payload={"delivery_id": delivery_id, "error": "still_down", "now_unix": 1002},
+    )
+    assert st_f2 == 200
+    assert json.loads(raw_f2)["outcome"] == "dead_letter"

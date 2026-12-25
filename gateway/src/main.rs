@@ -176,7 +176,7 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         None => None,
     };
 
-    let presence = match PresenceStore::new(state_dir, None, reduced_motion) {
+    let presence = match PresenceStore::new(state_dir.clone(), None, reduced_motion) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("Presence store init error: {err}");
@@ -184,10 +184,13 @@ fn run_serve(mut args: impl Iterator<Item = String>) {
         }
     };
 
+    let workspace_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cfg = GatewayConfig {
         host,
         port,
         web_dir,
+        workspace_root,
+        state_dir,
         api_auth_token,
         upstream,
         direct_llm,

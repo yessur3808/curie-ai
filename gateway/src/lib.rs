@@ -7,6 +7,8 @@ pub mod kernel;
 pub mod llm;
 pub mod metrics;
 pub mod policy;
+pub mod sandbox;
+pub mod scheduler;
 pub mod server;
 pub mod upstream;
 pub mod ws;
@@ -42,6 +44,10 @@ mod tests {
     use crate::policy::{
         evaluate_privacy_route, ActionPreviewStore, PreviewError, PRIVATE_DOMAINS,
     };
+    use crate::sandbox::{
+        run_sandboxed_command, validate_sandbox_command, validate_workspace_path,
+    };
+    use crate::scheduler::{CronSchedule, CronScheduler};
     use crate::server::{start_gateway, GatewayConfig};
     use crate::upstream::LoopbackUpstream;
     use crate::ws::{is_allowed_ws_origin, read_ws_frame, websocket_accept_key, WsFrame};
@@ -210,6 +216,8 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 web_dir: web_dir.clone(),
+                workspace_root: web_dir.clone(),
+                state_dir: state_dir.clone(),
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
                 direct_llm: None,
@@ -465,6 +473,8 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 web_dir: web_dir.clone(),
+                workspace_root: web_dir.clone(),
+                state_dir: state_dir.clone(),
                 api_auth_token: Some(token.clone()),
                 upstream: Some(upstream),
                 direct_llm: None,
@@ -669,6 +679,8 @@ data: [DONE]\n\n";
                 host: "127.0.0.1".to_string(),
                 port: 0,
                 web_dir: web_dir.clone(),
+                workspace_root: web_dir.clone(),
+                state_dir: state_dir.clone(),
                 api_auth_token: None,
                 upstream: None,
                 direct_llm: Some(llm_client),
@@ -762,5 +774,78 @@ data: [DONE]\n\n";
         assert_eq!(mem.clear_owner("owner-a"), 1);
         assert!(mem.history("owner-a", "api").is_empty());
         assert_eq!(mem.history("owner-b", "api").len(), 1);
+    }
+
+    #[test]
+    fn phase4b_bounded_tool_sandbox_cron_scheduler_and_phase2b_outbound_backoff() {
+        let ws = temp_dir("sandbox-ws");
+        fs::write(ws.join("README.txt"), "hello").unwrap();
+
+        // Allowlisted read-only command runs without shell
+        let res = run_sandboxed_command("uname", &["-s".to_string()], &ws, Duration::from_secs(2))
+            .unwrap();
+        assert!(res.ok);
+        assert!(!res.stdout.trim().is_empty());
+
+        // Blocked commands, shell, git mutating subcommands, and secret/escaping paths
+        assert!(
+            validate_sandbox_command("sh", &["-c".to_string(), "id".to_string()], &ws).is_err()
+        );
+        assert!(
+            validate_sandbox_command("rm", &["-rf".to_string(), "/".to_string()], &ws).is_err()
+        );
+        assert!(validate_sandbox_command("git", &["push".to_string()], &ws).is_err());
+        assert!(validate_sandbox_command(
+            "git",
+            &[
+                "status".to_string(),
+                "-c".to_string(),
+                "core.pager=sh".to_string()
+            ],
+            &ws
+        )
+        .is_err());
+        assert!(validate_workspace_path(&ws, "../etc/passwd").is_err());
+        assert!(validate_workspace_path(&ws, ".env").is_err());
+        assert!(validate_workspace_path(&ws, "README.txt").is_ok());
+
+        // Cron 5-field schedule parsing & UTC calendar matching (2026-12-25T15:30:00Z = Friday dow=5)
+        let cron = CronSchedule::parse("30 15 * 12 5").unwrap();
+        // 2026-12-25T15:30:00Z = 1798212600
+        assert!(cron.matches_unix_utc(1_798_212_600));
+        assert!(!cron.matches_unix_utc(1_798_212_660));
+        assert!(CronSchedule::parse("*/0 * * * *").is_err());
+
+        let sched_path = ws.join("cron-jobs.json");
+        let scheduler = CronScheduler::new(Some(sched_path.clone()));
+        let job = scheduler
+            .add_job("yaser", "*/15 * * * *", "Check system health", true)
+            .unwrap();
+        assert_eq!(scheduler.due_jobs(1_798_212_600).len(), 1);
+        scheduler.set_enabled(&job.id, false).unwrap();
+        assert!(scheduler.due_jobs(1_798_212_600).is_empty());
+        assert!(sched_path.is_file());
+
+        // Phase 2B Outbound exponential backoff & dead-letter queue
+        let hub = ConnectorHub::new(32, 4, Duration::from_secs(60));
+        let out = hub
+            .enqueue_outbound("telegram", "chat-1", "Hello", 2, 1000)
+            .unwrap();
+        let attempt1 = hub.pop_due_outbound(1000).unwrap();
+        assert_eq!(attempt1.attempts, 1);
+        let (outcome1, retry_job) = hub
+            .fail_outbound(&out.delivery_id, "timeout", 1000)
+            .unwrap();
+        assert_eq!(outcome1, "requeued_with_backoff");
+        assert_eq!(retry_job.next_attempt_at_unix, 1002); // 2^1 = 2s backoff
+        assert!(hub.pop_due_outbound(1001).is_none());
+        let attempt2 = hub.pop_due_outbound(1002).unwrap();
+        assert_eq!(attempt2.attempts, 2);
+        let (outcome2, _) = hub
+            .fail_outbound(&out.delivery_id, "timeout2", 1002)
+            .unwrap();
+        assert_eq!(outcome2, "dead_letter");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

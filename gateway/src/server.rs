@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -33,6 +33,8 @@ use crate::kernel::{classify_turn, SessionMemoryStore};
 use crate::llm::DirectLlmClient;
 use crate::metrics::GatewayMetrics;
 use crate::policy::{evaluate_privacy_route, ActionPreviewStore};
+use crate::sandbox::run_sandboxed_command;
+use crate::scheduler::CronScheduler;
 use crate::upstream::LoopbackUpstream;
 use crate::ws::{authorize_ws_upgrade, handle_ws_chat_session, is_allowed_ws_origin};
 
@@ -44,6 +46,8 @@ pub struct GatewayConfig {
     pub host: String,
     pub port: u16,
     pub web_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub state_dir: PathBuf,
     pub api_auth_token: Option<String>,
     pub upstream: Option<LoopbackUpstream>,
     pub direct_llm: Option<DirectLlmClient>,
@@ -62,6 +66,7 @@ struct SharedGateway {
     previews: ActionPreviewStore,
     connectors: ConnectorHub,
     memory: SessionMemoryStore,
+    scheduler: CronScheduler,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -101,6 +106,7 @@ pub fn start_gateway(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = Arc::clone(&shutdown);
+    let cron_path = cfg.state_dir.join("cron-jobs.json");
     let shared = SharedGateway {
         admission: AdmissionCoordinator::new(cfg.max_inflight, cfg.max_per_owner, 512),
         metrics: GatewayMetrics::new(),
@@ -108,6 +114,7 @@ pub fn start_gateway(
         previews: ActionPreviewStore::new(),
         connectors: ConnectorHub::new(2048, 32, Duration::from_secs(600)),
         memory: SessionMemoryStore::new(24, 512),
+        scheduler: CronScheduler::new(Some(cron_path)),
         cfg,
         req_seq: Arc::new(AtomicU64::new(1)),
     };
@@ -334,6 +341,10 @@ fn handle_get(
         return write_json(writer, 200, &gw.connectors.status_json());
     }
 
+    if route == "/api/gateway/cron/list" {
+        return write_json(writer, 200, &gw.scheduler.list_json());
+    }
+
     if route == "/api/gateway/llm/status" {
         let payload = match &gw.cfg.direct_llm {
             Some(llm) => llm.status_json(),
@@ -378,6 +389,9 @@ fn handle_get(
                     JsonValue::from("direct_rust_llm"),
                     JsonValue::from("turn_kernel_classifier"),
                     JsonValue::from("isolated_session_memory"),
+                    JsonValue::from("bounded_tool_sandbox"),
+                    JsonValue::from("cron_scheduler"),
+                    JsonValue::from("outbound_delivery_backoff"),
                     JsonValue::from("presence_hud"),
                 ]),
             ),
@@ -520,12 +534,150 @@ fn handle_post(
         return handle_preview_consume(&body, &gw.previews, writer);
     }
 
-    // Phase 2 Connector Ingress & Pop endpoints
+    // Phase 2 Connector Ingress, Pop & Outbound Backoff Delivery endpoints
     if route == "/api/gateway/connectors/ingest" {
         return handle_connector_ingest(&body, &gw.connectors, writer);
     }
     if route == "/api/gateway/connectors/pop" {
         return handle_connector_pop(&body, &gw.connectors, writer);
+    }
+    if route == "/api/gateway/connectors/outbound/enqueue" {
+        return handle_outbound_enqueue(&body, &gw.connectors, writer);
+    }
+    if route == "/api/gateway/connectors/outbound/pop" {
+        let now = body
+            .get("now_unix")
+            .and_then(JsonValue::as_f64)
+            .map(|n| n as i64)
+            .unwrap_or_else(unix_now_secs);
+        return match gw.connectors.pop_due_outbound(now) {
+            Some(job) => write_json(
+                writer,
+                200,
+                &JsonValue::object([("found", JsonValue::from(true)), ("job", job.to_json())]),
+            ),
+            None => write_json(
+                writer,
+                200,
+                &JsonValue::object([("found", JsonValue::from(false))]),
+            ),
+        };
+    }
+    if route == "/api/gateway/connectors/outbound/ack" {
+        let id = body
+            .get("delivery_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([("acked", JsonValue::from(gw.connectors.ack_outbound(id)))]),
+        );
+    }
+    if route == "/api/gateway/connectors/outbound/fail" {
+        let id = body
+            .get("delivery_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let err = body
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("delivery_failed");
+        let now = body
+            .get("now_unix")
+            .and_then(JsonValue::as_f64)
+            .map(|n| n as i64)
+            .unwrap_or_else(unix_now_secs);
+        return match gw.connectors.fail_outbound(id, err, now) {
+            Some((outcome, job)) => write_json(
+                writer,
+                200,
+                &JsonValue::object([
+                    ("outcome", JsonValue::from(outcome)),
+                    ("job", job.to_json()),
+                ]),
+            ),
+            None => write_json(
+                writer,
+                404,
+                &JsonValue::object([(
+                    "detail",
+                    JsonValue::from("Outbound delivery not in flight"),
+                )]),
+            ),
+        };
+    }
+
+    // Phase 4B Bounded Tool Sandbox & Cron Scheduler endpoints
+    if route == "/api/gateway/tools/exec" {
+        return handle_sandbox_exec(&body, &gw.cfg.workspace_root, writer);
+    }
+    if route == "/api/gateway/cron/add" {
+        let owner = body
+            .get("owner_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let sched = body
+            .get("schedule")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let prompt = body.get("prompt").and_then(JsonValue::as_str).unwrap_or("");
+        let enabled = body
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        return match gw.scheduler.add_job(owner, sched, prompt, enabled) {
+            Ok(job) => write_json(writer, 200, &job.to_json()),
+            Err(err) => write_json(
+                writer,
+                400,
+                &JsonValue::object([("detail", JsonValue::from(err))]),
+            ),
+        };
+    }
+    if route == "/api/gateway/cron/toggle" {
+        let id = body.get("id").and_then(JsonValue::as_str).unwrap_or("");
+        let enabled = body
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        return match gw.scheduler.set_enabled(id, enabled) {
+            Ok(job) => write_json(writer, 200, &job.to_json()),
+            Err(err) => write_json(
+                writer,
+                404,
+                &JsonValue::object([("detail", JsonValue::from(err))]),
+            ),
+        };
+    }
+    if route == "/api/gateway/cron/remove" {
+        let id = body.get("id").and_then(JsonValue::as_str).unwrap_or("");
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([("removed", JsonValue::from(gw.scheduler.remove(id)))]),
+        );
+    }
+    if route == "/api/gateway/cron/due" {
+        let now_u64 = body
+            .get("unix_secs")
+            .and_then(JsonValue::as_f64)
+            .map(|n| n.max(0.0) as u64)
+            .unwrap_or_else(|| unix_now_secs().max(0) as u64);
+        let due = gw
+            .scheduler
+            .due_jobs(now_u64)
+            .iter()
+            .map(|j| j.to_json())
+            .collect();
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("unix_secs", JsonValue::from(now_u64 as i64)),
+                ("due_jobs", JsonValue::Array(due)),
+            ]),
+        );
     }
 
     // Phase 3B Turn Kernel Classifier & Owner-Isolated Session Memory endpoints
@@ -1155,6 +1307,91 @@ fn handle_connector_pop(
             writer,
             200,
             &JsonValue::object([("found", JsonValue::from(false))]),
+        ),
+    }
+}
+
+fn handle_outbound_enqueue(
+    body: &JsonValue,
+    hub: &ConnectorHub,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let channel = body
+        .get("channel")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let dest = body
+        .get("destination")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let text = body.get("text").and_then(JsonValue::as_str).unwrap_or("");
+    if channel.is_empty() || dest.is_empty() || text.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("channel, destination, and text are required"),
+            )]),
+        );
+    }
+    let max_attempts = body
+        .get("max_attempts")
+        .and_then(JsonValue::as_f64)
+        .map(|n| n as u32)
+        .unwrap_or(3);
+    let now = body
+        .get("now_unix")
+        .and_then(JsonValue::as_f64)
+        .map(|n| n as i64)
+        .unwrap_or_else(unix_now_secs);
+    match hub.enqueue_outbound(channel, dest, text, max_attempts, now) {
+        Ok(job) => write_json(writer, 200, &job.to_json()),
+        Err(err) => write_json(
+            writer,
+            429,
+            &JsonValue::object([("detail", JsonValue::from(err))]),
+        ),
+    }
+}
+
+fn handle_sandbox_exec(
+    body: &JsonValue,
+    workspace_root: &Path,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let program = body
+        .get("program")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let args: Vec<String> = body
+        .get("args")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let timeout_ms = body
+        .get("timeout_ms")
+        .and_then(JsonValue::as_f64)
+        .map(|n| n.clamp(50.0, 15_000.0) as u64)
+        .unwrap_or(5_000);
+    match run_sandboxed_command(
+        program,
+        &args,
+        workspace_root,
+        Duration::from_millis(timeout_ms),
+    ) {
+        Ok(res) => write_json(writer, 200, &res.to_json()),
+        Err(err) => write_json(
+            writer,
+            err.status_code(),
+            &JsonValue::object([("detail", JsonValue::from(err.message()))]),
         ),
     }
 }
