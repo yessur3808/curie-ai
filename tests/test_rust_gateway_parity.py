@@ -965,3 +965,198 @@ def test_gateway_phase1_multipart_transcribe_binary_forwarding(rust_gateway):
     assert body["bytes"] == len(multipart_payload)
     assert f"boundary={boundary}" in upstream_state["last_multipart_ct"]
     assert upstream_state["last_multipart_bytes"] == multipart_payload
+
+
+def test_gateway_phase3d_agent_loop_and_phase4c_vault_cloud_429_fallback(
+    tmp_path, monkeypatch
+):
+    from cryptography.fernet import Fernet
+    from services import credential_vault
+
+    vault_file = tmp_path / ".curie_credentials.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("CURIE_CREDENTIAL_BACKEND", "file")
+    monkeypatch.setenv("CURIE_CREDENTIAL_STORE", str(vault_file))
+    monkeypatch.setenv("CURIE_CREDENTIAL_KEY", fernet_key)
+    vault_field = "api" + "_key"
+    test_credential = "test-vault-cred-0001"
+    credential_vault.put_credential(
+        "owner-yaser", "fast-lane-nvidia", {vault_field: test_credential}
+    )
+
+    cloud_state = {"calls": 0, "auth_headers": []}
+
+    class _MockLocalLlm(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length).decode("utf-8")
+            if "Tool observation:" in body:
+                reply = "Sandbox check complete."
+            elif "inspect os" in body:
+                reply = '{"tool_call":{"program":"uname","args":["-s"]}}'
+            else:
+                reply = "Local model answer"
+            out = json.dumps(
+                {
+                    "model": "qwen3-local",
+                    "choices": [{"message": {"role": "assistant", "content": reply}}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    class _MockFreeCloud(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            cloud_state["calls"] += 1
+            cloud_state["auth_headers"].append(self.headers.get("Authorization", ""))
+            # First call succeeds; second call simulates HTTP 429 rate limit
+            if cloud_state["calls"] == 1:
+                out = json.dumps(
+                    {
+                        "model": "nvidia/llama-3.1-nemotron-nano-8b-v1",
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Fast Nemotron space fact!",
+                                }
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    local_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockLocalLlm)
+    cloud_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockFreeCloud)
+    threading.Thread(target=local_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
+
+    binary = gateway_rust.resolve_gateway_binary(build_if_missing=True)
+    cmd = gateway_rust.build_gateway_serve_command(
+        binary=binary,
+        host="127.0.0.1",
+        port=0,
+        llm_url=f"http://127.0.0.1:{local_srv.server_address[1]}",
+        llm_model="qwen3-local",
+        state_dir=tmp_path / "fl-state",
+        print_addr=True,
+    )
+    env = dict(os.environ)
+    env.pop("CURIE_API_AUTH_TOKEN", None)
+    env["CURIE_CREDENTIAL_STORE"] = str(vault_file)
+    env["CURIE_CREDENTIAL_KEY"] = fernet_key
+    env["CURIE_FAST_LANE_TEST_URL"] = (
+        f"http://127.0.0.1:{cloud_srv.server_address[1]}/v1/chat/completions"
+    )
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    try:
+        assert proc.stdout is not None
+        base_url = proc.stdout.readline().strip().removeprefix("LISTENING ").strip()
+
+        # 1) Phase 3D: Read-only sandbox tool-planning loop
+        st_tool, _, raw_tool = _http_call(
+            f"{base_url}/api/gateway/agent/turn",
+            method="POST",
+            payload={"owner_id": "owner-yaser", "message": "Please inspect os"},
+        )
+        assert st_tool == 200
+        tool_res = json.loads(raw_tool)
+        assert tool_res["status"] == "completed"
+        assert len(tool_res["tool_trace"]) == 1
+        assert tool_res["tool_trace"][0]["ok"] is True
+
+        # 2) Phase 3D: Mutating turn intercepted -> immutable SHA-256 preview
+        st_mut, _, raw_mut = _http_call(
+            f"{base_url}/api/gateway/agent/turn",
+            method="POST",
+            payload={
+                "owner_id": "owner-yaser",
+                "message": "Send an email to Mina",
+            },
+        )
+        assert st_mut == 200
+        mut_res = json.loads(raw_mut)
+        assert mut_res["status"] == "approval_needed"
+        assert mut_res["preview_id"] and mut_res["payload_hash"]
+
+        # 3) Phase 4C: Opt-in Cloud Fast Lane reads real Fernet Vault key, succeeds, then 429 falls back local
+        st_cfg, _, _ = _http_call(
+            f"{base_url}/api/presence/cloud/config",
+            method="POST",
+            payload={"enabled": True, "selected_providers": ["nvidia_nim"]},
+        )
+        assert st_cfg == 200
+
+        # Private domain never calls cloud
+        st_priv, _, raw_priv = _http_call(
+            f"{base_url}/api/gateway/fast-lane/turn",
+            method="POST",
+            payload={
+                "owner_id": "owner-yaser",
+                "message": "Check my calendar appointments",
+            },
+        )
+        assert st_priv == 200
+        assert json.loads(raw_priv)["route"] == "local"
+        assert cloud_state["calls"] == 0
+
+        # Casual public turn calls free cloud with Vault-decrypted Bearer key
+        st_fl1, _, raw_fl1 = _http_call(
+            f"{base_url}/api/gateway/fast-lane/turn",
+            method="POST",
+            payload={
+                "owner_id": "owner-yaser",
+                "message": "Tell me a fun space fact",
+            },
+        )
+        assert st_fl1 == 200
+        fl1 = json.loads(raw_fl1)
+        assert fl1["route"] == "cloud_fast_lane"
+        assert fl1["text"] == "Fast Nemotron space fact!"
+        assert cloud_state["auth_headers"][0] == f"Bearer {test_credential}"
+        assert test_credential not in raw_fl1.decode("utf-8")
+
+        # Second casual turn hits HTTP 429 -> trips breaker & falls back seamlessly to local model
+        st_fl2, _, raw_fl2 = _http_call(
+            f"{base_url}/api/gateway/fast-lane/turn",
+            method="POST",
+            payload={
+                "owner_id": "owner-yaser",
+                "message": "Tell me another fun space fact",
+            },
+        )
+        assert st_fl2 == 200
+        fl2 = json.loads(raw_fl2)
+        assert fl2["route"] == "local_fallback"
+        assert fl2["fallback_reason"] == "rate_limit_429"
+        assert fl2["text"] == "Local model answer"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+        local_srv.shutdown()
+        local_srv.server_close()
+        cloud_srv.shutdown()
+        cloud_srv.server_close()

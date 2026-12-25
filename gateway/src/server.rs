@@ -680,6 +680,16 @@ fn handle_post(
         return handle_preview_consume(&body, &gw.previews, writer);
     }
 
+    // Phase 3D Bounded Multi-Step Tool-Planning Turn Loop
+    if route == "/api/gateway/agent/turn" {
+        return handle_agent_turn(&body, gw, writer);
+    }
+
+    // Phase 4C Privacy-Gated Opt-In Free Cloud Fast Lane Turn
+    if route == "/api/gateway/fast-lane/turn" {
+        return handle_fast_lane_turn(&body, gw, writer);
+    }
+
     // Phase 2 Connector Ingress, Pop & Outbound Backoff Delivery endpoints
     if route == "/api/gateway/connectors/ingest" {
         return handle_connector_ingest(&body, &gw.connectors, writer);
@@ -1645,6 +1655,134 @@ fn handle_preview_consume(
             writer,
             err.status_code(),
             &JsonValue::object([("detail", JsonValue::from(err.message()))]),
+        ),
+    }
+}
+
+fn handle_agent_turn(
+    body: &JsonValue,
+    gw: &SharedGateway,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let Some(llm) = &gw.cfg.direct_llm else {
+        return write_json(
+            writer,
+            503,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("Direct Rust LLM is not configured (pass --llm-url)"),
+            )]),
+        );
+    };
+    let owner_id = body
+        .get("owner_id")
+        .or_else(|| body.get("user_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let message = body
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([("detail", JsonValue::from("message is required"))]),
+        );
+    }
+    let max_steps = body
+        .get("max_steps")
+        .and_then(JsonValue::as_f64)
+        .map(|n| n as usize)
+        .unwrap_or(3);
+    let session_id = body
+        .get("session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("agent-default");
+    let history = gw.memory.history(owner_id, session_id);
+    match llm.run_tool_planning_turn(
+        owner_id,
+        message,
+        &history,
+        &gw.cfg.workspace_root,
+        &gw.previews,
+        max_steps,
+    ) {
+        Ok(outcome) => {
+            if outcome.status == "completed" {
+                gw.memory.append_turn(owner_id, session_id, "user", message);
+                gw.memory
+                    .append_turn(owner_id, session_id, "assistant", &outcome.text);
+            }
+            write_json(writer, 200, &outcome.to_json())
+        }
+        Err(err) => write_json(
+            writer,
+            502,
+            &JsonValue::object([("detail", JsonValue::from(err))]),
+        ),
+    }
+}
+
+fn handle_fast_lane_turn(
+    body: &JsonValue,
+    gw: &SharedGateway,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let Some(llm) = &gw.cfg.direct_llm else {
+        return write_json(
+            writer,
+            503,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("Direct Rust LLM is not configured (pass --llm-url)"),
+            )]),
+        );
+    };
+    let owner_id = body
+        .get("owner_id")
+        .or_else(|| body.get("user_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let message = body
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if message.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([("detail", JsonValue::from("message is required"))]),
+        );
+    }
+    let empty_obj = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+    let context_flags = body.get("context_flags").unwrap_or(&empty_obj);
+    let snap = gw.presence.snapshot_json();
+    let cloud_snapshot = snap.get("cloud").unwrap_or(&empty_obj);
+    let vault_path = default_vault_store_path();
+    let vault_key = std::env::var("CURIE_CREDENTIAL_KEY").ok();
+    let cloud_override = std::env::var("CURIE_FAST_LANE_TEST_URL").ok();
+
+    match llm.complete_with_fast_lane(
+        owner_id,
+        message,
+        context_flags,
+        cloud_snapshot,
+        &vault_path,
+        vault_key.as_deref(),
+        cloud_override.as_deref(),
+    ) {
+        Ok(outcome) => write_json(writer, 200, &outcome.to_json()),
+        Err(err) => write_json(
+            writer,
+            502,
+            &JsonValue::object([("detail", JsonValue::from(err))]),
         ),
     }
 }

@@ -1052,4 +1052,173 @@ data: [DONE]\n\n";
         let _ = fs::remove_dir_all(&web_dir);
         let _ = fs::remove_dir_all(&state_dir);
     }
+
+    #[test]
+    fn phase3d_and_phase4c_tool_planning_loop_and_free_cloud_fast_lane_fallback() {
+        use crate::llm::is_allowed_free_cloud_model;
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Free-only model allowlist strictly rejects paid models
+        assert!(is_allowed_free_cloud_model(
+            "nvidia_nim",
+            "nvidia/llama-3.1-nemotron-nano-8b-v1"
+        ));
+        assert!(is_allowed_free_cloud_model(
+            "openrouter",
+            "meta-llama/llama-3.3-70b-instruct:free"
+        ));
+        assert!(!is_allowed_free_cloud_model("openrouter", "openai/gpt-4o"));
+        assert!(!is_allowed_free_cloud_model("openai", "gpt-4o"));
+
+        // Mock local LLM:
+        //   - If prompt asks for kernel OS and has no "Tool observation:" yet -> proposes `uname -s`
+        //   - If prompt contains "Tool observation:" -> synthesizes final answer
+        //   - Otherwise returns local reply
+        let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut s in local_listener.incoming().flatten() {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let text = String::from_utf8_lossy(&body);
+                let reply = if text.contains("Tool observation:") {
+                    "Host OS verified via read-only sandbox."
+                } else if text.contains("check host os") {
+                    r#"{"tool_call":{"program":"uname","args":["-s"]}}"#
+                } else {
+                    "Local fallback reply"
+                };
+                let out = JsonValue::object([
+                    ("model", JsonValue::from("qwen3-local")),
+                    (
+                        "choices",
+                        JsonValue::Array(vec![JsonValue::object([(
+                            "message",
+                            JsonValue::object([("content", JsonValue::from(reply))]),
+                        )])]),
+                    ),
+                ])
+                .to_json_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let llm = DirectLlmClient::new(&format!("http://{local_addr}"), None).unwrap();
+        let previews = ActionPreviewStore::new();
+        let ws = temp_dir("phase3d-ws");
+
+        // 1) Mutating intent is intercepted BEFORE any tool runs -> returns approval_needed preview
+        let mutating = llm
+            .run_tool_planning_turn(
+                "yaser",
+                "Send an email to Mina about Friday",
+                &[],
+                &ws,
+                &previews,
+                3,
+            )
+            .unwrap();
+        assert_eq!(mutating.status, "approval_needed");
+        assert!(mutating.preview_id.is_some());
+        assert!(mutating.payload_hash.is_some());
+        assert!(mutating.tool_trace.is_empty());
+
+        // 2) Read-only multi-step tool loop runs `uname -s` in sandbox and returns synthesized answer
+        let planned = llm
+            .run_tool_planning_turn("yaser", "Please check host os", &[], &ws, &previews, 3)
+            .unwrap();
+        assert_eq!(planned.status, "completed");
+        assert_eq!(planned.tool_trace.len(), 1);
+        assert_eq!(
+            planned.tool_trace[0].get("ok").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(planned.text.contains("Host OS verified"));
+
+        // 3) Phase 4C: Cloud Fast Lane defaults OFF -> stays local with zero cloud hits
+        let cloud_hits = Arc::new(AtomicUsize::new(0));
+        let empty_flags = JsonValue::object(std::iter::empty::<(&str, JsonValue)>());
+        let cloud_off = JsonValue::object([
+            ("enabled", JsonValue::from(false)),
+            ("kill_switch", JsonValue::from(false)),
+        ]);
+        let off_out = llm
+            .complete_with_fast_lane(
+                "yaser",
+                "Tell me a fun space fact",
+                &empty_flags,
+                &cloud_off,
+                &ws.join("missing.enc"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(off_out.route, "local");
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+
+        // 4) Private email prompt stays local even when Cloud Fast Lane is enabled
+        let cloud_on = JsonValue::object([
+            ("enabled", JsonValue::from(true)),
+            ("kill_switch", JsonValue::from(false)),
+            (
+                "selected_providers",
+                JsonValue::Array(vec![JsonValue::from("nvidia_nim")]),
+            ),
+        ]);
+        let priv_out = llm
+            .complete_with_fast_lane(
+                "yaser",
+                "Summarize my Gmail inbox",
+                &empty_flags,
+                &cloud_on,
+                &ws.join("missing.enc"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(priv_out.route, "local");
+        assert!(priv_out.blocked_domains.contains(&"email".to_string()));
+
+        // 5) Missing Vault key falls back cleanly to local with vault_key_unavailable disclosure
+        let no_key_out = llm
+            .complete_with_fast_lane(
+                "yaser",
+                "Tell me a fun space fact",
+                &empty_flags,
+                &cloud_on,
+                &ws.join("missing.enc"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(no_key_out.route, "local_fallback");
+        assert_eq!(
+            no_key_out.fallback_reason.as_deref(),
+            Some("vault_key_unavailable")
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

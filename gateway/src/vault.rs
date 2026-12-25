@@ -154,6 +154,37 @@ pub fn record_key(owner_id: &str, provider: &str) -> String {
     sha256_hex(format!("{owner_id}:{provider}").as_bytes())
 }
 
+/// Reads an owner-scoped provider API key strictly from Curie's `0600` encrypted Fernet vault.
+/// Recognizes both GPT's Companion v1 provider names (`fast-lane-nvidia`, `fast-lane-openrouter`)
+/// and aliases (`nvidia_nim`, `openrouter`). Never falls back to plaintext files.
+pub fn load_provider_api_key(
+    owner_id: &str,
+    provider_aliases: &[&str],
+    store_path: &Path,
+    key_b64: Option<&str>,
+) -> Result<Option<String>, VaultError> {
+    let Some(key) = key_b64.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let docs = load_vault_documents(store_path, key)?;
+    for &prov in provider_aliases {
+        let key_hash = record_key(owner_id, prov);
+        if let Some(rec) = docs.get(&key_hash).and_then(JsonValue::as_object) {
+            for field in ["api_key", "key", "token"] {
+                if let Some(val) = rec
+                    .get(field)
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Some(val.to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn load_vault_documents(path: &Path, key_b64: &str) -> Result<JsonValue, VaultError> {
     if !path.exists() {
         return Ok(JsonValue::object(std::iter::empty::<(&str, JsonValue)>()));
