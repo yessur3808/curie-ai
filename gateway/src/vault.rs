@@ -182,13 +182,13 @@ pub fn vault_status_for_owner(
     store_path: &Path,
     key_b64: Option<&str>,
 ) -> JsonValue {
-    let providers = [
-        ("nvidia_nim", "nvidia_nim"),
-        ("openrouter", "openrouter"),
-        ("gmail", "google:gmail"),
-        ("calendar", "google:calendar"),
-        ("x", "x"),
-        ("schwab", "schwab"),
+    let providers: &[(&str, &[&str])] = &[
+        ("nvidia_nim", &["fast-lane-nvidia", "nvidia_nim"]),
+        ("openrouter", &["fast-lane-openrouter", "openrouter"]),
+        ("gmail", &["google:gmail"]),
+        ("calendar", &["google:calendar"]),
+        ("x", &["x"]),
+        ("schwab", &["schwab"]),
     ];
     let Some(key) = key_b64.map(str::trim).filter(|s| !s.is_empty()) else {
         return JsonValue::object([
@@ -212,9 +212,11 @@ pub fn vault_status_for_owner(
 
     match load_vault_documents(store_path, key) {
         Ok(docs) => {
-            let configured = providers.iter().map(|(label, prov)| {
-                let key_hash = record_key(owner_id, prov);
-                let present = docs.get(&key_hash).and_then(JsonValue::as_object).is_some();
+            let configured = providers.iter().map(|(label, aliases)| {
+                let present = aliases.iter().any(|prov| {
+                    let key_hash = record_key(owner_id, prov);
+                    docs.get(&key_hash).and_then(JsonValue::as_object).is_some()
+                });
                 (*label, JsonValue::from(present))
             });
             JsonValue::object([

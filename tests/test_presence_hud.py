@@ -273,9 +273,165 @@ def test_cli_presence_parser_defaults():
     assert args.command == "presence"
     assert args.port == 0
     assert args.backend_url is None
+    assert args.companion_url is None
     assert args.mock is False
     assert args.no_open is False
     assert args.reduced_motion is False
+
+
+def test_rust_presence_companion_v1_bff_proxy_auth_csrf_and_sse(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    received: list[tuple[str, str, dict[str, str], str]] = []
+
+    class _MockCompanionV1(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            received.append(("GET", self.path, hdrs, ""))
+            if self.path == "/companion/v1/status":
+                body = json.dumps(
+                    {
+                        "presence": {
+                            "state": "tool-running",
+                            "transcript": "Running check",
+                            "seq": 4,
+                        },
+                        "wake": {
+                            "enabled": False,
+                            "phrase": "Curie",
+                            "enrolled": True,
+                            "samples": 3,
+                        },
+                        "pilot": {
+                            "enabled": False,
+                            "stopped": False,
+                            "apps": ["Notes"],
+                        },
+                        "cloud": {
+                            "enabled": False,
+                            "providers": ["nvidia"],
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/companion/v1/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'event: presence\ndata: {"state":"listening","transcript":"Hey Curie","seq":5}\n\n'
+                )
+                self.wfile.flush()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length).decode("utf-8")
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            received.append(("POST", self.path, hdrs, raw))
+            body = json.dumps(
+                {"id": "plan-1", "status": "authorized", "authorized_by": "owner"}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockCompanionV1)
+    mock_port = mock_srv.server_address[1]
+    t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    t.start()
+
+    voice_tok = "voice-bff-test-tok"
+    owner_tok = "owner-bff-test-tok"
+    binary = presence_hud.resolve_presence_binary(build_if_missing=True)
+    cmd = presence_hud.build_presence_command(
+        binary=binary,
+        port=0,
+        companion_url=f"http://127.0.0.1:{mock_port}/companion/v1",
+        state_dir=tmp_path / "bff-state",
+        print_addr=True,
+    )
+    env = dict(os.environ)
+    env["CURIE_VOICE_API_TOKEN"] = voice_tok
+    env["CURIE_COMPANION_OWNER_TOKEN"] = owner_tok
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    try:
+        assert proc.stdout is not None
+        first_line = proc.stdout.readline().strip()
+        base_url = first_line.removeprefix("LISTENING ").strip()
+
+        # 1) CSRF endpoint advertises Companion v1 BFF without leaking tokens
+        st_csrf, _, csrf_body = _http_json(f"{base_url}/api/presence/csrf")
+        assert st_csrf == 200
+        assert csrf_body["companion_v1_configured"] is True
+        csrf_tok = csrf_body["csrf_token"]
+        assert voice_tok not in json.dumps(csrf_body)
+        assert owner_tok not in json.dumps(csrf_body)
+
+        # 2) Non-owner GET /companion/v1/status injects Bearer voice token ONLY
+        st_stat, _, stat_body = _http_json(f"{base_url}/companion/v1/status")
+        assert st_stat == 200
+        assert stat_body["presence"]["state"] == "tool-running"
+        status_req = [r for r in received if r[1] == "/companion/v1/status"][-1]
+        assert status_req[2].get("authorization") == f"Bearer {voice_tok}"
+        assert "x-curie-owner-token" not in status_req[2]
+
+        # 3) Browser POST without CSRF header is rejected with 403
+        st_no_csrf, _, _ = _http_json(
+            f"{base_url}/companion/v1/pilot/decide",
+            method="POST",
+            payload={"id": "plan-1", "approve": True},
+        )
+        assert st_no_csrf == 403
+
+        # 4) Browser POST with valid CSRF injects Bearer AND X-Curie-Owner-Token
+        req = urllib.request.Request(
+            f"{base_url}/companion/v1/pilot/decide",
+            data=json.dumps({"id": "plan-1", "approve": True}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Curie-CSRF": csrf_tok,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            assert resp.status == 200
+            decided = json.loads(resp.read().decode("utf-8"))
+        assert decided["status"] == "authorized"
+        decide_req = [r for r in received if r[1] == "/companion/v1/pilot/decide"][-1]
+        assert decide_req[2].get("authorization") == f"Bearer {voice_tok}"
+        assert decide_req[2].get("x-curie-owner-token") == owner_tok
+
+        # 5) Named SSE stream proxies `event: presence` with Bearer auth
+        with urllib.request.urlopen(
+            f"{base_url}/companion/v1/events", timeout=3
+        ) as resp:
+            assert resp.status == 200
+            assert "text/event-stream" in resp.headers.get("Content-Type", "")
+            sse_text = resp.read().decode("utf-8")
+        assert "event: presence" in sse_text
+        assert '"seq":5' in sse_text
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+        mock_srv.shutdown()
+        mock_srv.server_close()
 
 
 def test_no_swift_files_remain_and_rust_presence_crate_exists():

@@ -241,6 +241,11 @@ def _cmd_presence(args: argparse.Namespace) -> int:
         backend_url=(
             None if getattr(args, "mock", False) else getattr(args, "backend_url", None)
         ),
+        companion_url=(
+            None
+            if getattr(args, "mock", False)
+            else getattr(args, "companion_url", None)
+        ),
         open_browser=not getattr(args, "no_open", False),
         reduced_motion=getattr(args, "reduced_motion", False),
     )
@@ -1135,6 +1140,13 @@ Examples:
         default=None,
         metavar="URL",
         help="Optional loopback or HTTPS Tailscale Curie backend URL",
+    )
+    p_presence.add_argument(
+        "--companion-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Optional loopback Curie Companion v1 bridge URL (e.g. http://127.0.0.1:8010/companion/v1)",
     )
     p_presence.add_argument(
         "--mock",

@@ -4,6 +4,7 @@ import {
   PresenceStore,
 } from './state.js';
 import {
+  COMPANION_V1_ENDPOINTS,
   CONTRACT_ENDPOINTS,
   CONTRACT_EVENTS,
   PresenceContractAdapter,
@@ -231,12 +232,17 @@ function render(state) {
   $('metric-fallbacks').textContent = String(m.rateLimitFallbacks);
 
   // Contract tab
-  $('contract-mode-pill').textContent = state.adapterMode === 'live' ? 'Live Backend' : 'Isolated Mock Adapter';
+  $('contract-mode-pill').textContent = adapter.isCompanionV1
+    ? 'Live Companion v1 (BFF)'
+    : state.adapterMode === 'live'
+      ? 'Live Backend'
+      : 'Isolated Mock Adapter';
   $('contract-json').textContent = JSON.stringify(
     {
       adapterMode: state.adapterMode,
+      protocol: adapter.isCompanionV1 ? 'companion_v1_bff' : 'standalone_presence',
       backendUrl: state.backendUrl,
-      endpoints: CONTRACT_ENDPOINTS,
+      endpoints: adapter.isCompanionV1 ? COMPANION_V1_ENDPOINTS : CONTRACT_ENDPOINTS,
       events: CONTRACT_EVENTS,
       feature_flags: state.flags,
       presence_state: state.presence.state,
@@ -391,14 +397,26 @@ function bindEvents() {
     el.textContent = verdict.message;
   });
   $('pilot-plans-list').addEventListener('click', (e) => {
+    const state = store.getState();
     const approveBtn = e.target.closest('[data-approve-plan]');
     if (approveBtn) {
-      adapter.approvePilotPlan(approveBtn.dataset.approvePlan, approveBtn.dataset.planHash);
+      const planId = approveBtn.dataset.approvePlan;
+      const plan = state.pilot.pendingPlans.find((p) => p.plan_id === planId);
+      adapter.approvePilotPlan(planId, approveBtn.dataset.planHash, {
+        approvalToken: plan?.approval_token || null,
+        screenshotConsent: Boolean(state.pilot.visionConsentEnabled),
+        textConsent: true,
+      });
       return;
     }
     const denyBtn = e.target.closest('[data-deny-plan]');
     if (denyBtn) {
-      adapter.denyPilotPlan(denyBtn.dataset.denyPlan);
+      const planId = denyBtn.dataset.denyPlan;
+      const plan = state.pilot.pendingPlans.find((p) => p.plan_id === planId);
+      adapter.denyPilotPlan(planId, {
+        payloadHash: plan?.payload_hash || '',
+        approvalToken: plan?.approval_token || null,
+      });
     }
   });
 

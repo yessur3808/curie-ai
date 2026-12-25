@@ -1,3 +1,4 @@
+pub mod companion_bff;
 pub mod guards;
 pub mod http;
 pub mod json;
@@ -12,11 +13,15 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::companion_bff::{
+        is_owner_scoped_companion_path, normalize_presence_state, to_companion_v1_state,
+        CompanionBffClient,
+    };
     use crate::guards::{
         contains_forbidden_secret_field, inspect_pilot_sensitive_input, is_likely_payment_card,
         validate_backend_url,
     };
-    use crate::http::start_server;
+    use crate::http::{start_server, start_server_with_bff};
     use crate::json::{parse_json, JsonValue};
     use crate::macos::{
         analyze_pcm16_frame, execute_pilot_step_native, is_safe_app_name, probe_host_platform,
@@ -334,5 +339,107 @@ mod tests {
         assert!(m_speech.speech_likely);
         assert!(m_speech.rms_energy > 0.1);
         assert!(!m_speech.cloud_audio_sent);
+    }
+
+    #[test]
+    fn companion_v1_bff_injects_voice_and_owner_tokens_and_enforces_csrf() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        assert_eq!(normalize_presence_state("tool-running"), "tool_running");
+        assert_eq!(
+            normalize_presence_state("approval-needed"),
+            "approval_needed"
+        );
+        assert_eq!(to_companion_v1_state("tool_running"), "tool-running");
+        assert!(is_owner_scoped_companion_path("/pilot/decide"));
+        assert!(!is_owner_scoped_companion_path("/status"));
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let mock_bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge_addr = mock_bridge.local_addr().unwrap();
+
+        thread::spawn(move || {
+            for stream in mock_bridge.incoming().flatten().take(3) {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_clone.lock().unwrap().push(raw.clone());
+                let body = if raw.starts_with("GET /companion/v1/status") {
+                    r#"{"version":1,"presence":{"seq":2,"state":"tool-running","transcript":"Checking"},"wake":{"enabled":false,"phrase":"Curie","enrolled":false,"samples":0,"required":3,"push_to_talk":true},"pilot":{"enabled":false,"stopped":false,"apps":[],"pending_count":0},"cloud":{"enabled":false,"providers":["nvidia","openrouter"]}}"#
+                } else {
+                    r#"{"status":"rejected","id":"p1"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let state_dir = temp_dir("bff-state");
+        let web_dir = temp_dir("bff-web");
+        fs::write(web_dir.join("index.html"), "<h1>HUD</h1>").unwrap();
+        let store = PresenceStore::new(state_dir.clone(), None, false).unwrap();
+        let bff = CompanionBffClient::new(
+            &format!("http://{bridge_addr}/companion/v1"),
+            Some("voice-tok-123".to_string()),
+            Some("owner-tok-456".to_string()),
+        )
+        .unwrap();
+        let server = start_server_with_bff(0, web_dir.clone(), store, Some(bff)).unwrap();
+
+        // 1) Fetch CSRF token (must NOT contain voice/owner secrets)
+        let (st_c, _, body_c) = http_request(server.addr, "GET", "/api/presence/csrf", None);
+        assert_eq!(st_c, 200);
+        assert!(!body_c.contains("voice-tok-123"));
+        assert!(!body_c.contains("owner-tok-456"));
+        let csrf = parse_json(&body_c)
+            .unwrap()
+            .get("csrf_token")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        // 2) GET /companion/v1/status proxies with Bearer token ONLY (no owner token)
+        let (st_s, _, body_s) = http_request(server.addr, "GET", "/companion/v1/status", None);
+        assert_eq!(st_s, 200);
+        assert!(body_s.contains("tool-running"));
+
+        // 3) POST without CSRF header is rejected (403)
+        let (st_no_csrf, _, _) = http_request(
+            server.addr,
+            "POST",
+            "/companion/v1/pilot/decide",
+            Some(r#"{"id":"p1","approve":false}"#),
+        );
+        assert_eq!(st_no_csrf, 403);
+
+        // 4) POST with valid CSRF header proxies to owner-scoped /pilot/decide with BOTH Bearer + X-Curie-Owner-Token
+        let mut s = TcpStream::connect(server.addr).unwrap();
+        let post_body = r#"{"id":"p1","approve":false}"#;
+        let req = format!(
+            "POST /companion/v1/pilot/decide HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:8765\r\nX-Curie-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("Authorization: Bearer voice-tok-123"));
+        assert!(!seen[0].contains("X-Curie-Owner-Token"));
+        assert!(seen[1].contains("Authorization: Bearer voice-tok-123"));
+        assert!(seen[1].contains("X-Curie-Owner-Token: owner-tok-456"));
+
+        server.stop();
+        let _ = fs::remove_dir_all(&state_dir);
+        let _ = fs::remove_dir_all(&web_dir);
     }
 }

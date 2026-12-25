@@ -11,8 +11,12 @@ import {
   previewPrivacyRoute,
 } from '../../web/presence/state.js';
 import {
+  COMPANION_V1_ENDPOINTS,
   CONTRACT_ENDPOINTS,
   PresenceContractAdapter,
+  mapCompanionStatusToSnapshot,
+  normalizeCompanionState,
+  toCompanionV1State,
 } from '../../web/presence/contract_adapter.js';
 import { renderOrbMarkup, shouldAnimateOrb } from '../../web/presence/orb_renderer.js';
 
@@ -251,4 +255,128 @@ test('contract adapter falls back to mock cleanly when live endpoint fails and s
   assert.ok(posted[0].url.endsWith(CONTRACT_ENDPOINTS.pilotEmergencyStop));
   assert.equal(posted[0].body.active, true);
   liveAdapter.disconnectEvents();
+});
+
+test('reconciled Companion v1 adapter maps hyphen states, attaches X-Curie-CSRF without API tokens, and enforces monotonic SSE seq', async () => {
+  assert.equal(normalizeCompanionState('tool-running'), 'tool_running');
+  assert.equal(normalizeCompanionState('approval-needed'), 'approval_needed');
+  assert.equal(toCompanionV1State('tool_running'), 'tool-running');
+  assert.equal(toCompanionV1State('approval_needed'), 'approval-needed');
+
+  const mapped = mapCompanionStatusToSnapshot({
+    presence: { state: 'approval-needed', transcript: 'Approve click?', seq: 2 },
+    wake: { enabled: false, phrase: 'Curie', enrolled: true, samples: 3 },
+    pilot: { enabled: false, stopped: false, apps: ['Notes'] },
+    cloud: { enabled: false, providers: ['nvidia'] },
+  });
+  assert.equal(mapped.presence.state, 'approval_needed');
+  assert.equal(mapped.wake.voiceIdEnrolled, true);
+  assert.deepEqual(mapped.cloud.selected_providers, ['nvidia_nim']);
+
+  const calls = [];
+  const sseListeners = {};
+  const store = new PresenceStore();
+  const adapter = new PresenceContractAdapter(store, {
+    baseUrl: 'http://127.0.0.1:8765',
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ url, method: init.method || 'GET', headers: init.headers || {}, body: init.body });
+      if (url.endsWith(COMPANION_V1_ENDPOINTS.csrf)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ csrf_token: 'csrf-nonce-42', companion_v1_configured: true }),
+        };
+      }
+      if (url.endsWith(COMPANION_V1_ENDPOINTS.status)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            presence: { state: 'tool-running', transcript: 'Running check', seq: 5 },
+            wake: { enabled: false, phrase: 'Curie', enrolled: true, samples: 3 },
+            pilot: { enabled: false, stopped: false, apps: ['Notes'] },
+            cloud: { enabled: true, providers: ['nvidia'] },
+          }),
+        };
+      }
+      if (url.endsWith(COMPANION_V1_ENDPOINTS.pilotPending)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            plans: [
+              {
+                id: 'plan-99',
+                payload_hash: 'sha256:plan-99-hash',
+                approval_token: 'tok-99',
+                status: 'approval-needed',
+                dry_run: true,
+                steps: [{ app: 'Notes', action: 'focus', target: 'Notes' }],
+              },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith(COMPANION_V1_ENDPOINTS.pilotDecide)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: 'plan-99', status: 'authorized' }),
+        };
+      }
+      if (url.endsWith(COMPANION_V1_ENDPOINTS.casualPreview)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            provider: 'nvidia',
+            model: 'nvidia/nemotron-free',
+            public_prompt: 'Tell me a fun space fact',
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    eventSourceFactory: (url) => ({
+      url,
+      addEventListener(name, fn) {
+        sseListeners[name] = fn;
+      },
+      close() {},
+    }),
+  });
+
+  const boot = await adapter.bootstrap();
+  assert.equal(boot.mode, 'live');
+  assert.equal(boot.protocol, 'companion_v1');
+  assert.equal(adapter.isCompanionV1, true);
+  assert.equal(store.getState().presence.state, 'tool_running');
+  assert.equal(store.getState().pilot.pendingPlans[0].approval_token, 'tok-99');
+
+  // Monotonic seq SSE: stale seq=3 is ignored, newer seq=7 updates state
+  sseListeners.presence({ data: JSON.stringify({ state: 'idle', transcript: 'stale', seq: 3 }) });
+  assert.equal(store.getState().presence.state, 'tool_running');
+  sseListeners.presence({ data: JSON.stringify({ state: 'speaking', transcript: 'Done', seq: 7 }) });
+  assert.equal(store.getState().presence.state, 'speaking');
+
+  // Approve plan sends approval_token & X-Curie-CSRF, NEVER Authorization or X-Curie-Owner-Token
+  const approved = await adapter.approvePilotPlan('plan-99', 'sha256:plan-99-hash', {
+    approvalToken: 'tok-99',
+    screenshotConsent: false,
+    textConsent: true,
+  });
+  assert.equal(approved.ok, true);
+  const decideCall = calls.find((c) => c.url.endsWith(COMPANION_V1_ENDPOINTS.pilotDecide));
+  assert.equal(decideCall.headers['X-Curie-CSRF'], 'csrf-nonce-42');
+  assert.equal(decideCall.headers.Authorization, undefined);
+  assert.equal(decideCall.headers['X-Curie-Owner-Token'], undefined);
+  const decideBody = JSON.parse(decideCall.body);
+  assert.equal(decideBody.approval_token, 'tok-99');
+  assert.equal(decideBody.text_consent, true);
+
+  // Casual preview returns public_prompt
+  const preview = await adapter.evaluateCloudRoute('Tell me a fun space fact', {});
+  assert.equal(preview.route, 'cloud_fast_lane');
+  assert.equal(preview.publicPrompt, 'Tell me a fun space fact');
+  adapter.disconnectEvents();
 });

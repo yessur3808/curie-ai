@@ -1,5 +1,6 @@
 //! Zero-dependency, loopback-only HTTP/1.1 + SSE server for Curie Presence HUD.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -9,11 +10,25 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::companion_bff::{generate_csrf_nonce, validate_browser_csrf, CompanionBffClient};
 use crate::guards::{contains_forbidden_secret_field, inspect_pilot_sensitive_input};
 use crate::json::{parse_json, JsonValue};
 use crate::state::PresenceStore;
 
-const MAX_BODY_BYTES: usize = 65_536;
+const MAX_BODY_BYTES: usize = 270_000;
+
+const COMPANION_V1_POST_ALLOWLIST: &[&str] = &[
+    "/presence",
+    "/pilot/plans",
+    "/pilot/decide",
+    "/pilot/next",
+    "/pilot/result",
+    "/pilot/stop",
+    "/pilot/reset",
+    "/casual/preview",
+    "/casual",
+    "/casual/stop",
+];
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'";
 
@@ -48,10 +63,20 @@ pub fn start_server(
     web_dir: PathBuf,
     store: PresenceStore,
 ) -> std::io::Result<RunningServer> {
+    start_server_with_bff(port, web_dir, store, None)
+}
+
+pub fn start_server_with_bff(
+    port: u16,
+    web_dir: PathBuf,
+    store: PresenceStore,
+    companion_bff: Option<CompanionBffClient>,
+) -> std::io::Result<RunningServer> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = Arc::clone(&shutdown);
+    let csrf_nonce = Arc::new(generate_csrf_nonce());
 
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -61,9 +86,11 @@ pub fn start_server(
             if let Ok(stream) = incoming {
                 let st = store.clone();
                 let dir = web_dir.clone();
+                let bff = companion_bff.clone();
+                let csrf = Arc::clone(&csrf_nonce);
                 let stop_flag = Arc::clone(&shutdown_clone);
                 thread::spawn(move || {
-                    let _ = handle_connection(stream, &dir, &st, &stop_flag);
+                    let _ = handle_connection(stream, &dir, &st, bff.as_ref(), &csrf, &stop_flag);
                 });
             }
         }
@@ -95,6 +122,8 @@ fn handle_connection(
     stream: TcpStream,
     web_dir: &PathBuf,
     store: &PresenceStore,
+    companion_bff: Option<&CompanionBffClient>,
+    csrf_nonce: &str,
     shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -119,6 +148,7 @@ fn handle_connection(
     let raw_target = parts[1];
     let route = raw_target.split('?').next().unwrap_or(raw_target);
 
+    let mut headers = HashMap::new();
     let mut content_length: usize = 0;
     loop {
         let mut line = String::new();
@@ -127,19 +157,30 @@ fn handle_connection(
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse::<usize>().unwrap_or(usize::MAX);
+            let key = name.trim().to_ascii_lowercase();
+            let value = val.trim().to_string();
+            if key == "content-length" {
+                content_length = value.parse::<usize>().unwrap_or(usize::MAX);
             }
+            headers.insert(key, value);
         }
     }
 
     match method {
-        "GET" => handle_get(route, web_dir, store, &mut writer, shutdown),
+        "GET" => handle_get(
+            route,
+            web_dir,
+            store,
+            companion_bff,
+            csrf_nonce,
+            &mut writer,
+            shutdown,
+        ),
         "POST" => {
             if content_length > MAX_BODY_BYTES {
                 return write_json(
                     &mut writer,
-                    400,
+                    413,
                     &JsonValue::object([(
                         "detail",
                         JsonValue::from("Request body exceeds size limit"),
@@ -150,7 +191,36 @@ fn handle_connection(
             if content_length > 0 {
                 reader.read_exact(&mut body_buf)?;
             }
+            if let Some(subpath) = route.strip_prefix("/companion/v1") {
+                return handle_companion_v1_mutation(
+                    "POST",
+                    subpath,
+                    &headers,
+                    &body_buf,
+                    companion_bff,
+                    csrf_nonce,
+                    &mut writer,
+                );
+            }
             handle_post(route, &body_buf, store, &mut writer)
+        }
+        "DELETE" => {
+            if let Some(subpath) = route.strip_prefix("/companion/v1") {
+                return handle_companion_v1_mutation(
+                    "DELETE",
+                    subpath,
+                    &headers,
+                    &[],
+                    companion_bff,
+                    csrf_nonce,
+                    &mut writer,
+                );
+            }
+            write_json(
+                &mut writer,
+                405,
+                &JsonValue::object([("detail", JsonValue::from("Method not allowed"))]),
+            )
         }
         _ => write_json(
             &mut writer,
@@ -160,13 +230,121 @@ fn handle_connection(
     }
 }
 
+fn handle_companion_v1_mutation(
+    method: &str,
+    subpath: &str,
+    headers: &HashMap<String, String>,
+    body_buf: &[u8],
+    companion_bff: Option<&CompanionBffClient>,
+    csrf_nonce: &str,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    if let Err(msg) = validate_browser_csrf(csrf_nonce, headers) {
+        return write_json(
+            writer,
+            403,
+            &JsonValue::object([("detail", JsonValue::from(msg))]),
+        );
+    }
+    let allowed = (method == "POST" && COMPANION_V1_POST_ALLOWLIST.contains(&subpath))
+        || (method == "DELETE" && subpath == "/wake/enroll");
+    if !allowed {
+        return write_json(
+            writer,
+            404,
+            &JsonValue::object([("detail", JsonValue::from("Unknown Companion v1 route"))]),
+        );
+    }
+    let Some(bff) = companion_bff else {
+        return write_json(
+            writer,
+            503,
+            &JsonValue::object([(
+                "detail",
+                JsonValue::from("Companion v1 bridge is not configured on this BFF"),
+            )]),
+        );
+    };
+    match bff.proxy_request(method, subpath, Some(body_buf), Duration::from_secs(30)) {
+        Ok(resp) => write_bytes(
+            writer,
+            resp.status,
+            "application/json; charset=utf-8",
+            &resp.body,
+        ),
+        Err(err) => write_json(
+            writer,
+            503,
+            &JsonValue::object([("detail", JsonValue::from(err))]),
+        ),
+    }
+}
+
 fn handle_get(
     route: &str,
     web_dir: &PathBuf,
     store: &PresenceStore,
+    companion_bff: Option<&CompanionBffClient>,
+    csrf_nonce: &str,
     writer: &mut TcpStream,
     shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
+    if route == "/api/presence/csrf" {
+        return write_json(
+            writer,
+            200,
+            &JsonValue::object([
+                ("csrf_token", JsonValue::from(csrf_nonce)),
+                (
+                    "companion_v1_configured",
+                    JsonValue::from(companion_bff.is_some()),
+                ),
+            ]),
+        );
+    }
+
+    if let Some(subpath) = route.strip_prefix("/companion/v1") {
+        let Some(bff) = companion_bff else {
+            return write_json(
+                writer,
+                404,
+                &JsonValue::object([(
+                    "detail",
+                    JsonValue::from("Companion v1 bridge not configured; running mock adapter"),
+                )]),
+            );
+        };
+        if subpath == "/events" {
+            return match bff.stream_events(writer) {
+                Ok(()) => Ok(()),
+                Err(err) => write_json(
+                    writer,
+                    503,
+                    &JsonValue::object([("detail", JsonValue::from(err))]),
+                ),
+            };
+        }
+        if matches!(subpath, "/status" | "/pilot/pending") {
+            return match bff.proxy_request("GET", subpath, None, Duration::from_secs(10)) {
+                Ok(resp) => write_bytes(
+                    writer,
+                    resp.status,
+                    "application/json; charset=utf-8",
+                    &resp.body,
+                ),
+                Err(err) => write_json(
+                    writer,
+                    503,
+                    &JsonValue::object([("detail", JsonValue::from(err))]),
+                ),
+            };
+        }
+        return write_json(
+            writer,
+            404,
+            &JsonValue::object([("detail", JsonValue::from("Unknown Companion v1 GET route"))]),
+        );
+    }
     if let Some((filename, content_type)) = static_asset(route) {
         let canonical_dir = fs::canonicalize(web_dir)?;
         let candidate = fs::canonicalize(web_dir.join(filename));
@@ -404,9 +582,15 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

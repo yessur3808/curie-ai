@@ -71,11 +71,13 @@ def build_presence_command(
     binary: Path,
     port: int = 0,
     backend_url: str | None = None,
+    companion_url: str | None = None,
     state_dir: Path | None = None,
     reduced_motion: bool = False,
     print_addr: bool = False,
 ) -> list[str]:
     validated_backend = _validate_backend_url(backend_url)
+    validated_companion = _validate_backend_url(companion_url)
     cmd = [
         str(binary),
         "--port",
@@ -87,6 +89,8 @@ def build_presence_command(
         cmd.extend(["--state-dir", str(state_dir)])
     if validated_backend:
         cmd.extend(["--backend-url", validated_backend])
+    if validated_companion:
+        cmd.extend(["--companion-url", validated_companion])
     if reduced_motion:
         cmd.append("--reduced-motion")
     if print_addr:
@@ -98,6 +102,7 @@ def show_presence(
     *,
     port: int = 0,
     backend_url: str | None = None,
+    companion_url: str | None = None,
     open_browser: bool = True,
     reduced_motion: bool = False,
 ) -> None:
@@ -107,6 +112,7 @@ def show_presence(
         binary=binary,
         port=port,
         backend_url=backend_url,
+        companion_url=companion_url,
         reduced_motion=reduced_motion,
         print_addr=True,
     )

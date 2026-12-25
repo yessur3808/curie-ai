@@ -6,7 +6,8 @@ use std::process;
 use std::thread;
 use std::time::Duration;
 
-use curie_presence::http::start_server;
+use curie_presence::companion_bff::CompanionBffClient;
+use curie_presence::http::start_server_with_bff;
 use curie_presence::state::PresenceStore;
 
 fn default_state_dir() -> PathBuf {
@@ -34,6 +35,7 @@ fn main() {
     let mut web_dir = default_web_dir();
     let mut state_dir = default_state_dir();
     let mut backend_url: Option<String> = None;
+    let mut companion_url: Option<String> = None;
     let mut reduced_motion = false;
     let mut print_addr = false;
 
@@ -68,6 +70,12 @@ fn main() {
                     process::exit(2);
                 }));
             }
+            "--companion-url" => {
+                companion_url = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--companion-url requires a loopback URL (e.g. http://127.0.0.1:8010/companion/v1)");
+                    process::exit(2);
+                }));
+            }
             "--reduced-motion" => reduced_motion = true,
             "--print-addr" => print_addr = true,
             "--help" | "-h" => {
@@ -91,7 +99,18 @@ fn main() {
         }
     };
 
-    let server = match start_server(port, web_dir, store) {
+    let bff_client = match companion_url {
+        Some(raw) => match CompanionBffClient::from_env(&raw) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!("Invalid --companion-url: {err}");
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
+    let server = match start_server_with_bff(port, web_dir, store, bff_client) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("Failed to bind loopback server: {err}");

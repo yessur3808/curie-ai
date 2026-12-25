@@ -849,8 +849,9 @@ def test_phase3c_rust_gateway_decrypts_real_python_fernet_vault(tmp_path, monkey
     monkeypatch.setenv("CURIE_CREDENTIAL_KEY", fernet_key)
 
     # Write real encrypted vault entries via Python's services/credential_vault.py
+    # Verify both GPT's Companion v1 provider names (fast-lane-*) and our aliases
     credential_vault.put_credential(
-        "owner-yaser", "nvidia_nim", {"configured": True, "note": "interop-test"}
+        "owner-yaser", "fast-lane-nvidia", {"configured": True, "note": "interop-test"}
     )
     credential_vault.put_credential("owner-yaser", "google:gmail", {"configured": True})
 
