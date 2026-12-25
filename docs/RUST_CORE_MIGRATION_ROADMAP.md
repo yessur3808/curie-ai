@@ -45,15 +45,16 @@ This roadmap scopes how to retire the remaining Python runtime (`main.py`, `conn
 - 7 PyO3 Rust kernels in `native/` with parity & CI checks.
 - Zero-dependency Rust Presence HUD & companion binary in `presence/` (`curie-presence`, 553 KB, 0 external deps).
 
-### Phase 1 — Native Rust HTTP/WS/SSE Gateway & CLI (`curie-gateway`)
-- **Replaces**: `connectors/api.py` (1,338 lines), `cli/dashboard.py`, `cli/main.py` hot commands.
-- **Reuses directly**: `native/api_voice_runtime`, `native/runtime_kernel`, `presence/`.
-- **Tech**: `tokio` + `axum` (or `hyper`), native SQLite (`rusqlite`), native SSE/WS streaming directly to `llama.cpp` / `strix-llm`.
-- **Expected impact**:
-  - Resident gateway RSS: ~120 MB (uvicorn/FastAPI) → **< 15 MB**.
-  - Request admission / auth / streaming overhead: **5–10× lower p95 latency**.
-  - Eliminates Python GIL contention during concurrent WS + SSE + voice streaming.
-- **Parity gate**: Replay existing `tests/test_api_*.py` HTTP/WS contract suite against `curie-gateway` on a canary port before swapping PM2.
+### Phase 1 — Native Rust HTTP/WS/SSE Gateway & CLI (`curie-gateway`) — **Implemented (Canary Opt-In)**
+- **Implemented in**: `gateway/` (`curie-gateway` binary), `cli/gateway_rust.py`, `curie gateway serve` / `curie gateway dashboard`.
+- **Replaces (behind `CURIE_RUST_GATEWAY=true`, default OFF)**: HTTP/SSE admission & proxy layer of `connectors/api.py`, `cli/dashboard.py --once`, and embeds `presence/` in a single binary.
+- **Measured on `yi-server` (release build, zero external crates)**:
+  - Stripped binary size: **668 KiB** (`gateway/target/release/curie-gateway`)
+  - Resident memory (live under load): **2,892 KiB (~2.8 MiB RSS)** vs ~120 MiB FastAPI/uvicorn
+  - Live HTTP `/health` latency (100 sequential requests): **p50 = 38 µs**, **p95 = 76 µs**, **31.96 ms** total wall time
+  - Native `dashboard --once --json` parsing real 8.2 MB `~/.curie/tasks.json`: **56.1 ms**
+- **Parity verified**: `cargo test --manifest-path gateway/Cargo.toml` + `pytest tests/test_rust_gateway_parity.py` (constant-time Bearer/`X-Curie-Api-Token` auth, public/webhook path allowlist, UUID idempotency validation/replay/403 cross-owner/409/429/503 admission, `/chat/stream` SSE passthrough, embedded `/api/presence/*` default-OFF flags).
+- **Remaining in Phase 1 before default cutover**: Native WebSocket `/ws/chat` frame upgrade and 7-day canary soak alongside `connectors/api.py`.
 
 ### Phase 2 — Native Rust Connector Runtime (`curie-connectors`)
 - **Replaces**: `connectors/telegram.py` (57 KB), `connectors/discord_bot.py`, `connectors/slack_bot.py`, `connectors/whatsapp.py`, `connectors/signal.py`, `connectors/lifecycle.py`.

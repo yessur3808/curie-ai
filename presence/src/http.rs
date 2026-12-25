@@ -50,25 +50,21 @@ pub fn start_server(
 ) -> std::io::Result<RunningServer> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = Arc::clone(&shutdown);
 
     let handle = thread::spawn(move || {
-        while !shutdown_clone.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    let st = store.clone();
-                    let dir = web_dir.clone();
-                    let stop_flag = Arc::clone(&shutdown_clone);
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &dir, &st, &stop_flag);
-                    });
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => break,
+        for incoming in listener.incoming() {
+            if shutdown_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(stream) = incoming {
+                let st = store.clone();
+                let dir = web_dir.clone();
+                let stop_flag = Arc::clone(&shutdown_clone);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, &dir, &st, &stop_flag);
+                });
             }
         }
     });

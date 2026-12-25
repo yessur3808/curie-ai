@@ -185,6 +185,7 @@ impl std::error::Error for JsonError {}
 
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
     let mut parser = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -197,6 +198,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -254,11 +256,17 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
-            self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
                     let esc = *self
                         .bytes
                         .get(self.pos)
@@ -283,26 +291,45 @@ impl<'a> Parser<'a> {
                             let code = u32::from_str_radix(hex_str, 16)
                                 .map_err(|_| self.err("invalid hex in unicode escape"))?;
                             self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // Handle UTF-16 surrogate pair (\uXXXX\uYYYY)
+                                if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                    let low_hex = self
+                                        .bytes
+                                        .get(self.pos + 2..self.pos + 6)
+                                        .ok_or_else(|| self.err("short surrogate escape"))?;
+                                    let low_str = std::str::from_utf8(low_hex)
+                                        .map_err(|_| self.err("invalid surrogate escape"))?;
+                                    let low = u32::from_str_radix(low_str, 16)
+                                        .map_err(|_| self.err("invalid surrogate hex"))?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        self.pos += 6;
+                                        let combined =
+                                            0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        } else {
+                                            out.push('\u{FFFD}');
+                                        }
+                                    } else {
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else if let Some(ch) = char::from_u32(code) {
                                 out.push(ch);
                             } else {
-                                return Err(self.err("unsupported surrogate escape"));
+                                out.push('\u{FFFD}');
                             }
                         }
                         _ => return Err(self.err("invalid escape sequence")),
                     }
+                    chunk_start = self.pos;
                 }
                 b if b < 0x20 => return Err(self.err("unescaped control character")),
                 _ => {
-                    let start = self.pos - 1;
-                    let remaining = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| self.err("invalid utf-8 in string"))?;
-                    let ch = remaining
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.err("unexpected eof"))?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    self.pos += 1;
                 }
             }
         }

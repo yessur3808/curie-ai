@@ -247,6 +247,22 @@ def _cmd_presence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gateway(args: argparse.Namespace) -> int:
+    from cli.gateway_rust import run_gateway_dashboard, run_gateway_serve
+
+    action = getattr(args, "gateway_action", "serve") or "serve"
+    if action == "dashboard":
+        return run_gateway_dashboard(as_json=getattr(args, "json", False))
+    return run_gateway_serve(
+        host=getattr(args, "host", "127.0.0.1"),
+        port=getattr(args, "port", 8000),
+        upstream_url=getattr(args, "upstream_url", None),
+        max_inflight=getattr(args, "max_inflight", 32),
+        max_per_owner=getattr(args, "max_per_owner", 4),
+        reduced_motion=getattr(args, "reduced_motion", False),
+    )
+
+
 def _cmd_sessions(args: argparse.Namespace) -> int:
     """Manage and inspect conversation sessions."""
     from cli import ui
@@ -1134,6 +1150,39 @@ Examples:
         help="Start HUD with reduced-motion enabled",
     )
     p_presence.set_defaults(func=_cmd_presence)
+
+    # ── gateway (Phase 1 Rust HTTP/SSE gateway + native ops dashboard) ────
+    p_gateway = subs.add_parser(
+        "gateway",
+        help="Run the Phase 1 native Rust HTTP/SSE gateway or instant ops dashboard",
+    )
+    gw_subs = p_gateway.add_subparsers(dest="gateway_action", metavar="ACTION")
+    p_gw_serve = gw_subs.add_parser(
+        "serve", help="Start the native Rust HTTP/SSE gateway & Presence HUD"
+    )
+    p_gw_serve.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_gw_serve.add_argument("--port", type=int, default=8000, help="Bind port")
+    p_gw_serve.add_argument(
+        "--upstream-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback upstream Curie workflow or llama.cpp URL",
+    )
+    p_gw_serve.add_argument(
+        "--max-inflight", type=int, default=32, help="Global max in-flight requests"
+    )
+    p_gw_serve.add_argument(
+        "--max-per-owner", type=int, default=4, help="Per-owner max in-flight requests"
+    )
+    p_gw_serve.add_argument(
+        "--reduced-motion", action="store_true", help="Default HUD to reduced motion"
+    )
+
+    p_gw_dash = gw_subs.add_parser(
+        "dashboard", help="Print instant native Rust operational dashboard snapshot"
+    )
+    p_gw_dash.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_gateway.set_defaults(func=_cmd_gateway)
 
     # ── sessions ───────────────────────────────────────────────────────────
     p_sessions = subs.add_parser(

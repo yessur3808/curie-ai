@@ -120,6 +120,7 @@ dmypy.json
 
 # Rust build artifacts
 presence/target/
+gateway/target/
 native/target/
 
 ### Misc ###
