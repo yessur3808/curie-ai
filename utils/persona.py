@@ -2,6 +2,7 @@
 
 import os
 import json
+import sys
 from dotenv import load_dotenv
 from typing import Dict, List
 
@@ -36,12 +37,23 @@ def list_available_personas(assets_dir="assets/personality") -> List[Dict]:
     return personas
 
 
+def _default_persona_filename(personas: List[Dict]) -> str:
+    for entry in personas:
+        if entry.get("filename") == "curie.json":
+            return "curie.json"
+    return personas[0]["filename"]
+
+
 def select_persona() -> str:
-    """Interactive persona selection if no default is set"""
+    """Interactive persona selection if no default is set; defaults safely when non-interactive."""
     personas = list_available_personas()
 
     if not personas:
         raise RuntimeError("No persona files found in assets/personality directory!")
+
+    default_filename = _default_persona_filename(personas)
+    if not sys.stdin or not getattr(sys.stdin, "isatty", lambda: False)():
+        return default_filename
 
     print("\nAvailable Personas:")
     for idx, persona in enumerate(personas, 1):
@@ -54,13 +66,15 @@ def select_persona() -> str:
                 "\nSelect persona number (or press Enter for default): "
             ).strip()
             if not choice:  # Empty input, use default
-                break
+                return default_filename
 
             choice_idx = int(choice) - 1
             if 0 <= choice_idx < len(personas):
                 return personas[choice_idx]["filename"]
             else:
                 print("Invalid selection. Please try again.")
+        except (EOFError, OSError):
+            return default_filename
         except ValueError:
             print("Please enter a valid number.")
 

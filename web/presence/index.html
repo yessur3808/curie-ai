@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Curie AI — Presence HUD &amp; Companion Control</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-reduced-motion="false">
+  <a class="skip-link" href="#main-content">Skip to main controls</a>
+
+  <!-- Compact Always-On-Top Style Floating HUD Bar -->
+  <header class="hud-dock" role="banner" aria-label="Curie Presence HUD">
+    <div class="hud-left">
+      <div id="orb-container" class="orb-container" aria-hidden="false"></div>
+      <div class="hud-identity">
+        <div class="hud-title-row">
+          <h1 class="hud-title">Curie Presence</h1>
+          <span id="state-badge" class="pill pill-state" role="status" aria-live="polite">IDLE</span>
+          <span id="listening-badge" class="pill pill-mic" hidden>MIC ON · LOCAL ONLY</span>
+          <span id="adapter-badge" class="pill pill-adapter" title="Backend connection mode">Mock Adapter</span>
+        </div>
+        <p id="hud-status-text" class="hud-status" aria-live="polite">
+          Standing by at zero idle GPU/CPU animation cost.
+        </p>
+        <div class="hud-disclosure-row">
+          <span id="provider-disclosure-pill" class="disclosure-chip">
+            Route: Local · Curie Local Runtime (local GGUF)
+          </span>
+          <span id="flags-summary-pill" class="disclosure-chip muted">
+            Flags: Wake OFF · Pilot OFF · Cloud OFF
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div class="hud-actions" role="toolbar" aria-label="Quick presence controls">
+      <button
+        id="btn-ptt"
+        type="button"
+        class="btn btn-primary"
+        aria-pressed="false"
+        title="Push-to-Talk fallback (Alt+Space)"
+      >
+        Push-to-Talk
+      </button>
+      <button
+        id="btn-estop-hud"
+        type="button"
+        class="btn btn-danger"
+        title="Emergency Stop all Pilot actions (Ctrl+Shift+.)"
+      >
+        Emergency Stop
+      </button>
+      <button
+        id="btn-reduced-motion"
+        type="button"
+        class="btn btn-ghost"
+        aria-pressed="false"
+        title="Toggle reduced motion (R)"
+      >
+        Motion: Full
+      </button>
+      <button
+        id="btn-compact-hud"
+        type="button"
+        class="btn btn-ghost"
+        aria-pressed="false"
+        title="Toggle compact HUD mode"
+      >
+        Compact
+      </button>
+      <button
+        id="btn-shortcuts"
+        type="button"
+        class="btn btn-ghost"
+        aria-haspopup="dialog"
+        title="Keyboard shortcuts (?)"
+      >
+        ?
+      </button>
+    </div>
+  </header>
+
+  <main id="main-content" class="workspace">
+    <!-- Orb State Preview & Live Transcript Strip -->
+    <section class="panel-grid top-strip" aria-label="Presence state and live transcript">
+      <section class="card" aria-labelledby="orb-states-heading">
+        <div class="card-head">
+          <h2 id="orb-states-heading">Presence States</h2>
+          <span class="subtle-tag">0 idle rAF loops</span>
+        </div>
+        <p class="card-note">
+          Verify all 7 HUD states. Idle and Error perform zero background animation; Reduced Motion disables all motion globally.
+        </p>
+        <div id="state-switcher" class="state-switcher" role="group" aria-label="Preview presence state"></div>
+      </section>
+
+      <section class="card transcript-card" aria-labelledby="transcript-heading">
+        <div class="card-head">
+          <h2 id="transcript-heading">Live Transcript</h2>
+          <button id="btn-clear-transcript" type="button" class="btn btn-xs btn-ghost">Clear view</button>
+        </div>
+        <div id="transcript-list" class="transcript-list" role="log" aria-live="polite" aria-relevant="additions"></div>
+      </section>
+    </section>
+
+    <!-- Primary Feature Tabs -->
+    <nav class="tab-bar" role="tablist" aria-label="Curie Companion Features">
+      <button role="tab" id="tab-wake" aria-selected="true" aria-controls="panel-wake" class="tab-btn active" data-tab="wake">
+        1. Wake &amp; Voice ID
+      </button>
+      <button role="tab" id="tab-pilot" aria-selected="false" aria-controls="panel-pilot" class="tab-btn" data-tab="pilot">
+        2. macOS Pilot
+      </button>
+      <button role="tab" id="tab-cloud" aria-selected="false" aria-controls="panel-cloud" class="tab-btn" data-tab="cloud">
+        3. Cloud Fast Lane
+      </button>
+      <button role="tab" id="tab-contract" aria-selected="false" aria-controls="panel-contract" class="tab-btn" data-tab="contract">
+        4. Adapter &amp; Mac Setup
+      </button>
+    </nav>
+
+    <!-- TAB 1: Wake Word + Voice ID -->
+    <section id="panel-wake" role="tabpanel" aria-labelledby="tab-wake" class="tab-panel active">
+      <div class="panel-grid two-col">
+        <article class="card">
+          <div class="card-head">
+            <h3>Local Wake Word &amp; Listening</h3>
+            <span class="pill pill-safe">No Cloud Audio</span>
+          </div>
+          <p class="card-note">
+            Wake listening defaults OFF. Audio stays strictly on-device for wake detection and Voice ID; Push-to-Talk works even when wake listening is off.
+          </p>
+
+          <div class="control-row">
+            <label class="switch-label" for="toggle-wake-enabled">
+              <span>Enable local wake listening</span>
+              <small>Requires local owner Voice ID enrollment</small>
+            </label>
+            <input id="toggle-wake-enabled" type="checkbox" class="toggle-input" />
+          </div>
+
+          <form id="wake-phrase-form" class="inline-form">
+            <label for="input-wake-phrase">Wake phrase</label>
+            <div class="input-group">
+              <input id="input-wake-phrase" type="text" maxlength="32" value="Curie" autocomplete="off" />
+              <button type="submit" class="btn btn-secondary">Save phrase</button>
+            </div>
+          </form>
+
+          <div class="meta-box">
+            <div><strong>Voiceprint storage:</strong> <code id="voiceprint-path">~/.curie/voiceprints/owner.vp (0600, local only)</code></div>
+            <div><strong>Status:</strong> <span id="voiceprint-status">Not enrolled</span></div>
+            <div><strong>Similarity threshold:</strong> <span id="voiceprint-threshold">78%</span></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Owner Voice ID Enrollment</h3>
+            <span id="enroll-progress-pill" class="pill">0 / 3 phrases</span>
+          </div>
+          <p class="card-note">
+            Record 3 short local phrases to build an owner-only voiceprint. Other people and TV/media playback are rejected locally.
+          </p>
+
+          <ol id="enrollment-phrases" class="phrase-list"></ol>
+
+          <div class="btn-row">
+            <button id="btn-record-phrase" type="button" class="btn btn-primary">
+              Record Next Phrase (Local)
+            </button>
+            <button id="btn-reset-voiceprint" type="button" class="btn btn-ghost">
+              Delete Voiceprint
+            </button>
+          </div>
+
+          <hr class="divider" />
+
+          <h4>Voice Gate Verification (Dry-Run Test)</h4>
+          <div class="btn-row">
+            <button id="btn-test-owner" type="button" class="btn btn-secondary btn-sm">Simulate Owner (91%)</button>
+            <button id="btn-test-other" type="button" class="btn btn-ghost btn-sm">Simulate Other Voice (34%)</button>
+            <button id="btn-test-media" type="button" class="btn btn-ghost btn-sm">Simulate Media/TV Audio (22%)</button>
+          </div>
+          <div id="wake-verify-result" class="callout" aria-live="polite">
+            No verification event recorded yet.
+          </div>
+          <ul id="wake-rejection-log" class="compact-log" aria-label="Rejected voice events"></ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 2: macOS Pilot Computer Control -->
+    <section id="panel-pilot" role="tabpanel" aria-labelledby="tab-pilot" class="tab-panel" hidden>
+      <div class="banner banner-info" role="note">
+        <strong>Architecture boundary:</strong> This Ubuntu server never claims direct control over macOS. Pilot dispatches approved plans only through an authenticated local or Tailscale channel to the macOS Companion using Accessibility APIs (<code>AXUIElement</code>).
+      </div>
+
+      <div id="estop-banner" class="banner banner-danger" role="alert" hidden>
+        <div>
+          <strong>EMERGENCY STOP ENGAGED:</strong> All Pilot actions are halted and pending plans cancelled.
+        </div>
+        <button id="btn-clear-estop" type="button" class="btn btn-sm btn-ghost">Clear Stop (Keep Pilot OFF)</button>
+      </div>
+
+      <div class="panel-grid two-col">
+        <article class="card">
+          <div class="card-head">
+            <h3>Pilot Safety Controls</h3>
+            <span id="pilot-channel-pill" class="pill">Companion Unpaired</span>
+          </div>
+
+          <div class="control-row">
+            <label class="switch-label" for="toggle-pilot-enabled">
+              <span>Enable macOS Pilot (Default OFF)</span>
+              <small>Requires paired Mac Companion + Accessibility permission</small>
+            </label>
+            <input id="toggle-pilot-enabled" type="checkbox" class="toggle-input" />
+          </div>
+
+          <div class="control-row">
+            <label class="switch-label" for="toggle-pilot-dryrun">
+              <span>Dry-Run Mode (Default ON)</span>
+              <small>Previews &amp; logs action plans without mutating macOS UI</small>
+            </label>
+            <input id="toggle-pilot-dryrun" type="checkbox" class="toggle-input" checked />
+          </div>
+
+          <div class="control-row">
+            <label class="switch-label" for="toggle-pilot-vision">
+              <span>Optional Screenshot / Vision Consent (Default OFF)</span>
+              <small>Accessibility tree is preferred; screen capture requires explicit opt-in</small>
+            </label>
+            <input id="toggle-pilot-vision" type="checkbox" class="toggle-input" />
+          </div>
+
+          <hr class="divider" />
+
+          <h4>App Allowlist</h4>
+          <form id="allowlist-form" class="inline-form">
+            <label for="input-allow-app" class="sr-only">Add allowed macOS app</label>
+            <div class="input-group">
+              <input id="input-allow-app" type="text" placeholder="Add macOS app (e.g. Finder)" autocomplete="off" />
+              <button type="submit" class="btn btn-secondary">Add App</button>
+            </div>
+          </form>
+          <div id="allowlist-chips" class="chip-list" aria-label="Allowed macOS applications"></div>
+
+          <hr class="divider" />
+
+          <h4>Sensitive Input Refusal Guard</h4>
+          <p class="card-note">
+            Pilot refuses to type passwords, payment cards, CVVs, MFA codes, or target <code>AXSecureTextField</code>.
+          </p>
+          <form id="sensitive-check-form" class="stack-form">
+            <div class="input-group">
+              <input id="input-sensitive-text" type="text" placeholder="Test sample text (e.g. password or 4111-1111-...)" autocomplete="off" />
+              <select id="select-ax-role" aria-label="Target AX role">
+                <option value="AXTextField">AXTextField</option>
+                <option value="AXTextArea">AXTextArea</option>
+                <option value="AXSecureTextField">AXSecureTextField (Password)</option>
+              </select>
+              <button type="submit" class="btn btn-secondary">Test Guard</button>
+            </div>
+          </form>
+          <div id="sensitive-check-result" class="callout" aria-live="polite">
+            Enter a test string or select AXSecureTextField to verify refusal behavior.
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Action-Plan Preview &amp; Curie Approval Gate</h3>
+            <span class="pill pill-warn">Send / Delete / Buy / Install Gated</span>
+          </div>
+          <p class="card-note">
+            Every mutating plan binds to an immutable <code>preview_id</code> and <code>payload_hash</code> before execution.
+          </p>
+          <div id="pilot-plans-list" class="plan-list"></div>
+
+          <hr class="divider" />
+          <div class="card-head">
+            <h4>Pilot Audit Log</h4>
+            <span class="subtle-tag">Append-only local log</span>
+          </div>
+          <ul id="pilot-audit-log" class="compact-log" aria-label="Pilot audit entries"></ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 3: Optional Free Cloud Fast Lane -->
+    <section id="panel-cloud" role="tabpanel" aria-labelledby="tab-cloud" class="tab-panel" hidden>
+      <div class="panel-grid two-col">
+        <article class="card">
+          <div class="card-head">
+            <h3>Opt-In Free Cloud Fast Lane</h3>
+            <button id="btn-cloud-killswitch" type="button" class="btn btn-danger btn-sm" aria-pressed="false">
+              Kill Switch: OFF
+            </button>
+          </div>
+          <p class="card-note">
+            Defaults OFF. Only non-private casual turns may route to free NVIDIA Nemotron or OpenRouter models.
+          </p>
+
+          <div class="control-row">
+            <label class="switch-label" for="toggle-cloud-enabled">
+              <span>Enable Free Cloud Fast Lane (Default OFF)</span>
+              <small>Never sends memory, email, calendar, files, secrets, personal data, or tool evidence</small>
+            </label>
+            <input id="toggle-cloud-enabled" type="checkbox" class="toggle-input" />
+          </div>
+
+          <fieldset class="fieldset">
+            <legend>Allowed Free Providers (Explicit Opt-In)</legend>
+            <label class="check-row">
+              <input type="checkbox" id="chk-provider-nvidia" value="nvidia_nim" />
+              <span><strong>NVIDIA Nemotron (Free)</strong> — <code>nvidia/llama-3.3-nemotron-super-49b-v1:free</code></span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="chk-provider-openrouter" value="openrouter" />
+              <span><strong>OpenRouter Free Models</strong> — <code>openrouter/free</code></span>
+            </label>
+          </fieldset>
+
+          <div class="meta-box">
+            <div><strong>Secret Storage:</strong> Curie Vault only (<code>CURIE_CREDENTIAL_BACKEND</code> / Infisical). Plaintext key files are forbidden and this UI never accepts raw API keys.</div>
+            <div id="vault-keys-status">Vault keys configured: NVIDIA (not configured) · OpenRouter (not configured)</div>
+          </div>
+
+          <div class="btn-row">
+            <button id="btn-sim-ratelimit" type="button" class="btn btn-ghost btn-sm">
+              Simulate Rate-Limit Fallback
+            </button>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Privacy Router &amp; Latency Disclosure</h3>
+            <span id="cloud-route-pill" class="pill pill-safe">LOCAL</span>
+          </div>
+
+          <div id="cloud-disclosure-box" class="callout">
+            Active disclosure: <strong>Curie Local Runtime</strong> (local GGUF).
+          </div>
+
+          <div class="metrics-row" aria-label="Routing latency metrics">
+            <div class="metric-tile">
+              <span class="metric-label">Local Avg / P95</span>
+              <strong id="metric-local-latency">420 / 780 ms</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Cloud Avg / P95</span>
+              <strong id="metric-cloud-latency">—</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Privacy Blocks</span>
+              <strong id="metric-privacy-blocks">0</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Rate-Limit Fallbacks</span>
+              <strong id="metric-fallbacks">0</strong>
+            </div>
+          </div>
+
+          <hr class="divider" />
+          <h4>Test Privacy Router Classification</h4>
+          <form id="privacy-test-form" class="stack-form">
+            <label for="input-privacy-prompt" class="sr-only">Sample prompt</label>
+            <input
+              id="input-privacy-prompt"
+              type="text"
+              value="Explain why the sky is blue in two sentences."
+              placeholder="Try a casual prompt vs an email/calendar/secret prompt"
+            />
+            <div class="context-toggles" role="group" aria-label="Attached private context">
+              <label><input type="checkbox" name="ctx" value="memory" /> Memory</label>
+              <label><input type="checkbox" name="ctx" value="email" /> Email</label>
+              <label><input type="checkbox" name="ctx" value="calendar" /> Calendar</label>
+              <label><input type="checkbox" name="ctx" value="files" /> Files</label>
+              <label><input type="checkbox" name="ctx" value="secrets" /> Secrets</label>
+              <label><input type="checkbox" name="ctx" value="tool_evidence" /> Tool Evidence</label>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Preview Route Decision</button>
+          </form>
+          <div id="privacy-test-result" class="callout" aria-live="polite">
+            Submit a prompt above to inspect Privacy Router gating.
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 4: Adapter & Mac Setup -->
+    <section id="panel-contract" role="tabpanel" aria-labelledby="tab-contract" class="tab-panel" hidden>
+      <div class="panel-grid two-col">
+        <article class="card">
+          <div class="card-head">
+            <h3>Isolated Contract Adapter</h3>
+            <span id="contract-mode-pill" class="pill">Mock Mode</span>
+          </div>
+          <p class="card-note">
+            This UI consumes an isolated client adapter ready to bind to GPT's backend contract (<code>docs/ultron-adaptations-contract.md</code>) once both lanes merge.
+          </p>
+          <pre id="contract-json" class="code-block" aria-label="Current adapter state snapshot"></pre>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Manual macOS Companion Setup</h3>
+            <span class="pill pill-warn">Mac Hardware Required</span>
+          </div>
+          <ol class="setup-steps">
+            <li>Connect Mac &amp; yi-server over <strong>Tailscale</strong> (or local loopback tunnel).</li>
+            <li>Store Curie API Bearer token in <strong>macOS Keychain</strong> (service <code>ai.curie.companion.channel</code>, never plaintext files).</li>
+            <li>Build &amp; run the unified Rust binary: <code>cargo build --release --manifest-path presence/Cargo.toml</code> (no Swift or Python required).</li>
+            <li>Grant <strong>Microphone</strong> (local Wake/Voice ID) and <strong>Accessibility</strong> (Pilot <code>AXIsProcessTrusted</code>) in System Settings → Privacy &amp; Security.</li>
+            <li>Leave <strong>Screen Recording</strong> OFF unless you explicitly enable optional vision consent.</li>
+            <li>Enroll 3 owner phrases locally, then test Pilot in <strong>Dry-Run Mode</strong> first.</li>
+          </ol>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- Keyboard Shortcuts Dialog -->
+  <dialog id="shortcuts-dialog" class="modal" aria-labelledby="shortcuts-title">
+    <div class="modal-head">
+      <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
+      <button id="btn-close-shortcuts" type="button" class="btn btn-xs btn-ghost" aria-label="Close">✕</button>
+    </div>
+    <dl class="shortcut-list">
+      <div><dt><kbd>Alt</kbd> + <kbd>Space</kbd></dt><dd>Toggle Push-to-Talk</dd></div>
+      <div><dt><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>.</kbd></dt><dd>Trigger Pilot Emergency Stop</dd></div>
+      <div><dt><kbd>1</kbd> – <kbd>4</kbd></dt><dd>Switch feature tabs</dd></div>
+      <div><dt><kbd>R</kbd></dt><dd>Toggle Reduced Motion</dd></div>
+      <div><dt><kbd>?</kbd></dt><dd>Open keyboard shortcuts</dd></div>
+    </dl>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

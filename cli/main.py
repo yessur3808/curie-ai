@@ -233,6 +233,44 @@ def _cmd_canvas(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_presence(args: argparse.Namespace) -> int:
+    from cli.presence_hud import show_presence
+
+    show_presence(
+        port=getattr(args, "port", 0),
+        backend_url=(
+            None if getattr(args, "mock", False) else getattr(args, "backend_url", None)
+        ),
+        companion_url=(
+            None
+            if getattr(args, "mock", False)
+            else getattr(args, "companion_url", None)
+        ),
+        open_browser=not getattr(args, "no_open", False),
+        reduced_motion=getattr(args, "reduced_motion", False),
+    )
+    return 0
+
+
+def _cmd_gateway(args: argparse.Namespace) -> int:
+    from cli.gateway_rust import run_gateway_dashboard, run_gateway_serve
+
+    action = getattr(args, "gateway_action", "serve") or "serve"
+    if action == "dashboard":
+        return run_gateway_dashboard(as_json=getattr(args, "json", False))
+    return run_gateway_serve(
+        host=getattr(args, "host", "127.0.0.1"),
+        port=getattr(args, "port", 8000),
+        upstream_url=getattr(args, "upstream_url", None),
+        llm_url=getattr(args, "llm_url", None),
+        llm_model=getattr(args, "llm_model", None),
+        companion_url=getattr(args, "companion_url", None),
+        max_inflight=getattr(args, "max_inflight", 32),
+        max_per_owner=getattr(args, "max_per_owner", 4),
+        reduced_motion=getattr(args, "reduced_motion", False),
+    )
+
+
 def _cmd_sessions(args: argparse.Namespace) -> int:
     """Manage and inspect conversation sessions."""
     from cli import ui
@@ -1085,6 +1123,99 @@ Examples:
         help="Include finished tasks",
     )
     p_canvas.set_defaults(func=_cmd_canvas)
+
+    # ── presence ───────────────────────────────────────────────────────────
+    p_presence = subs.add_parser(
+        "presence",
+        help="Open the low-resource Curie Presence HUD & Companion Control Center",
+    )
+    p_presence.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Localhost port to bind (default: ephemeral free port)",
+    )
+    p_presence.add_argument(
+        "--backend-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Optional loopback or HTTPS Tailscale Curie backend URL",
+    )
+    p_presence.add_argument(
+        "--companion-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Optional loopback Curie Companion v1 bridge URL (e.g. http://127.0.0.1:8010/companion/v1)",
+    )
+    p_presence.add_argument(
+        "--mock",
+        action="store_true",
+        help="Force isolated mock/dry-run adapter mode",
+    )
+    p_presence.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the browser",
+    )
+    p_presence.add_argument(
+        "--reduced-motion",
+        action="store_true",
+        help="Start HUD with reduced-motion enabled",
+    )
+    p_presence.set_defaults(func=_cmd_presence)
+
+    # ── gateway (Phase 1 Rust HTTP/SSE gateway + native ops dashboard) ────
+    p_gateway = subs.add_parser(
+        "gateway",
+        help="Run the Phase 1 native Rust HTTP/SSE gateway or instant ops dashboard",
+    )
+    gw_subs = p_gateway.add_subparsers(dest="gateway_action", metavar="ACTION")
+    p_gw_serve = gw_subs.add_parser(
+        "serve", help="Start the native Rust HTTP/SSE gateway & Presence HUD"
+    )
+    p_gw_serve.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_gw_serve.add_argument("--port", type=int, default=8000, help="Bind port")
+    p_gw_serve.add_argument(
+        "--upstream-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback upstream Curie workflow URL",
+    )
+    p_gw_serve.add_argument(
+        "--llm-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback llama.cpp / strix-llm URL for Python-free direct chat",
+    )
+    p_gw_serve.add_argument(
+        "--llm-model",
+        default=None,
+        metavar="MODEL",
+        help="Model name to request from --llm-url",
+    )
+    p_gw_serve.add_argument(
+        "--companion-url",
+        default=None,
+        metavar="URL",
+        help="Optional loopback Companion v1 URL (e.g. http://127.0.0.1:8010/companion/v1) for unified BFF",
+    )
+    p_gw_serve.add_argument(
+        "--max-inflight", type=int, default=32, help="Global max in-flight requests"
+    )
+    p_gw_serve.add_argument(
+        "--max-per-owner", type=int, default=4, help="Per-owner max in-flight requests"
+    )
+    p_gw_serve.add_argument(
+        "--reduced-motion", action="store_true", help="Default HUD to reduced motion"
+    )
+
+    p_gw_dash = gw_subs.add_parser(
+        "dashboard", help="Print instant native Rust operational dashboard snapshot"
+    )
+    p_gw_dash.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_gateway.set_defaults(func=_cmd_gateway)
 
     # ── sessions ───────────────────────────────────────────────────────────
     p_sessions = subs.add_parser(

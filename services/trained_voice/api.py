@@ -108,12 +108,12 @@ async def _enforce_voice_api_auth(request: Request, call_next):
     return await call_next(request)
 
 
-persona = load_persona()
-model = ModelConversationService(manager)
-social = SocialConversationService()
 persona_file = os.getenv("PERSONA_FILE", "curie.json")
 if not persona_file.endswith(".json"):
     persona_file += ".json"
+persona = load_persona(persona_file)
+model = ModelConversationService(manager)
+social = SocialConversationService()
 persona_path = ROOT / "assets/personality" / persona_file
 persona_mtime = persona_path.stat().st_mtime_ns if persona_path.exists() else 0
 

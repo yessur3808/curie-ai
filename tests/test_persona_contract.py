@@ -59,3 +59,17 @@ def test_fictional_intelligence_overlay_removed():
         assert "reasoning_summary" not in persona
         if structured:
             assert "machine-readable structure with no extra prose" in contract
+
+
+def test_load_persona_defaults_to_curie_without_stdin_when_non_interactive(monkeypatch):
+    monkeypatch.delenv("PERSONA_FILE", raising=False)
+    monkeypatch.setattr("utils.persona.load_dotenv", lambda *a, **kw: False)
+
+    def _forbidden_input(*_args, **_kwargs):
+        raise AssertionError(
+            "select_persona must not prompt stdin when non-interactive"
+        )
+
+    monkeypatch.setattr("builtins.input", _forbidden_input)
+    persona = load_persona()
+    assert persona["name"] == "Curie"

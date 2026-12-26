@@ -37,7 +37,8 @@ _MUTATING_INTENT = re.compile(
     r"\b(?:send|post|publish|tweet|reply to|create|schedule|book|delete|remove|"
     r"cancel|turn\s+(?:on|off)|switch\s+(?:on|off)|dim|brighten|"
     r"set\s+(?:the\s+)?(?:light|lamp|ac|thermostat|alarm|reminder|timer)|"
-    r"buy|sell|trade|transfer|commit|push|organize\s+files|modify|edit\s+file)\b",
+    r"buy|sell|trade|transfer|git\s+commit|commit\s+(?:this|these|the|my|changes|code)|"
+    r"push|organize\s+files|modify|edit\s+file)\b",
     re.I,
 )
 
@@ -305,12 +306,18 @@ _CAPABILITY_PROFILES: tuple[_CapabilityProfile, ...] = (
             "what was the name of that coffee spot I saved for Portugal",
             "what neighborhood did my sister suggest",
             "what did we decide about the project",
+            "what do you remember about my preferences",
+            "do you recall my preferred airline",
+            "search your memory for what I said about Kyoto hotels",
         ),
         concept_patterns=(
             re.compile(
                 r"\b(?:still\s+(?:hanging\s+over\s+my\s+head|on\s+my\s+plate|left\s+on\s+my\s+plate|pending)|"
                 r"(?:spot|place|cafe|coffee|restaurant|photo|picture|image|screenshot|note|memo|voice\s+memo|voice\s+note|pdf|document|file|link)\s+i\s+(?:saved|sent|shared|uploaded|attached)|"
                 r"in\s+my\s+(?:apartment\s+)?(?:lease|pdf|document|summary|photo|voice\s+memo|voice\s+note)|"
+                r"what\s+do\s+you\s+remember\s+about\b|"
+                r"do\s+you\s+recall\s+(?:my|our|what)\b|"
+                r"search\s+(?:your|my)\s+memory\s+for\b|"
                 r"what\s+(?:neighborhood|place|book|spot|restaurant)\s+did\s+my\s+"
                 r"(?:sister|brother|friend|buddy|partner|teammate|boss|coworker)\s+"
                 r"(?:suggest|recommend|mention|say))\b",
@@ -460,11 +467,121 @@ _CAPABILITY_PROFILES: tuple[_CapabilityProfile, ...] = (
             "am I up or down in my brokerage account this week",
             "how are my investments looking today",
             "how is my brokerage account doing this week",
+            "give me a quick snapshot of my investment portfolio",
+            "what are my current schwab holdings looking like",
         ),
         concept_patterns=(
             re.compile(
                 r"\b(?:am\s+i\s+up\s+or\s+down|how\s+are\s+my\s+investments|"
-                r"my\s+brokerage\s+account|my\s+trading\s+account)\b",
+                r"my\s+brokerage\s+account|my\s+trading\s+account|"
+                r"schwab\s+holdings|portfolio\s+balance|investment\s+portfolio)\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="observatory_project_analytics",
+        domain="analytics",
+        intent_leaf="project_analytics",
+        exemplars=(
+            "how healthy has our codebase activity been lately",
+            "break down the repo metrics and commit velocity",
+            "give me a quick pulse on project analytics and engineering throughput",
+            "how is the overall health and activity of our repository looking",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:codebase\s+activity|commit\s+velocity|repo(?:sitory)?\s+(?:metrics|health|activity|analytics)|"
+                r"engineering\s+throughput|project\s+analytics)\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="market_research",
+        domain="finance",
+        intent_leaf="market_research",
+        exemplars=(
+            "give me a competitive market research breakdown on AI chips",
+            "do a market research report on semiconductor stocks",
+            "analyze market trends for tech stocks",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:market\s+research|market\s+trends|semiconductor\s+stocks|competitive\s+market)\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="hardware",
+        domain="system",
+        intent_leaf="system_specs",
+        exemplars=(
+            "what are the system specs and hardware details on this machine",
+            "check server hardware specs and disk space",
+            "how much memory and CPU are we using on this machine",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:hardware\s+specs?|system\s+specs?|disk\s+space|memory\s+and\s+cpu)\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="letta_engineering_skill",
+        domain="engineering",
+        intent_leaf="architecture_review",
+        exemplars=(
+            "poke holes in this architecture before we merge",
+            "critique our test plan and point out blind spots",
+            "review this code change for subtle concurrency bugs",
+            "take a critical look at this system architecture",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:poke\s+holes\s+in|critique|review)\b.{0,40}\b"
+                r"(?:architecture|test\s+plan|code\s+change|code\s+snippet)\b|"
+                r"\bletta\s+engineering\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="letta_operations_skill",
+        domain="operations",
+        intent_leaf="incident_triage",
+        exemplars=(
+            "our checkout service latency jumped help me diagnose it",
+            "we are seeing a worker outage help me triage the failure",
+            "p95 latency is spiking in the background service diagnose please",
+            "help me triage this sudden API service failure",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:diagnose|triage|investigate)\b.{0,45}\b"
+                r"(?:service|outage|failure|latency|spike|spiking)\b|"
+                r"\b(?:service|worker|api)\b.{0,45}\b(?:outage|latency|spiking|failure)\b|"
+                r"\bletta\s+operations\b",
+                re.I,
+            ),
+        ),
+    ),
+    _CapabilityProfile(
+        tool_name="letta_workflow_skill",
+        domain="workflow",
+        intent_leaf="workflow_design",
+        exemplars=(
+            "design a cleaner agent workflow for parallel subagents",
+            "compare two different agent tool setups for our repo",
+            "review our coding harness and recommend improvements",
+            "what is the best way to structure our agent setup",
+        ),
+        concept_patterns=(
+            re.compile(
+                r"\b(?:agent\s+workflow|agent\s+setup|agent\s+tools?|coding\s+harness|"
+                r"parallel\s+subagents|letta\s+workflow)\b",
                 re.I,
             ),
         ),

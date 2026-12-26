@@ -62,10 +62,12 @@ def discussion_only(text):
             return True
     # A prohibited or hypothetical action is not a request to execute it.
     # Abstain on mixed directives too: keyword routing cannot safely determine
-    # which clause owns an action. Do not match embedded reminder content.
+    # which clause owns an action. Do not match embedded reminder content or
+    # affirmative reminder idioms ("don't let me forget to ... at 9am").
     if re.search(
         r"^\s*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?"
-        r"(?:please\s+)?(?:don['’]t|do not|not|never|avoid|refrain from)\s+\S",
+        r"(?:please\s+)?(?:(?:don['’]t|do not)\s+(?!(?:let\s+me\s+)?forget\b)|"
+        r"(?:not|never|avoid|refrain from)\s+)\S",
         clean,
         re.I,
     ):

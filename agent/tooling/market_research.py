@@ -92,7 +92,8 @@ def market_command(text: str) -> str | None:
             return None
         return " ".join(filter(None, ["/options", ticker, expiry, side]))
     match = re.fullmatch(
-        r"(?:compare|research|analy[sz]e|do (?:some )?market research (?:on|for)) (.+)",
+        r"(?:compare|research|analy[sz]e(?: market trends for)?|"
+        r"(?:do|run) (?:some |a )?market research (?:report )?(?:on|for)) (.+)",
         text,
         re.I,
     )

@@ -1,0 +1,24 @@
+[package]
+name = "curie-presence"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Zero-dependency Rust Presence HUD & cross-platform companion runtime for Curie AI"
+
+[lib]
+name = "curie_presence"
+path = "src/lib.rs"
+
+[[bin]]
+name = "curie-presence"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "z"
+panic = "unwind"
+strip = "symbols"
