@@ -744,28 +744,29 @@ async def test_chatterbox_ve_and_onnxruntime_speaker_backends_and_cohort_margin(
         assert sum(v * v for v in vec) == pytest.approx(1.0, abs=1e-4)
         assert speaker_mod.default_threshold("chatterbox-ve") == 0.82
 
-    # 2) ONNXRuntime fbank path (no sherpa-onnx required).
-    onnx_path = tmp_path / "wespeaker.onnx"
-    onnx_path.touch()
-    monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(onnx_path))
-    monkeypatch.setenv("CURIE_SPEAKER_BACKEND", "onnxruntime")
+    # 2) ONNXRuntime fbank path (no sherpa-onnx required; requires torch for fbank).
+    if importlib.util.find_spec("torch"):
+        onnx_path = tmp_path / "wespeaker.onnx"
+        onnx_path.touch()
+        monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(onnx_path))
+        monkeypatch.setenv("CURIE_SPEAKER_BACKEND", "onnxruntime")
 
-    class FakeInput:
-        name = "feats"
-        shape = [1, 80, "T"]
+        class FakeInput:
+            name = "feats"
+            shape = [1, 80, "T"]
 
-    class FakeSession:
-        def get_inputs(self):
-            return [FakeInput()]
+        class FakeSession:
+            def get_inputs(self):
+                return [FakeInput()]
 
-        def run(self, _, feeds):
-            arr = feeds["feats"]
-            assert arr.ndim == 3 and arr.shape[1] == 80
-            return [np.array([[3.0, 4.0]], dtype=np.float32)]
+            def run(self, _, feeds):
+                arr = feeds["feats"]
+                assert arr.ndim == 3 and arr.shape[1] == 80
+                return [np.array([[3.0, 4.0]], dtype=np.float32)]
 
-    monkeypatch.setattr(speaker_mod, "_onnx_session", lambda p: FakeSession())
-    backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
-    assert backend == "onnxruntime" and vec == pytest.approx([0.6, 0.8])
+        monkeypatch.setattr(speaker_mod, "_onnx_session", lambda p: FakeSession())
+        backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
+        assert backend == "onnxruntime" and vec == pytest.approx([0.6, 0.8])
 
     # 3) Imposter cohort margin rejects voices too close to background speakers.
     cohort = tmp_path / "cohort.json"

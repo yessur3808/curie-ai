@@ -429,7 +429,7 @@ jobs:
           --cov=agent.tooling
           --cov=memory.local_store
           --cov-report=term-missing
-          --cov-fail-under=65
+          --cov-fail-under=70
 
   security-scans:
     name: Dependency, static, and secret scans
