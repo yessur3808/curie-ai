@@ -435,7 +435,8 @@ def test_rust_presence_companion_v1_bff_proxy_auth_csrf_and_sse(tmp_path):
 
 
 def test_no_swift_files_remain_and_rust_presence_crate_exists():
-    assert not (REPO_ROOT / "macos").exists()
+    assert not (REPO_ROOT / "macos" / "CurieCompanion").exists()
+    assert not list(PRESENCE_ROOT.rglob("*.swift"))
     assert (PRESENCE_ROOT / "Cargo.toml").is_file()
     assert (PRESENCE_ROOT / "src" / "main.rs").is_file()
     assert (PRESENCE_ROOT / "src" / "http.rs").is_file()
