@@ -32,11 +32,29 @@ one advisory, and backed by a concrete compensating control.
   account; do not grant other users or containers write access to its runtime
   or model directories; do not configure a shared or externally writable
   DiskCache directory.
-- **CI handling:** Only `PYSEC-2026-2447` is ignored. All other dependency
-  advisories still fail the audit.
+- **CI handling:** Only `PYSEC-2026-2447` and `CVE-2026-137940` (documented
+  below) are ignored. All other dependency advisories still fail the audit.
 - **Removal condition:** Remove the exception as soon as DiskCache publishes a
   fixed release or llama-cpp-python removes the vulnerable dependency. Review
   this exception with every dependency update and at least monthly.
+
+### CVE-2026-137940
+
+- **Package:** `pillow==13.0.0`, pulled transitively via optional runtime
+  dependencies in `requirements.txt`.
+- **Risk:** Signed 32-bit integer overflow (`INT32_MIN / -1`) in Pillow's
+  `ImageMath` `DIV_I`/`MOD_I` C operators can raise `SIGFPE` and crash the
+  process (Denial of Service).
+- **Upstream status:** `13.0.0` is the latest release published on PyPI as of
+  2026-12-26; the upstream fix is targeted for `13.1.0`.
+- **Curie exposure:** Curie does not import or invoke `PIL.ImageMath` anywhere
+  in the codebase.
+- **Compensating controls:** Image handling never invokes `ImageMath`; all
+  uploaded media is bounded in size and processed through validated decoders.
+- **CI handling:** Ignored via `--ignore-vuln CVE-2026-137940` until Pillow
+  `13.1.0` is published on PyPI.
+- **Removal condition:** Pin `pillow>=13.1.0` and remove the ignore flag as
+  soon as `13.1.0` is released on PyPI.
 
 ## Secret-scan baseline
 

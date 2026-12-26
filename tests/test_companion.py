@@ -344,6 +344,7 @@ async def test_preview_tamper_stop_and_reset(client, pilot, admin, monkeypatch):
     ).status_code == 409
 
 
+@pytest.mark.security
 async def test_existing_agent_stop_is_scoped(client, pilot):
     await EmergencyStopTool().execute({}, ToolContext("other"))
     assert not api.pilot.status()["stopped"]
@@ -489,6 +490,7 @@ async def test_only_vault_free_only_credentials(monkeypatch, client):
     assert fast_lane._credential("nvidia") == record["api_key"]
 
 
+@pytest.mark.security
 async def test_agent_proposes_over_loopback_but_cannot_approve(
     client, admin, pilot, monkeypatch
 ):
@@ -704,39 +706,43 @@ def test_action_preview_store_resolves_state_dir_dynamically(monkeypatch, tmp_pa
 async def test_chatterbox_ve_and_onnxruntime_speaker_backends_and_cohort_margin(
     client, monkeypatch, tmp_path, admin
 ):
+    import importlib.util
     import numpy as np
-    from safetensors.torch import save_file
-    import torch
     from services.companion import speaker as speaker_mod
 
-    # 1) Real PyTorch + safetensors Chatterbox VoiceEncoder path (zero pickle).
-    torch.manual_seed(0)
-    ve_path = tmp_path / "ve.safetensors"
-    tensors = {
-        "lstm.weight_ih_l0": torch.randn(1024, 40) * 0.05,
-        "lstm.weight_hh_l0": torch.randn(1024, 256) * 0.05,
-        "lstm.bias_ih_l0": torch.zeros(1024),
-        "lstm.bias_hh_l0": torch.zeros(1024),
-        "lstm.weight_ih_l1": torch.randn(1024, 256) * 0.05,
-        "lstm.weight_hh_l1": torch.randn(1024, 256) * 0.05,
-        "lstm.bias_ih_l1": torch.zeros(1024),
-        "lstm.bias_hh_l1": torch.zeros(1024),
-        "lstm.weight_ih_l2": torch.randn(1024, 256) * 0.05,
-        "lstm.weight_hh_l2": torch.randn(1024, 256) * 0.05,
-        "lstm.bias_ih_l2": torch.zeros(1024),
-        "lstm.bias_hh_l2": torch.zeros(1024),
-        "proj.weight": torch.randn(256, 256) * 0.05,
-        "proj.bias": torch.full((256,), 0.1),
-        "similarity_weight": torch.tensor([10.0]),
-        "similarity_bias": torch.tensor([-5.0]),
-    }
-    save_file(tensors, str(ve_path))
-    monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(ve_path))
-    speaker_mod._chatterbox_ve_model.cache_clear()
-    backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
-    assert backend == "chatterbox-ve" and len(vec) == 256
-    assert sum(v * v for v in vec) == pytest.approx(1.0, abs=1e-4)
-    assert speaker_mod.default_threshold("chatterbox-ve") == 0.82
+    # 1) Real PyTorch + safetensors Chatterbox VoiceEncoder path (zero pickle)
+    # when optional ML runtime dependencies are installed in the test environment.
+    if importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"):
+        from safetensors.torch import save_file
+        import torch
+
+        torch.manual_seed(0)
+        ve_path = tmp_path / "ve.safetensors"
+        tensors = {
+            "lstm.weight_ih_l0": torch.randn(1024, 40) * 0.05,
+            "lstm.weight_hh_l0": torch.randn(1024, 256) * 0.05,
+            "lstm.bias_ih_l0": torch.zeros(1024),
+            "lstm.bias_hh_l0": torch.zeros(1024),
+            "lstm.weight_ih_l1": torch.randn(1024, 256) * 0.05,
+            "lstm.weight_hh_l1": torch.randn(1024, 256) * 0.05,
+            "lstm.bias_ih_l1": torch.zeros(1024),
+            "lstm.bias_hh_l1": torch.zeros(1024),
+            "lstm.weight_ih_l2": torch.randn(1024, 256) * 0.05,
+            "lstm.weight_hh_l2": torch.randn(1024, 256) * 0.05,
+            "lstm.bias_ih_l2": torch.zeros(1024),
+            "lstm.bias_hh_l2": torch.zeros(1024),
+            "proj.weight": torch.randn(256, 256) * 0.05,
+            "proj.bias": torch.full((256,), 0.1),
+            "similarity_weight": torch.tensor([10.0]),
+            "similarity_bias": torch.tensor([-5.0]),
+        }
+        save_file(tensors, str(ve_path))
+        monkeypatch.setenv("CURIE_SPEAKER_MODEL", str(ve_path))
+        speaker_mod._chatterbox_ve_model.cache_clear()
+        backend, vec = speaker_mod.extract_embedding(wake._pcm(wav()))
+        assert backend == "chatterbox-ve" and len(vec) == 256
+        assert sum(v * v for v in vec) == pytest.approx(1.0, abs=1e-4)
+        assert speaker_mod.default_threshold("chatterbox-ve") == 0.82
 
     # 2) ONNXRuntime fbank path (no sherpa-onnx required).
     onnx_path = tmp_path / "wespeaker.onnx"
@@ -1050,6 +1056,7 @@ async def test_fast_lane_three_tier_router_reasoning_cooldown_and_metrics(
     assert st["cloud"]["metrics"]["local"]["calls"] >= 3
 
 
+@pytest.mark.security
 async def test_mock_mac_end_to_end_pilot_workflow(client, admin, pilot, monkeypatch):
     from agent.tooling.registry import _build_runtime_registry
     from services.trained_voice import api as bridge

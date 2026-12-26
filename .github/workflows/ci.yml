@@ -448,9 +448,12 @@ jobs:
       - name: Install scanners
         run: pip install pip-audit bandit detect-secrets==1.5.0
       - name: Audit pinned dependencies
-        # diskcache is pulled by llama-cpp-python. 5.6.3 is the latest release
-        # and PYSEC-2026-2447 has no fixed version; see docs/security.md.
-        run: pip-audit -r requirements.txt --ignore-vuln PYSEC-2026-2447
+        # diskcache 5.6.3 (PYSEC-2026-2447) and pillow 13.0.0 (CVE-2026-137940,
+        # ImageMath unused by Curie) have no patched PyPI release yet; see docs/security.md.
+        run: >-
+          pip-audit -r requirements.txt
+          --ignore-vuln PYSEC-2026-2447
+          --ignore-vuln CVE-2026-137940
       - name: Audit pinned Rust dependencies
         run: |
           cargo install cargo-audit --locked --version 0.22.2

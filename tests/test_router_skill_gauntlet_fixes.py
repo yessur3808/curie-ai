@@ -28,6 +28,7 @@ def test_system_commands_do_not_hijack_operations_or_workflow_questions():
     assert detect_system_command("show sub-agents") == "tasks"
 
 
+@pytest.mark.security
 @pytest.mark.asyncio
 async def test_analytics_and_hardware_do_not_collide_into_clarification():
     obs = await route_request(
@@ -77,6 +78,7 @@ async def test_conversational_prefixes_and_natural_phrasing_route_cleanly():
         ), f"Expected {expected_cap} for {prompt!r}, got {decision.selected_capability}"
 
 
+@pytest.mark.security
 def test_prohibitions_stay_blocked_while_reminder_idioms_pass():
     assert discussion_only("Don't send any email yet.") is True
     assert discussion_only("Do not turn on the bedroom lamp.") is True
@@ -86,6 +88,7 @@ def test_prohibitions_stay_blocked_while_reminder_idioms_pass():
     )
 
 
+@pytest.mark.security
 @pytest.mark.asyncio
 async def test_semantic_discovery_handles_vague_analytics_memory_and_letta_without_coding_hijack():
     commit_vel = [
