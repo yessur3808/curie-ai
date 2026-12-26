@@ -114,6 +114,7 @@ fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
             "application/javascript; charset=utf-8",
         )),
         "/orb_renderer.js" => Some(("orb_renderer.js", "application/javascript; charset=utf-8")),
+        "/audio_capture.js" => Some(("audio_capture.js", "application/javascript; charset=utf-8")),
         _ => None,
     }
 }

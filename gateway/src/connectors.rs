@@ -5,6 +5,9 @@
 //! constant-time HMAC-SHA256 verification and deterministic bounded FIFO queues.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -344,4 +347,216 @@ pub fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboundDispatchResult {
+    pub delivery_id: String,
+    pub channel: String,
+    pub outcome: String,
+    pub http_status: Option<u16>,
+    pub detail: String,
+}
+
+impl OutboundDispatchResult {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object([
+            ("delivery_id", JsonValue::from(self.delivery_id.as_str())),
+            ("channel", JsonValue::from(self.channel.as_str())),
+            ("outcome", JsonValue::from(self.outcome.as_str())),
+            (
+                "http_status",
+                JsonValue::from(self.http_status.map(i64::from)),
+            ),
+            ("detail", JsonValue::from(self.detail.as_str())),
+        ])
+    }
+}
+
+/// Validates platform outbound URLs: allows only loopback HTTP (for local testing)
+/// or official Telegram / Slack / Discord HTTPS API hosts.
+pub fn is_allowed_outbound_endpoint(channel: &str, url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://127.0.0.1") || trimmed.starts_with("http://localhost") {
+        return true;
+    }
+    match channel {
+        "telegram" => trimmed.starts_with("https://api.telegram.org/"),
+        "slack" => trimmed.starts_with("https://slack.com/api/"),
+        "discord" => trimmed.starts_with("https://discord.com/api/"),
+        _ => false,
+    }
+}
+
+/// Builds the canonical platform JSON payload for Telegram, Slack, or Discord.
+pub fn build_platform_outbound_body(job: &OutboundDelivery) -> JsonValue {
+    match job.channel.as_str() {
+        "telegram" => JsonValue::object([
+            ("chat_id", JsonValue::from(job.destination.as_str())),
+            ("text", JsonValue::from(job.text.as_str())),
+        ]),
+        "slack" => JsonValue::object([
+            ("channel", JsonValue::from(job.destination.as_str())),
+            ("text", JsonValue::from(job.text.as_str())),
+        ]),
+        "discord" => JsonValue::object([("content", JsonValue::from(job.text.as_str()))]),
+        _ => JsonValue::object([
+            ("destination", JsonValue::from(job.destination.as_str())),
+            ("text", JsonValue::from(job.text.as_str())),
+        ]),
+    }
+}
+
+/// Phase 2C: Pops the next due outbound delivery and dispatches it to Telegram/Slack/Discord
+/// (or a loopback test server), automatically acking on 2xx or applying exponential backoff /
+/// dead-letter handling on 429/5xx/transport error.
+pub fn dispatch_next_outbound(
+    hub: &ConnectorHub,
+    now_unix: i64,
+    endpoint_url: &str,
+    auth_token: Option<&str>,
+) -> Option<OutboundDispatchResult> {
+    let job = hub.pop_due_outbound(now_unix)?;
+    if !is_allowed_outbound_endpoint(&job.channel, endpoint_url) {
+        let (outcome, _) = hub
+            .fail_outbound(&job.delivery_id, "disallowed_outbound_endpoint", now_unix)
+            .unwrap_or(("dead_letter", job.clone()));
+        return Some(OutboundDispatchResult {
+            delivery_id: job.delivery_id,
+            channel: job.channel,
+            outcome: outcome.to_string(),
+            http_status: None,
+            detail: "disallowed_outbound_endpoint".to_string(),
+        });
+    }
+
+    let body = build_platform_outbound_body(&job).to_json_string();
+    let send_res = post_outbound_json(endpoint_url, auth_token, body.as_bytes());
+    match send_res {
+        Ok(status) if (200..300).contains(&status) => {
+            hub.ack_outbound(&job.delivery_id);
+            Some(OutboundDispatchResult {
+                delivery_id: job.delivery_id,
+                channel: job.channel,
+                outcome: "delivered".to_string(),
+                http_status: Some(status),
+                detail: format!("HTTP {status}"),
+            })
+        }
+        Ok(status) => {
+            let reason = if status == 429 {
+                "rate_limit_429".to_string()
+            } else {
+                format!("http_{status}")
+            };
+            let (outcome, _) = hub
+                .fail_outbound(&job.delivery_id, &reason, now_unix)
+                .unwrap_or(("dead_letter", job.clone()));
+            Some(OutboundDispatchResult {
+                delivery_id: job.delivery_id,
+                channel: job.channel,
+                outcome: outcome.to_string(),
+                http_status: Some(status),
+                detail: reason,
+            })
+        }
+        Err(err) => {
+            let (outcome, _) = hub
+                .fail_outbound(&job.delivery_id, &err, now_unix)
+                .unwrap_or(("dead_letter", job.clone()));
+            Some(OutboundDispatchResult {
+                delivery_id: job.delivery_id,
+                channel: job.channel,
+                outcome: outcome.to_string(),
+                http_status: None,
+                detail: err,
+            })
+        }
+    }
+}
+
+fn post_outbound_json(url: &str, auth_token: Option<&str>, body: &[u8]) -> Result<u16, String> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        let (host_port, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let mut stream =
+            TcpStream::connect(host_port).map_err(|e| format!("connect_failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("\r\n");
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(body);
+        stream
+            .write_all(&wire)
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write_failed: {e}"))?;
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| format!("read_failed: {e}"))?;
+        return status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| "malformed_http_status".to_string());
+    }
+
+    // HTTPS transport via stdin-fed curl config (zero credentials in argv)
+    let escaped_url = url.replace(['\\', '"', '\r', '\n'], "");
+    let body_str = std::str::from_utf8(body).map_err(|_| "non_utf8_body".to_string())?;
+    let escaped_body = body_str.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut cfg = format!(
+        "url = \"{escaped_url}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"{escaped_body}\"\n"
+    );
+    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = tok.replace(['\\', '"', '\r', '\n'], "");
+        cfg.push_str(&format!("header = \"Authorization: Bearer {clean}\"\n"));
+    }
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "10",
+            "-w",
+            "\n%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl_spawn_failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("curl_wait_failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("curl_status_{}", output.status));
+    }
+    let stdout = output.stdout;
+    let split = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| "missing_status_trailer".to_string())?;
+    std::str::from_utf8(&stdout[split + 1..])
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .ok_or_else(|| "invalid_status_code".to_string())
 }

@@ -10,6 +10,7 @@ import {
   PresenceContractAdapter,
 } from './contract_adapter.js';
 import { renderOrbMarkup } from './orb_renderer.js';
+import { captureLocalPcm16Snippet } from './audio_capture.js';
 
 const osReducedMotion =
   typeof window !== 'undefined' &&
@@ -331,10 +332,20 @@ function bindEvents() {
     e.preventDefault();
     adapter.updateWakeConfig({ wakePhrase: $('input-wake-phrase').value });
   });
-  $('btn-record-phrase').addEventListener('click', () => {
+  $('btn-record-phrase').addEventListener('click', async () => {
     const st = store.getState().wake;
     const phrase = st.enrollmentPhrases[st.enrollmentSamples.length];
-    adapter.captureEnrollmentSample({ phrase, durationMs: 1750, qualityScore: 0.92 });
+    const audio = await captureLocalPcm16Snippet({ durationMs: 1200 });
+    const payload = {
+      phrase,
+      durationMs: audio.captured ? audio.durationMs : 1750,
+      qualityScore: 0.92,
+    };
+    if (audio.captured) {
+      payload.pcm16_b64 = audio.pcm16_b64;
+      payload.sampleRateHz = audio.sampleRateHz;
+    }
+    adapter.captureEnrollmentSample(payload);
   });
   $('btn-reset-voiceprint').addEventListener('click', () => {
     adapter.resetVoiceprint();

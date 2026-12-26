@@ -19,6 +19,12 @@ import {
   toCompanionV1State,
 } from '../../web/presence/contract_adapter.js';
 import { renderOrbMarkup, shouldAnimateOrb } from '../../web/presence/orb_renderer.js';
+import {
+  TARGET_SAMPLE_RATE,
+  bytesToBase64,
+  captureLocalPcm16Snippet,
+  float32ToPcm16Le,
+} from '../../web/presence/audio_capture.js';
 
 test('feature flags default OFF and safety defaults are strict', () => {
   const state = createInitialState();
@@ -379,4 +385,20 @@ test('reconciled Companion v1 adapter maps hyphen states, attaches X-Curie-CSRF 
   assert.equal(preview.route, 'cloud_fast_lane');
   assert.equal(preview.publicPrompt, 'Tell me a fun space fact');
   adapter.disconnectEvents();
+});
+
+test('local audio capture helper resamples to 16 kHz PCM16 LE and falls back cleanly when headless', async () => {
+  const input48k = new Float32Array(4800);
+  for (let i = 0; i < input48k.length; i += 1) {
+    input48k[i] = Math.sin((2 * Math.PI * 220 * i) / 48000) * 0.5;
+  }
+  const pcmBytes = float32ToPcm16Le(input48k, 48000);
+  assert.equal(TARGET_SAMPLE_RATE, 16000);
+  assert.equal(pcmBytes.length, 1600 * 2);
+  const b64 = bytesToBase64(pcmBytes);
+  assert.ok(b64.length > 100);
+
+  // Headless Node environment has no navigator.mediaDevices -> returns captured: false gracefully
+  const fallback = await captureLocalPcm16Snippet({ durationMs: 300 });
+  assert.equal(fallback.captured, false);
 });

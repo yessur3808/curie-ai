@@ -1160,3 +1160,67 @@ def test_gateway_phase3d_agent_loop_and_phase4c_vault_cloud_429_fallback(
         local_srv.server_close()
         cloud_srv.shutdown()
         cloud_srv.server_close()
+
+
+def test_gateway_phase2c_outbound_dispatch_and_phase3e_infisical_status(rust_gateway):
+    base_url, token, _ = rust_gateway
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Phase 3E: /api/gateway/infisical/status reports boolean-only state cleanly
+    st_inf, _, raw_inf = _http_call(
+        f"{base_url}/api/gateway/infisical/status", headers=auth
+    )
+    assert st_inf == 200
+    inf = json.loads(raw_inf)
+    assert inf["backend"] == "infisical_rust"
+    assert inf["plaintextFilesForbidden"] is True
+
+    # Phase 2C: Outbound dispatcher sends canonical Telegram JSON & acks on 200
+    seen: list[dict] = []
+
+    class _MockTelegram(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            seen.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    tg_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockTelegram)
+    threading.Thread(target=tg_srv.serve_forever, daemon=True).start()
+    try:
+        st_enq, _, _ = _http_call(
+            f"{base_url}/api/gateway/connectors/outbound/enqueue",
+            method="POST",
+            headers=auth,
+            payload={
+                "channel": "telegram",
+                "destination": "chat-909",
+                "text": "Phase 2C delivered",
+                "max_attempts": 2,
+                "now_unix": 2000,
+            },
+        )
+        assert st_enq == 200
+
+        st_disp, _, raw_disp = _http_call(
+            f"{base_url}/api/gateway/connectors/outbound/dispatch",
+            method="POST",
+            headers=auth,
+            payload={
+                "endpoint_url": f"http://127.0.0.1:{tg_srv.server_address[1]}/sendMessage",
+                "now_unix": 2000,
+            },
+        )
+        assert st_disp == 200
+        disp = json.loads(raw_disp)
+        assert disp["outcome"] == "delivered"
+        assert disp["http_status"] == 200
+        assert seen == [{"chat_id": "chat-909", "text": "Phase 2C delivered"}]
+    finally:
+        tg_srv.shutdown()
+        tg_srv.server_close()

@@ -29,9 +29,10 @@ use curie_presence::state::{now_iso_utc, PresenceStore};
 use crate::admission::{validate_chat_request, AdmissionCoordinator, AdmissionOutcome};
 use crate::auth::authorize_request;
 use crate::connectors::{
-    unix_now_secs, verify_line_signature, verify_meta_signature, verify_slack_signature,
-    verify_telegram_secret, ConnectorHub, InboundEnvelope, IngestOutcome,
+    dispatch_next_outbound, unix_now_secs, verify_line_signature, verify_meta_signature,
+    verify_slack_signature, verify_telegram_secret, ConnectorHub, InboundEnvelope, IngestOutcome,
 };
+use crate::infisical::InfisicalClient;
 use crate::kernel::{classify_turn, SessionMemoryStore};
 use crate::llm::DirectLlmClient;
 use crate::metrics::GatewayMetrics;
@@ -167,6 +168,9 @@ fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
         )),
         "/orb_renderer.js" | "/presence/orb_renderer.js" => {
             Some(("orb_renderer.js", "application/javascript; charset=utf-8"))
+        }
+        "/audio_capture.js" | "/presence/audio_capture.js" => {
+            Some(("audio_capture.js", "application/javascript; charset=utf-8"))
         }
         _ => None,
     }
@@ -377,6 +381,30 @@ fn handle_get(
         let store_path = default_vault_store_path();
         let status = vault_status_for_owner(&owner_id, &store_path, key.as_deref());
         return write_json(writer, 200, &status);
+    }
+
+    if route == "/api/gateway/infisical/status" {
+        let cfg_path = std::env::var("CURIE_INFISICAL_CONFIG")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        let payload = match cfg_path {
+            Some(path) => match InfisicalClient::from_file(&path) {
+                Ok(client) => client.status_json(),
+                Err(err) => JsonValue::object([
+                    ("backend", JsonValue::from("infisical_rust")),
+                    ("configured", JsonValue::from(false)),
+                    ("error", JsonValue::from(err.reason)),
+                    ("plaintextFilesForbidden", JsonValue::from(true)),
+                ]),
+            },
+            None => JsonValue::object([
+                ("backend", JsonValue::from("infisical_rust")),
+                ("configured", JsonValue::from(false)),
+                ("plaintextFilesForbidden", JsonValue::from(true)),
+            ]),
+        };
+        return write_json(writer, 200, &payload);
     }
 
     if route == "/api/gateway/llm/status" {
@@ -699,6 +727,9 @@ fn handle_post(
     }
     if route == "/api/gateway/connectors/outbound/enqueue" {
         return handle_outbound_enqueue(&body, &gw.connectors, writer);
+    }
+    if route == "/api/gateway/connectors/outbound/dispatch" {
+        return handle_outbound_dispatch(&body, &gw.connectors, writer);
     }
     if route == "/api/gateway/connectors/outbound/pop" {
         let now = body
@@ -1655,6 +1686,42 @@ fn handle_preview_consume(
             writer,
             err.status_code(),
             &JsonValue::object([("detail", JsonValue::from(err.message()))]),
+        ),
+    }
+}
+
+fn handle_outbound_dispatch(
+    body: &JsonValue,
+    hub: &ConnectorHub,
+    writer: &mut TcpStream,
+) -> std::io::Result<()> {
+    let endpoint_url = body
+        .get("endpoint_url")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if endpoint_url.is_empty() {
+        return write_json(
+            writer,
+            400,
+            &JsonValue::object([("detail", JsonValue::from("endpoint_url is required"))]),
+        );
+    }
+    let now_unix = body
+        .get("now_unix")
+        .and_then(JsonValue::as_f64)
+        .map(|n| n as i64)
+        .unwrap_or_else(unix_now_secs);
+    let token_env = body
+        .get("token_env")
+        .and_then(JsonValue::as_str)
+        .and_then(|name| std::env::var(name).ok());
+    match dispatch_next_outbound(hub, now_unix, endpoint_url, token_env.as_deref()) {
+        Some(res) => write_json(writer, 200, &res.to_json()),
+        None => write_json(
+            writer,
+            200,
+            &JsonValue::object([("dispatched", JsonValue::from(false))]),
         ),
     }
 }

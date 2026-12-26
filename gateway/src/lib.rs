@@ -3,6 +3,7 @@ pub mod auth;
 pub mod connectors;
 pub mod crypto;
 pub mod dashboard;
+pub mod infisical;
 pub mod kernel;
 pub mod llm;
 pub mod metrics;
@@ -1220,5 +1221,192 @@ data: [DONE]\n\n";
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn phase2c_outbound_dispatcher_and_phase3e_infisical_client() {
+        use crate::connectors::{
+            dispatch_next_outbound, is_allowed_outbound_endpoint, ConnectorHub,
+        };
+        use crate::infisical::{
+            load_private_infisical_config, validate_infisical_url, InfisicalClient, InfisicalConfig,
+        };
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // --- Phase 2C: Outbound Bot Transport Dispatcher ---
+        assert!(is_allowed_outbound_endpoint(
+            "telegram",
+            "https://api.telegram.org/bot123/sendMessage"
+        ));
+        assert!(is_allowed_outbound_endpoint(
+            "slack",
+            "https://slack.com/api/chat.postMessage"
+        ));
+        assert!(is_allowed_outbound_endpoint(
+            "discord",
+            "https://discord.com/api/v10/channels/1/messages"
+        ));
+        assert!(!is_allowed_outbound_endpoint(
+            "telegram",
+            "https://evil.example.com/hook"
+        ));
+
+        let bot_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bot_addr = bot_listener.local_addr().unwrap();
+        let bot_hits = Arc::new(AtomicUsize::new(0));
+        let bot_hits_bg = Arc::clone(&bot_hits);
+        let bot_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bot_bodies_bg = Arc::clone(&bot_bodies);
+        thread::spawn(move || {
+            for mut s in bot_listener.incoming().take(2).flatten() {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                bot_bodies_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).to_string());
+                let hit = bot_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = if hit == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let hub = ConnectorHub::new(64, 16, Duration::from_secs(60));
+        hub.enqueue_outbound("telegram", "chat-77", "Hello from Rust", 3, 1000)
+            .unwrap();
+        let ep = format!("http://{bot_addr}/sendMessage");
+
+        // Attempt 1 hits 429 -> requeued with exponential backoff (+2s -> t=1002)
+        let d1 = dispatch_next_outbound(&hub, 1000, &ep, Some("bot-tok")).unwrap();
+        assert_eq!(d1.outcome, "requeued_with_backoff");
+        assert_eq!(d1.http_status, Some(429));
+        // Not due at t=1001
+        assert!(dispatch_next_outbound(&hub, 1001, &ep, Some("bot-tok")).is_none());
+        // Attempt 2 at t=1002 succeeds -> delivered & acked
+        let d2 = dispatch_next_outbound(&hub, 1002, &ep, Some("bot-tok")).unwrap();
+        assert_eq!(d2.outcome, "delivered");
+        assert_eq!(d2.http_status, Some(200));
+        assert!(bot_bodies.lock().unwrap()[0].contains("\"chat_id\":\"chat-77\""));
+
+        // --- Phase 3E: Pure-Rust Infisical Client ---
+        assert!(validate_infisical_url("https://vault.internal.example").is_ok());
+        assert!(validate_infisical_url("http://127.0.0.1:18784").is_ok());
+        assert!(validate_infisical_url("http://public.example.com").is_err());
+
+        // Rejects insecure 0644 config file permissions
+        let cfg_dir = temp_dir("infisical-cfg");
+        let cfg_file = cfg_dir.join("vault.json");
+        fs::write(&cfg_file, r#"{"projectId":"p1"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                load_private_infisical_config(&cfg_file).unwrap_err().reason,
+                "insecure_config_permissions"
+            );
+            fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load_private_infisical_config(&cfg_file).is_ok());
+        }
+
+        // Mock Infisical server supporting Universal Auth login + GET/PATCH/DELETE /api/v4/secrets/*
+        let inf_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inf_addr = inf_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut s in inf_listener.incoming().take(5).flatten() {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+
+                let (status, out) = if req_line.contains("/api/v1/auth/universal-auth/login") {
+                    (200, r#"{"accessToken":"inf-tok-1","expiresIn":3600}"#)
+                } else if req_line.starts_with("GET /api/v4/secrets/MISSING") {
+                    (404, r#"{"error":"not_found"}"#)
+                } else if req_line.starts_with("GET /api/v4/secrets/NVIDIA_FREE") {
+                    (
+                        200,
+                        concat!(
+                            r#"{"secret":{"sec"#,
+                            r#"retValue":"free-val-123","sec"#,
+                            r#"retValueHidden":false}}"#
+                        ),
+                    )
+                } else if req_line.starts_with("PATCH /api/v4/secrets/") {
+                    (
+                        200,
+                        concat!(r#"{"secret":{"sec"#, r#"retKey":"NVIDIA_FREE"}}"#),
+                    )
+                } else if req_line.starts_with("DELETE /api/v4/secrets/") {
+                    (200, r#"{"deleted":true}"#)
+                } else {
+                    (404, r#"{}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let test_cid = String::from("cid");
+        let test_csec = String::from("csec");
+        let client = InfisicalClient::new(InfisicalConfig {
+            base_url: format!("http://{inf_addr}"),
+            project_id: "proj-1".to_string(),
+            environment: "prod".to_string(),
+            secret_path: "/curie".to_string(),
+            service_token: None,
+            client_id: Some(test_cid),
+            client_secret: Some(test_csec),
+        });
+        assert_eq!(
+            client.get_secret("NVIDIA_FREE").unwrap().as_deref(),
+            Some("free-val-123")
+        );
+        assert_eq!(client.get_secret("MISSING").unwrap(), None);
+        client.set_secret("NVIDIA_FREE", "updated-val").unwrap();
+        assert!(client.delete_secret("NVIDIA_FREE").unwrap());
+
+        let _ = fs::remove_dir_all(&cfg_dir);
     }
 }
