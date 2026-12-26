@@ -1225,8 +1225,8 @@ def _build_runtime_registry() -> ToolRegistry:
             "Coding Assistant",
             coding,
             True,
-            r"\b(?:code|coding|programming|python|javascript|typescript|function|algorithm|compile)\b|"
-            r"\b(?:write|implement|define)\s+(?:a\s+)?class\b",
+            r"^(?!.*\bletta\s+(?:engineering|workflow|operations)\b)(?:.*\b(?:code(?!\s+(?:snippet|change)\b)|coding(?!\s+harness\b)|programming|python|javascript|typescript|function|algorithm|compile)\b|"
+            r".*\b(?:write|implement|define)\s+(?:a\s+)?class\b)",
             "agent.skills.coding_assistant",
             ("coding",),
         ),

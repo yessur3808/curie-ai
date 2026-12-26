@@ -59,9 +59,13 @@ def _get_reminders_collection():
 
 _REMINDER_KEYWORDS = re.compile(
     r"^\s*(?:(?:back|returning) to [^,!?;.]{1,80},\s*)?"
-    r"(?:(?:hey|hi)[, ]+(?:curie[, ]+)?)?"
+    r"(?:(?:hey|hi|yo|hello|salut|coucou)[,:\-—– ]+(?:curie[,:\-—– ]+)?)?"
+    r"(?:(?:quick(?:/urgent)?|urgent)\s*:\s*)?"
+    r"(?:(?:whenever\s+you\s+(?:get|have)\s+a\s+(?:sec|second|moment|minute)|"
+    r"s['’]il\s+(?:te|vous)\s+pla[îi]t)[,:\-—– ]+)?"
     r"(?:(?:please|(?:can|could|would|will) you(?: please)?)\s+)?"
-    r"(?:remind me\b|alert me\b|notify me\b|don['’]?t forget\b|schedule\s+|"
+    r"(?:remind me\b|alert me\b|notify me\b|ping me\b|"
+    r"don['’]?t(?:\s+let\s+me)?\s+forget\b|schedule\s+|"
     r"(?:set|add|create)\s+(?:an?\s+)?(?:alarm|reminder)\b|"
     r"(?:new\s+)?reminder\s*:|i (?:need|want|would like)\s+(?:an?\s+)?reminder\b)",
     re.IGNORECASE,

@@ -491,6 +491,26 @@ def _bus_arrivals_requested(text: str) -> bool:
     return bool(re.search(request, text, re.I) or re.search(shorthand, text, re.I))
 
 
+_CONVERSATIONAL_LEAD_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:hey|hi|yo|hello|salut|coucou)\s+curie\s*[,:\-—–]+\s*"
+    r"|(?:quick(?:/urgent)?|urgent|fyi)\s*:\s*"
+    r"|(?:whenever\s+you\s+(?:get|have)\s+a\s+(?:sec|second|moment|minute)|"
+    r"if\s+you\s+don['’]t\s+mind|s['’]il\s+(?:te|vous)\s+pla[îi]t)\s*[,:\-—–]+\s*"
+    r")+",
+    re.I,
+)
+
+
+def _strip_conversational_prefix(text: str) -> str:
+    """Strip harmless leading salutations/urgency tags without altering slash commands."""
+    raw = str(text or "")
+    if raw.lstrip().startswith("/"):
+        return raw
+    stripped = _CONVERSATIONAL_LEAD_RE.sub("", raw).strip()
+    return stripped or raw
+
+
 def classify_request(
     text: str, history: Iterable[Any] | None = None, *, timezone_name=None
 ) -> Optional[ToolRequest]:
@@ -501,7 +521,9 @@ def classify_request(
     # Only a closed, non-instructional weather observation may be skipped.
     # Parse the entire remaining request with the same prohibition, quoting,
     # target-validation and approval rules; never extract an action keyword.
-    text = without_weather_preface(strip_untrusted_attachment_blocks(text))
+    text = _strip_conversational_prefix(
+        without_weather_preface(strip_untrusted_attachment_blocks(text))
+    )
     if not text or discussion_only(text):
         return None
     from agent.tooling.market_research import market_command
@@ -1150,13 +1172,17 @@ def classify_request(
     ):
         candidates.append(ToolRequest("hardware"))
     if re.search(
-        r"\b(?:internet|network|connection|wi-?fi)\b.{0,50}\b(?:speed|latency|ping)\b|"
-        r"\b(?:speed\s*test|test|measure|check)\b.{0,50}\b(?:download|upload|latency|ping|network speed)\b",
+        r"\b(?:internet|network|connection|wi-?fi)\b.{0,50}\b(?:speed|latency|ping|bandwidth)\b|"
+        r"\bhow\s+fast\s+is\s+(?:my\s+|the\s+)?(?:internet|network|connection|wi-?fi)\b|"
+        r"\b(?:speed\s*test|test|measure|check)\b.{0,50}\b(?:download|upload|bandwidth|latency|ping|network speed|connection speed)\b",
         lowered,
     ):
         candidates.append(ToolRequest("network_speed"))
     if re.search(
-        r"\b(?:search|find|look for)\b.{0,30}\b(?:gmail|emails?|inbox)\b|\b(?:gmail|inbox)\b.{0,30}\b(?:search|find)\b",
+        r"\b(?:search|find|look for)\b.{0,30}\b(?:gmail|emails?|inbox)\b|"
+        r"\b(?:gmail|inbox)\b.{0,30}\b(?:search|find)\b|"
+        r"\bcheck\s+(?:my\s+)?(?:recent\s+)?(?:gmail|emails?|inbox)\b|"
+        r"\bdid\s+[a-z0-9._'-]{2,40}\s+send\s+(?:me\s+)?an?\s+email\b",
         lowered,
     ):
         query = text
@@ -1179,6 +1205,7 @@ def classify_request(
     if re.search(
         r"\b(?:what(?:'s| is)|show|check|read|list|look at)\b.{0,50}\b"
         r"(?:my\s+)?(?:google\s+)?calendar\b|"
+        r"\b(?:do\s+i\s+have|are\s+there)\s+any\s+(?:meetings?|events?|appointments?)\b.{0,30}\bcalendar\b|"
         r"\b(?:what|anything)\b.{0,30}\b(?:scheduled|on my agenda)\b|"
         r"\b(?:check|show|see|tell me)\b.{0,50}\b"
         r"(?:what\s+i(?:'ve| have)?\s+got|what(?:'s| is)\s+coming up|"
@@ -1355,7 +1382,7 @@ def classify_request(
                 explanation="generate and apply code changes inside the configured workspace",
             )
         )
-    elif re.search(
+    elif not analytics_request and re.search(
         r"\b(?:look through|inspect|list|show|review)\b.*\b(?:files?|project|repository|repo)\b",
         lowered,
     ):
@@ -1365,8 +1392,10 @@ def classify_request(
     if _bus_arrivals_requested(text):
         candidates.append(ToolRequest("bus_arrivals", {"query": text}))
     if re.search(
-        r"\b(?:show|check|summarize|review|how is|how's|update me on)\b.{0,60}"
-        r"\b(?:my schwab|schwab portfolio|my stock portfolio|my investment portfolio)\b",
+        r"\b(?:show|check|summarize|review|how is|how's|update me on|"
+        r"give me(?: a)?(?: quick)? (?:snapshot|overview|summary) of|what(?:'s| is| are))\b.{0,60}"
+        r"\b(?:my schwab|schwab portfolio|schwab holdings|my stock portfolio|"
+        r"my investment portfolio|my portfolio balance)\b",
         lowered,
     ):
         candidates.append(ToolRequest("schwab_portfolio", {}))
@@ -1396,7 +1425,7 @@ def classify_request(
         re.I,
     )
     if not personal_news_idiom.search(lowered) and re.search(
-        r"\b(?:analy[sz]e|plan)\b.*\b(?:market|trends?|trip|travel|itinerary|sources?|topic)\b|"
+        r"\b(?:analy[sz]e|plan)\b.*\b(?:market|trends?|sources?|topic)\b|"
         # Research as a noun ("my research notebook") is not an action request.
         r"(?:^|[.!?]\s+)(?:please\s+)?research\s+"
         r"(?!(?:is|was|has|had|can|could|will|would|should|must)\b)\S|"
@@ -1421,6 +1450,9 @@ def classify_request(
             candidates.append(ToolRequest("calculator", {"query": text}))
 
     unique = {candidate.action: candidate for candidate in candidates}
+    # Combined hardware + RAM specs query ("system specs and RAM usage") is a single hardware specs request.
+    if {"hardware", "ram_usage"} <= unique.keys():
+        unique.pop("ram_usage")
     # A named search source is a constraint on one request, not a second task.
     # Preserve genuinely separate web/X clauses for the compound planner.
     if {"x_search", "research"} <= unique.keys() and not re.search(

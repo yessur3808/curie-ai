@@ -107,7 +107,8 @@ _SLASH_PREFIX = re.compile(
 # Natural-language synonyms for each command
 _NL_PATTERNS: dict[str, re.Pattern] = {
     "status": re.compile(
-        r"\b(?:curie\s+status|daemon\s+status|is\s+curie\s+running|curie\s+running"
+        r"\b(?:curie\s+status|daemon\s+status|curie\s+daemon(?:\s+and\s+runtime)?\s+status"
+        r"|is\s+curie\s+running|curie\s+running"
         r"|bot\s+status|agent\s+status|are\s+you\s+running|process\s+status"
         r"|show\s+(?:me\s+)?(?:the\s+)?(?:curie\s+)?status)\b",
         re.IGNORECASE,
@@ -121,12 +122,15 @@ _NL_PATTERNS: dict[str, re.Pattern] = {
     ),
     "tasks": re.compile(
         r"\b(?:active\s+tasks?|running\s+tasks?|show\s+tasks?|current\s+tasks?"
-        r"|what\s+(?:tasks?|jobs?)\s+are\s+running|list\s+tasks?|sub.?agents?"
-        r"|running\s+sub.?agents?|task\s+breakdown|agent\s+breakdown)\b",
+        r"|what\s+(?:tasks?|jobs?)\s+are\s+running|list\s+tasks?"
+        r"|(?:show|list|active|running|curie)\s+(?:the\s+)?sub.?agents?"
+        r"|task\s+breakdown|agent\s+breakdown)\b",
         re.IGNORECASE,
     ),
     "doctor": re.compile(
-        r"\b(?:run\s+doctor|system\s+health|health\s+check|diagnos(?:e|is|tics?)"
+        r"\b(?:run\s+doctor|system\s+health|health\s+check"
+        r"|diagnos(?:e|is|tics?)\s+(?:my\s+|the\s+)?(?:system|curie|daemon|bot|setup)"
+        r"|curie\s+diagnos(?:e|is|tics?)"
         r"|system\s+check|curie\s+doctor|check\s+health|is\s+everything\s+ok"
         r"|system\s+diagnosis)\b",
         re.IGNORECASE,
